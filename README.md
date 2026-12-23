@@ -1,5 +1,23 @@
 # Hinge Discover Automation
 
+## Quick start
+
+From the repository root, with Hinge open on Discover and `adb` + `opencode`
+available (`ANDROID_SERIAL=<serial>` if multiple devices are connected):
+
+```sh
+# Read-only inspection of the current profile
+python3 -m hinge_auto --inspect-profile --config config.json
+
+# Dry run: extract, rank, generate opener, no taps/sends
+python3 -m hinge_auto --dry-run --config config.json
+
+# Live run (start small with --max 1)
+python3 -m hinge_auto --config config.json --max 1
+```
+
+See [Requirements](#requirements) and [Usage](#usage) below.
+
 A small Python 3 command-line tool that drives Hinge Discover on an
 adb-connected Android phone. It scrolls through each profile, extracts text
 prompts, option prompts, photo prompts, and vitals, qualifies profiles by current
@@ -76,7 +94,7 @@ repository root.
 | `timeout_sec` | Maximum wait for an expected screen or profile change (default `10.0`). |
 | `poll_interval_sec` | Interval between UI dumps while waiting (default `0.5`). |
 | `limit_markers` | Case-insensitive substrings identifying the out-of-likes / subscription prompt (checked before every action). The observed prompt is the Hinge+ subscription paywall (`Set more preferences to see people your type`, `Send unlimited likes*`, and fine print containing `subscription`), which the default markers match. |
-| `artifacts_dir` | Directory where stop screenshots are written (default `artifacts`). |
+| `artifacts_dir` | Directory where stop screenshots and live-run audit logs are written (default `artifacts`). |
 | `max_scrolls` | Non-negative integer cap on vertical extraction scroll gestures (default `8`). Reaching the cap before stable content runs out marks extraction incomplete. |
 | `max_horizontal_scrolls` | Non-negative integer cap on horizontal vitals-strip swipe gestures per extraction (default `16`). Reaching the cap before both strip edges stabilize marks extraction incomplete. |
 | `ranker_model` | Vision-capable OpenCode model identifier for prompt ranking (default `opencode-go/deepseek-v4.1-flash`). |
@@ -338,16 +356,68 @@ verified before parsing, so a failed `uiautomator dump` raises an error
 instead of reusing stale XML.
 
 At the end of every live run the tool prints a summary with profiles seen,
-qualified, skipped, likes sent, stop reason, and the screenshot path. Stop
-reasons include `limit_reached`, `max_likes_reached`, `unknown_screen`,
-`profile_top_failed`, `qualification_failed`, `opener_generation_failed`,
-`ranking_failed`, `like_target_not_found`, `unconfirmed_send`,
-`skip_unconfirmed`, and `like_flow_failed`. Clean stops (`limit_reached`,
-`max_likes_reached`) exit `0`; unexpected or failed stops (including
-qualification failures, ranking failures, opener generation failures, and
-missing like targets) exit non-zero. Every live stop saves a PNG under
-`artifacts/` named `stop-<reason>-<timestamp>.png` (gitignored, and may contain
-personal profile data — do not commit it).
+qualified, skipped, likes sent, stop reason, and the screenshot path. When a
+live-run audit log was written it also prints `Log: <path>`; if no log record
+could be written, that line is omitted. Stop reasons include `limit_reached`,
+`max_likes_reached`, `unknown_screen`, `profile_top_failed`,
+`qualification_failed`, `opener_generation_failed`, `ranking_failed`,
+`like_target_not_found`, `unconfirmed_send`, `skip_unconfirmed`, and
+`like_flow_failed`. Clean stops (`limit_reached`, `max_likes_reached`) exit
+`0`; unexpected or failed stops (including qualification failures, ranking
+failures, opener generation failures, and missing like targets) exit non-zero.
+Every live stop saves a PNG under `artifacts/` named
+`stop-<reason>-<timestamp>.png` (gitignored, and may contain personal profile
+data — do not commit it).
+
+### Live-run audit log
+
+Every live run that passes preflight appends UTF-8 JSON Lines records to one
+`run-<timestamp>.jsonl` file under `artifacts_dir` (for example
+`artifacts/run-20261223-152536-712620.jsonl`, using the same
+microsecond-resolution local timestamp convention as stop screenshots). Each
+record is flushed immediately so partial runs stay readable. `--dry-run` and
+`--inspect-profile` write no audit log.
+
+Each processed profile gets exactly one record when it reaches a terminal
+outcome: `sent` after a confirmed like advance, `skipped` after a confirmed
+skip, or the applicable stop reason when the run stops on that profile (for
+example `skip_unconfirmed`, `ranking_failed`, `opener_generation_failed`,
+`unconfirmed_send`, `qualification_failed`, or `profile_top_failed`). The
+record has these fixed fields:
+
+- `record`: `"profile"`; `sequence`: 1-based profile number in the run;
+  `profile_name`; `vitals`: list of `{"label", "value"}` objects; and
+  `extraction`: `{"complete": bool, "scrolls": int}`.
+- `qualification`: `null` if not reached, otherwise
+  `{"source", "verdict", "cues", "evidence", "reason"}`.
+- `ranking`: `null` if not reached, otherwise
+  `{"order": [{"id", "kind", "topic"}, ...], "reason": "..."}` with candidates
+  in ranked order.
+- `selected_prompt`: `null` if not reached, otherwise
+  `{"kind", "topic", "answer", "options"}` for text/option prompts, or
+  `{"kind": "photo", "topic", "photo_description"}` for photo prompts using
+  the validated model description. Temporary photo-prompt screenshot paths
+  are never recorded.
+- `opener`: generated opener text, or `null` if not reached.
+- `status`: terminal outcome (`sent`, `skipped`, or the stop reason).
+
+A final run record is written for every logged live run that reaches a stop
+condition, including stops before any profile is processed:
+
+```json
+{"record": "run", "profiles_seen": 1, "qualified": 1, "skipped": 0,
+ "likes_sent": 1, "stop_reason": "max_likes_reached",
+ "screenshot_path": "artifacts/stop-max_likes_reached-20261223-152536-712620.png",
+ "log_path": "artifacts/run-20261223-152536-712620.jsonl"}
+```
+
+Logging is best effort: the directory and file are created lazily on the
+first write, and any open, serialization, write, or flush failure is
+swallowed. After the first failure the writer disables itself, emits at most
+one warning to stderr, and leaves counts, device actions, stop reasons, and
+exit codes unchanged. The audit log and stop screenshots live in the
+gitignored `artifacts/` directory and contain plaintext personal profile data
+and generated openers — do not commit, share, or publish them.
 
 ## Supervised capture outcome and selector notes (2026-12-23)
 
@@ -421,6 +491,7 @@ hinge_auto/
   data/campania_places.json  bundled Campania comuni/frazioni/neighbourhoods/cues
   openers.py   model opener prompt building and strict response validation
   ranker.py    strict JSON validation, OpenCode service client, photo attachments, opener writer
+  audit_log.py best-effort per-run JSONL audit log writer and record builders
   runner.py    scroll extraction, loop, counts, dry runs, inspection, confirmation handling, config
   cli.py       python3 -m hinge_auto [--dry-run|--inspect-profile] [--max N] --config PATH
 config.json

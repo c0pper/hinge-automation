@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +11,7 @@ from hinge_auto import location
 from hinge_auto import ranker as ranker_mod
 from hinge_auto import runner, states
 from tests.fixtures import (
+    FakeAuditWriter,
     FakeDriver,
     FakeQualificationClient,
     FakeQualifier,
@@ -117,6 +121,8 @@ class RunnerTests(unittest.TestCase):
         clock = FakeClock()
         kwargs.setdefault("ranker", FakeRanker())
         kwargs.setdefault("qualifier", FakeQualifier())
+        if kwargs.get("audit_writer") is None:
+            kwargs["audit_writer"] = FakeAuditWriter()
         result = runner.run(
             driver, config, sleep=clock.sleep, clock=clock, **kwargs
         )
@@ -642,6 +648,334 @@ class RunnerTests(unittest.TestCase):
             for capture in captures:
                 self.assertFalse(capture.exists())
                 self.assertFalse(capture.parent.exists())
+
+    def test_audit_records_sent_profile_and_max_likes_run(self):
+        next_profile = discover_nodes(
+            name="Giulia",
+            topic="La mia domenica",
+            answer="Sono Giulia e amo la cucina.",
+        )
+        driver = ComposerFlowDriver(discover_nodes(), next_profile)
+        config = make_config(max_likes=1, openers=["Ma sei mio padre"])
+        writer = FakeAuditWriter()
+        result, _ = self.run_with_clock(
+            driver, config, ranker=FakeRanker(), audit_writer=writer
+        )
+        self.assertEqual(result.stop_reason, runner.STOP_MAX_LIKES_REACHED)
+        self.assertEqual(result.log_path, writer.target_path)
+        self.assertTrue(writer.closed)
+        self.assertEqual(
+            [record["record"] for record in writer.records], ["profile", "run"]
+        )
+        profile_record, run_record = writer.records
+        self.assertEqual(profile_record["status"], "sent")
+        self.assertEqual(profile_record["sequence"], 1)
+        self.assertEqual(profile_record["profile_name"], "Sofia")
+        self.assertEqual(
+            profile_record["extraction"], {"complete": True, "scrolls": 3}
+        )
+        self.assertEqual(
+            profile_record["qualification"]["verdict"], "in_campania"
+        )
+        self.assertEqual(
+            profile_record["ranking"],
+            {
+                "order": [
+                    {
+                        "id": "p1",
+                        "kind": "text",
+                        "topic": "Il mio posto preferito",
+                    }
+                ],
+                "reason": "Test ranker selection.",
+            },
+        )
+        self.assertEqual(
+            profile_record["selected_prompt"],
+            {
+                "kind": "text",
+                "topic": "Il mio posto preferito",
+                "answer": "Sono una persona curiosa e amo cucinare la domenica sera.",
+                "options": [],
+            },
+        )
+        self.assertEqual(
+            profile_record["opener"],
+            "Opener generato per Sofia: Il mio posto preferito",
+        )
+        self.assertEqual(
+            run_record,
+            {
+                "record": "run",
+                "profiles_seen": 1,
+                "qualified": 1,
+                "skipped": 0,
+                "likes_sent": 1,
+                "stop_reason": runner.STOP_MAX_LIKES_REACHED,
+                "screenshot_path": result.screenshot_path,
+                "log_path": writer.target_path,
+            },
+        )
+
+    def test_audit_records_skipped_profile_then_limit_run(self):
+        first = discover_nodes(
+            name="Alex",
+            topic="Weekend plans",
+            answer="I love hiking and coffee on weekends.",
+        )
+        driver = FakeDriver(first)
+
+        def on_tap(driver, node):
+            if states.has_label([node], states.SKIP_PATTERN):
+                driver.nodes = limit_nodes()
+
+        driver.on_tap = on_tap
+        writer = FakeAuditWriter()
+        result, _ = self.run_with_clock(
+            driver,
+            make_config(),
+            qualifier=FakeQualifier(qualified=False),
+            audit_writer=writer,
+        )
+        self.assertEqual(result.stop_reason, runner.STOP_LIMIT_REACHED)
+        self.assertEqual(
+            [record["record"] for record in writer.records], ["profile", "run"]
+        )
+        profile_record, run_record = writer.records
+        self.assertEqual(profile_record["status"], "skipped")
+        self.assertEqual(profile_record["profile_name"], "Alex")
+        self.assertEqual(
+            profile_record["qualification"]["verdict"], "not_campania"
+        )
+        self.assertIsNone(profile_record["ranking"])
+        self.assertIsNone(profile_record["selected_prompt"])
+        self.assertIsNone(profile_record["opener"])
+        self.assertEqual(run_record["stop_reason"], runner.STOP_LIMIT_REACHED)
+        self.assertEqual(run_record["profiles_seen"], 1)
+        self.assertEqual(run_record["qualified"], 0)
+        self.assertEqual(run_record["skipped"], 1)
+        self.assertEqual(run_record["likes_sent"], 0)
+        self.assertEqual(run_record["screenshot_path"], result.screenshot_path)
+        self.assertEqual(run_record["log_path"], writer.target_path)
+
+    def test_audit_records_skip_unconfirmed_failure_stop(self):
+        driver = FakeDriver(
+            discover_nodes(
+                name="Alex",
+                topic="Weekend plans",
+                answer="I love hiking and coffee on weekends.",
+            )
+        )
+        writer = FakeAuditWriter()
+        result, _ = self.run_with_clock(
+            driver,
+            make_config(),
+            qualifier=FakeQualifier(qualified=False),
+            audit_writer=writer,
+        )
+        self.assertEqual(result.stop_reason, runner.STOP_SKIP_UNCONFIRMED)
+        profile_record, run_record = writer.records
+        self.assertEqual(profile_record["status"], "skip_unconfirmed")
+        self.assertEqual(
+            profile_record["qualification"]["verdict"], "not_campania"
+        )
+        self.assertIsNone(profile_record["ranking"])
+        self.assertIsNone(profile_record["selected_prompt"])
+        self.assertIsNone(profile_record["opener"])
+        self.assertEqual(run_record["stop_reason"], runner.STOP_SKIP_UNCONFIRMED)
+        self.assertEqual(run_record["profiles_seen"], 1)
+        self.assertEqual(run_record["skipped"], 1)
+
+    def test_audit_records_ranking_failure_reached_fields(self):
+        driver = FakeDriver(discover_nodes())
+        fake = FakeRanker(
+            error=ranker_mod.RankerUnavailable("opencode unavailable")
+        )
+        writer = FakeAuditWriter()
+        result, _ = self.run_with_clock(
+            driver, make_config(), ranker=fake, audit_writer=writer
+        )
+        self.assertEqual(result.stop_reason, runner.STOP_RANKING_FAILED)
+        self.assertEqual(
+            [record["record"] for record in writer.records], ["profile", "run"]
+        )
+        profile_record, run_record = writer.records
+        self.assertEqual(profile_record["status"], "ranking_failed")
+        self.assertIsNotNone(profile_record["qualification"])
+        self.assertIsNone(profile_record["ranking"])
+        self.assertIsNone(profile_record["selected_prompt"])
+        self.assertIsNone(profile_record["opener"])
+        self.assertEqual(run_record["stop_reason"], runner.STOP_RANKING_FAILED)
+        self.assertEqual(run_record["profiles_seen"], 1)
+        self.assertEqual(run_record["qualified"], 1)
+        self.assertEqual(run_record["skipped"], 0)
+        self.assertEqual(run_record["likes_sent"], 0)
+
+    def test_audit_records_opener_generation_failure_reached_fields(self):
+        driver = FakeDriver(discover_nodes())
+        fake = FakeRanker(
+            opener_error=ranker_mod.InvalidRankingResult("bad opener")
+        )
+        writer = FakeAuditWriter()
+        result, _ = self.run_with_clock(
+            driver, make_config(), ranker=fake, audit_writer=writer
+        )
+        self.assertEqual(
+            result.stop_reason, runner.STOP_OPENER_GENERATION_FAILED
+        )
+        profile_record, run_record = writer.records
+        self.assertEqual(
+            profile_record["status"], "opener_generation_failed"
+        )
+        self.assertIsNotNone(profile_record["qualification"])
+        self.assertIsNotNone(profile_record["ranking"])
+        self.assertIsNotNone(profile_record["selected_prompt"])
+        self.assertIsNone(profile_record["opener"])
+        self.assertEqual(
+            run_record["stop_reason"], runner.STOP_OPENER_GENERATION_FAILED
+        )
+        self.assertEqual(run_record["likes_sent"], 0)
+
+    def test_audit_records_unconfirmed_send_with_prompt_and_opener(self):
+        original = discover_nodes()
+        driver = ComposerFlowDriver(original, original)
+        writer = FakeAuditWriter()
+        result, _ = self.run_with_clock(
+            driver,
+            make_config(openers=["Ma sei mio padre"]),
+            audit_writer=writer,
+        )
+        self.assertEqual(result.stop_reason, runner.STOP_UNCONFIRMED_SEND)
+        self.assertEqual(
+            [record["record"] for record in writer.records], ["profile", "run"]
+        )
+        profile_record, run_record = writer.records
+        self.assertEqual(profile_record["status"], "unconfirmed_send")
+        self.assertIsNotNone(profile_record["ranking"])
+        self.assertIsNotNone(profile_record["selected_prompt"])
+        self.assertEqual(
+            profile_record["opener"],
+            "Opener generato per Sofia: Il mio posto preferito",
+        )
+        self.assertEqual(
+            run_record["stop_reason"], runner.STOP_UNCONFIRMED_SEND
+        )
+        self.assertEqual(run_record["profiles_seen"], 1)
+        self.assertEqual(run_record["qualified"], 1)
+        self.assertEqual(run_record["likes_sent"], 0)
+
+    def test_audit_records_limit_stop_before_any_profile_as_run_only(self):
+        driver = FakeDriver(limit_nodes())
+        writer = FakeAuditWriter()
+        result, _ = self.run_with_clock(
+            driver, make_config(), audit_writer=writer
+        )
+        self.assertEqual(result.stop_reason, runner.STOP_LIMIT_REACHED)
+        self.assertEqual(len(writer.records), 1)
+        self.assertEqual(
+            writer.records[0],
+            {
+                "record": "run",
+                "profiles_seen": 0,
+                "qualified": 0,
+                "skipped": 0,
+                "likes_sent": 0,
+                "stop_reason": runner.STOP_LIMIT_REACHED,
+                "screenshot_path": result.screenshot_path,
+                "log_path": writer.target_path,
+            },
+        )
+
+    def test_default_audit_writer_creates_run_file_in_temp_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            artifacts_dir = Path(tmp) / "artifacts"
+            config = make_config(artifacts_dir=str(artifacts_dir))
+            driver = FakeDriver(limit_nodes())
+            clock = FakeClock()
+            result = runner.run(
+                driver,
+                config,
+                sleep=clock.sleep,
+                clock=clock,
+                ranker=FakeRanker(),
+                qualifier=FakeQualifier(),
+            )
+            self.assertEqual(result.stop_reason, runner.STOP_LIMIT_REACHED)
+            files = list(artifacts_dir.glob("run-*.jsonl"))
+            self.assertEqual(len(files), 1)
+            self.assertEqual(result.log_path, str(files[0]))
+            self.assertRegex(
+                files[0].name, r"^run-\d{8}-\d{6}-\d{6}\.jsonl$"
+            )
+            records = [
+                json.loads(line)
+                for line in files[0].read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["record"], "run")
+            self.assertEqual(records[0]["stop_reason"], "limit_reached")
+            self.assertEqual(records[0]["log_path"], str(files[0]))
+            self.assertEqual(
+                records[0]["screenshot_path"], result.screenshot_path
+            )
+
+    def test_audit_log_failure_does_not_alter_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            blocked = Path(tmp) / "blocked"
+            blocked.write_text("not a directory", encoding="utf-8")
+            next_profile = discover_nodes(
+                name="Giulia",
+                topic="La mia domenica",
+                answer="Sono Giulia e amo la cucina.",
+            )
+            driver = ComposerFlowDriver(discover_nodes(), next_profile)
+            config = make_config(
+                max_likes=1,
+                openers=["Ma sei mio padre"],
+                artifacts_dir=str(blocked),
+            )
+            stderr = io.StringIO()
+            clock = FakeClock()
+            with contextlib.redirect_stderr(stderr):
+                result = runner.run(
+                    driver,
+                    config,
+                    sleep=clock.sleep,
+                    clock=clock,
+                    ranker=FakeRanker(),
+                    qualifier=FakeQualifier(),
+                )
+            self.assertEqual(result.stop_reason, runner.STOP_MAX_LIKES_REACHED)
+            self.assertEqual(result.profiles_seen, 1)
+            self.assertEqual(result.qualified, 1)
+            self.assertEqual(result.likes_sent, 1)
+            self.assertIsNone(result.log_path)
+            self.assertNotIn("Log:", result.format_summary())
+            self.assertEqual(stderr.getvalue().count("warning:"), 1)
+            self.assertEqual(
+                driver.typed,
+                ["Opener generato per Sofia: Il mio posto preferito"],
+            )
+
+    def test_summary_includes_log_path_only_when_written(self):
+        with_log = runner.RunResult(
+            profiles_seen=1,
+            qualified=1,
+            likes_sent=1,
+            stop_reason=runner.STOP_MAX_LIKES_REACHED,
+            screenshot_path="artifacts/stop.png",
+            log_path="artifacts/run-20261223-120000-000001.jsonl",
+        )
+        self.assertIn(
+            "Log: artifacts/run-20261223-120000-000001.jsonl",
+            with_log.format_summary(),
+        )
+        without_log = runner.RunResult(
+            profiles_seen=0,
+            stop_reason=runner.STOP_LIMIT_REACHED,
+            screenshot_path="artifacts/stop.png",
+        )
+        self.assertNotIn("Log:", without_log.format_summary())
 
     def test_summary_includes_counts_reason_and_screenshot(self):
         result = runner.RunResult(

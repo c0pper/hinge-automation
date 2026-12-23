@@ -123,6 +123,9 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("Opener: Ma sei mio padre", out)
         self.assertEqual(driver.input_calls, 0)
         self.assertEqual(driver.screenshots, [])
+        self.assertEqual(
+            list((Path(self.tmp.name) / "artifacts").glob("run-*.jsonl")), []
+        )
 
     def test_dry_run_reports_not_qualified(self):
         driver = FakeDriver(
@@ -211,6 +214,24 @@ class CliTests(unittest.TestCase):
         self.assertIn("Screenshot:", out)
         self.assertNotIn("Screenshot: (none)", out)
         self.assertEqual(len(driver.screenshots), 1)
+        log_line = next(
+            line for line in out.splitlines() if line.startswith("Log: ")
+        )
+        log_path = Path(log_line.split("Log: ", 1)[1].strip())
+        self.assertTrue(log_path.exists())
+        self.assertEqual(
+            log_path.parent, Path(self.tmp.name) / "artifacts"
+        )
+        self.assertRegex(log_path.name, r"^run-\d{8}-\d{6}-\d{6}\.jsonl$")
+        records = [
+            json.loads(line)
+            for line in log_path.read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual(
+            [record["record"] for record in records], ["profile", "run"]
+        )
+        self.assertEqual(records[-1]["log_path"], str(log_path))
+        self.assertEqual(records[-1]["stop_reason"], "limit_reached")
 
     def test_dry_run_scrolls_to_read_below_fold_profile(self):
         first = scroll_snapshot(
@@ -376,6 +397,9 @@ class CliTests(unittest.TestCase):
         )
         screenshot_path = Path(screenshot_line.split("Screenshot:", 1)[1].strip())
         self.assertFalse(screenshot_path.exists())
+        self.assertEqual(
+            list((Path(self.tmp.name) / "artifacts").glob("run-*.jsonl")), []
+        )
 
     def test_dry_run_uses_ranked_prompt_for_generated_opener(self):
         self.config_path = self.write_config(

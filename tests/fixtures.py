@@ -6,6 +6,7 @@ with deterministic text, content-desc and bounds centres.
 
 from __future__ import annotations
 
+import copy
 from typing import Iterable
 
 from hinge_auto import location, ranker as ranker_mod
@@ -352,6 +353,32 @@ class FakeRanker:
             return self.opener
         topic = selected_prompt.topic if selected_prompt is not None else profile.topic
         return f"Opener generato per {profile.name}: {topic}"
+
+
+class FakeAuditWriter:
+    """In-memory audit writer implementing the live-run writer interface."""
+
+    def __init__(self, target_path: str = "artifacts/run-fake.jsonl") -> None:
+        self._target_path = target_path
+        self.records: list[dict] = []
+        self.write_calls = 0
+        self.closed = False
+
+    @property
+    def target_path(self) -> str:
+        return self._target_path
+
+    @property
+    def path(self) -> str | None:
+        return self._target_path if self.records else None
+
+    def write(self, record) -> bool:
+        self.write_calls += 1
+        self.records.append(copy.deepcopy(dict(record)))
+        return True
+
+    def close(self) -> None:
+        self.closed = True
 
 
 class FakeQualifier:

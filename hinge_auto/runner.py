@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from hinge_auto import (
+    audit_log,
     location as location_mod,
     profile as profile_mod,
     ranker as ranker_mod,
@@ -1020,6 +1021,7 @@ class RunResult:
     likes_sent: int = 0
     stop_reason: str = ""
     screenshot_path: str | None = None
+    log_path: str | None = None
 
     def format_summary(self) -> str:
         lines = [
@@ -1031,6 +1033,8 @@ class RunResult:
             f"Stop reason: {self.stop_reason}",
             f"Screenshot: {self.screenshot_path or '(none)'}",
         ]
+        if self.log_path:
+            lines.append(f"Log: {self.log_path}")
         return "\n".join(lines)
 
 
@@ -1047,6 +1051,7 @@ class Runner:
         clock: Callable[[], float] = time.monotonic,
         ranker: Any | None = None,
         qualifier: Any | None = None,
+        audit_writer: audit_log.AuditWriter | None = None,
     ) -> None:
         self.driver = driver
         self.config = config
@@ -1059,6 +1064,11 @@ class Runner:
         self.qualifier = (
             qualifier if qualifier is not None else default_qualifier(config)
         )
+        self.audit_writer = (
+            audit_writer
+            if audit_writer is not None
+            else audit_log.AuditLogWriter(config.artifacts_dir)
+        )
 
     def _settle(self) -> None:
         if self.config.settle_delay_sec > 0:
@@ -1068,11 +1078,44 @@ class Runner:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         return Path(self.config.artifacts_dir) / f"stop-{reason}-{stamp}.png"
 
-    def _stop(self, result: RunResult, reason: str) -> RunResult:
+    def _audit_write(self, record: dict[str, Any]) -> None:
+        try:
+            self.audit_writer.write(record)
+        except Exception:
+            pass
+
+    def _write_profile(
+        self,
+        record: audit_log.ProfileAuditRecord | None,
+        status: str,
+    ) -> None:
+        if record is None:
+            return
+        self._audit_write(record.to_dict(status))
+
+    def _stop(
+        self,
+        result: RunResult,
+        reason: str,
+        profile_record: audit_log.ProfileAuditRecord | None = None,
+    ) -> RunResult:
         result.stop_reason = reason
         path = self._screenshot_path(reason)
         self.driver.screenshot(path)
         result.screenshot_path = str(path)
+        self._write_profile(profile_record, reason)
+        self._audit_write(
+            audit_log.build_run_record(
+                profiles_seen=result.profiles_seen,
+                qualified=result.qualified,
+                skipped=result.skipped,
+                likes_sent=result.likes_sent,
+                stop_reason=result.stop_reason,
+                screenshot_path=result.screenshot_path,
+                log_path=self.audit_writer.target_path,
+            )
+        )
+        result.log_path = self.audit_writer.path
         return result
 
     def _wait_for_screen(
@@ -1188,6 +1231,15 @@ class Runner:
         return None, current, states.DISCOVER_PROFILE
 
     def run(self) -> RunResult:
+        try:
+            return self._run()
+        finally:
+            try:
+                self.audit_writer.close()
+            except Exception:
+                pass
+
+    def _run(self) -> RunResult:
         result = RunResult()
         pending_nodes: list[ui.Node] | None = None
 
@@ -1214,20 +1266,47 @@ class Runner:
             )
             try:
                 if extraction.screen_state != states.DISCOVER_PROFILE:
+                    profile_record = audit_log.build_profile_record(
+                        sequence=result.profiles_seen + 1,
+                        profile=extraction.profile,
+                        complete=extraction.complete,
+                        scrolls=extraction.scrolls,
+                    )
                     if extraction.screen_state == states.LIMIT_PROMPT:
-                        return self._stop(result, STOP_LIMIT_REACHED)
-                    return self._stop(result, STOP_UNKNOWN_SCREEN)
+                        return self._stop(
+                            result, STOP_LIMIT_REACHED, profile_record
+                        )
+                    return self._stop(
+                        result, STOP_UNKNOWN_SCREEN, profile_record
+                    )
                 if not extraction.top_reached:
-                    return self._stop(result, STOP_PROFILE_TOP_FAILED)
+                    profile_record = audit_log.build_profile_record(
+                        sequence=result.profiles_seen + 1,
+                        profile=extraction.profile,
+                        complete=extraction.complete,
+                        scrolls=extraction.scrolls,
+                    )
+                    return self._stop(
+                        result, STOP_PROFILE_TOP_FAILED, profile_record
+                    )
 
                 result.profiles_seen += 1
                 profile = extraction.profile
+                profile_record = audit_log.build_profile_record(
+                    sequence=result.profiles_seen,
+                    profile=profile,
+                    complete=extraction.complete,
+                    scrolls=extraction.scrolls,
+                )
                 top_nodes = extraction.start_nodes or list(nodes)
                 top_profile = states.extract_profile(top_nodes)
                 try:
                     qualification = self.qualifier.qualify(profile)
                 except Exception:
-                    return self._stop(result, STOP_QUALIFICATION_FAILED)
+                    return self._stop(
+                        result, STOP_QUALIFICATION_FAILED, profile_record
+                    )
+                profile_record.set_qualification(qualification)
 
                 if not qualification.qualified:
                     result.skipped += 1
@@ -1239,7 +1318,9 @@ class Runner:
                             top_nodes, states.SKIP_PATTERN
                         )
                     if skip_node is None:
-                        return self._stop(result, STOP_UNKNOWN_SCREEN)
+                        return self._stop(
+                            result, STOP_UNKNOWN_SCREEN, profile_record
+                        )
                     before_key = top_profile.identity()
                     self.driver.tap(skip_node)
                     self._settle()
@@ -1252,7 +1333,8 @@ class Runner:
                             if last_state == states.UNKNOWN_SCREEN
                             else STOP_SKIP_UNCONFIRMED
                         )
-                        return self._stop(result, reason)
+                        return self._stop(result, reason, profile_record)
+                    self._write_profile(profile_record, "skipped")
                     pending_nodes = next_nodes
                     continue
 
@@ -1265,11 +1347,29 @@ class Runner:
                         extraction.photo_screenshots,
                     )
                 except ranker_mod.RankingError:
-                    return self._stop(result, STOP_RANKING_FAILED)
+                    return self._stop(
+                        result, STOP_RANKING_FAILED, profile_record
+                    )
                 if ranked is None:
-                    return self._stop(result, STOP_RANKING_FAILED)
+                    return self._stop(
+                        result, STOP_RANKING_FAILED, profile_record
+                    )
                 selected_profile = ranked.profile
                 chosen_prompt = ranked.prompt
+                profile_record.set_ranking(
+                    ranked.result,
+                    ranker_mod.build_candidates(
+                        profile, extraction.photo_screenshots
+                    ),
+                )
+                profile_record.set_selected_prompt(
+                    chosen_prompt,
+                    (
+                        ranked.result.photo_description
+                        if chosen_prompt.kind == "photo"
+                        else ""
+                    ),
+                )
             finally:
                 cleanup_photo_captures(extraction.capture_dir)
 
@@ -1285,15 +1385,22 @@ class Runner:
                     inspiration=self.config.openers,
                 )
             except Exception:
-                return self._stop(result, STOP_OPENER_GENERATION_FAILED)
+                return self._stop(
+                    result, STOP_OPENER_GENERATION_FAILED, profile_record
+                )
+            profile_record.opener = opener_text
 
             like_node, _, target_state = self._locate_like_target(
                 chosen_prompt, extraction.nodes
             )
             if like_node is None:
                 if target_state == states.LIMIT_PROMPT:
-                    return self._stop(result, STOP_LIMIT_REACHED)
-                return self._stop(result, STOP_LIKE_TARGET_NOT_FOUND)
+                    return self._stop(
+                        result, STOP_LIMIT_REACHED, profile_record
+                    )
+                return self._stop(
+                    result, STOP_LIKE_TARGET_NOT_FOUND, profile_record
+                )
             self.driver.tap(like_node)
             self._settle()
 
@@ -1301,20 +1408,24 @@ class Runner:
                 {states.LIKE_COMPOSER}
             )
             if composer_state == states.LIMIT_PROMPT:
-                return self._stop(result, STOP_LIMIT_REACHED)
+                return self._stop(
+                    result, STOP_LIMIT_REACHED, profile_record
+                )
             if composer_state != states.LIKE_COMPOSER:
                 reason = (
                     STOP_UNKNOWN_SCREEN
                     if composer_state == states.UNKNOWN_SCREEN
                     else STOP_LIKE_FLOW_FAILED
                 )
-                return self._stop(result, reason)
+                return self._stop(result, reason, profile_record)
 
             input_node = states.find_label(
                 composer_nodes, states.COMPOSER_INPUT_PATTERNS
             )
             if input_node is None:
-                return self._stop(result, STOP_LIKE_FLOW_FAILED)
+                return self._stop(
+                    result, STOP_LIKE_FLOW_FAILED, profile_record
+                )
             self.driver.tap(input_node)
             self._settle()
             self.driver.type_text(opener_text)
@@ -1325,15 +1436,23 @@ class Runner:
                 after_type_nodes, self.config.limit_markers
             )
             if after_type_state == states.LIMIT_PROMPT:
-                return self._stop(result, STOP_LIMIT_REACHED)
+                return self._stop(
+                    result, STOP_LIMIT_REACHED, profile_record
+                )
             if after_type_state == states.UNKNOWN_SCREEN:
-                return self._stop(result, STOP_UNKNOWN_SCREEN)
+                return self._stop(
+                    result, STOP_UNKNOWN_SCREEN, profile_record
+                )
             if after_type_state != states.LIKE_COMPOSER:
-                return self._stop(result, STOP_LIKE_FLOW_FAILED)
+                return self._stop(
+                    result, STOP_LIKE_FLOW_FAILED, profile_record
+                )
 
             send_node = states.find_label(after_type_nodes, states.SEND_PATTERNS)
             if send_node is None:
-                return self._stop(result, STOP_LIKE_FLOW_FAILED)
+                return self._stop(
+                    result, STOP_LIKE_FLOW_FAILED, profile_record
+                )
 
             before_key = top_profile.identity()
             self.driver.tap(send_node)
@@ -1344,20 +1463,29 @@ class Runner:
                     post_nodes, states.CONFIRM_SEND_PATTERNS
                 )
                 if confirm_node is None:
-                    return self._stop(result, STOP_LIKE_FLOW_FAILED)
+                    return self._stop(
+                        result, STOP_LIKE_FLOW_FAILED, profile_record
+                    )
                 self.driver.tap(confirm_node)
                 self._settle()
                 outcome, post_state, post_nodes = self._wait_for_send_result(
                     before_key, accept_confirmation=False
                 )
                 if outcome == "timeout" and post_state == states.SEND_CONFIRMATION:
-                    return self._stop(result, STOP_LIKE_FLOW_FAILED)
+                    return self._stop(
+                        result, STOP_LIKE_FLOW_FAILED, profile_record
+                    )
             if outcome == "limit":
-                return self._stop(result, STOP_LIMIT_REACHED)
+                return self._stop(
+                    result, STOP_LIMIT_REACHED, profile_record
+                )
             if outcome != "new_profile":
-                return self._stop(result, STOP_UNCONFIRMED_SEND)
+                return self._stop(
+                    result, STOP_UNCONFIRMED_SEND, profile_record
+                )
 
             result.likes_sent += 1
+            self._write_profile(profile_record, "sent")
             pending_nodes = post_nodes
 
 
@@ -1370,6 +1498,7 @@ def run(
     clock: Callable[[], float] = time.monotonic,
     ranker: Any | None = None,
     qualifier: Any | None = None,
+    audit_writer: audit_log.AuditWriter | None = None,
 ) -> RunResult:
     return Runner(
         driver,
@@ -1379,4 +1508,5 @@ def run(
         clock=clock,
         ranker=ranker,
         qualifier=qualifier,
+        audit_writer=audit_writer,
     ).run()

@@ -1,0 +1,308 @@
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from hinge_auto import audit_log, location, profile as profile_mod, ranker as ranker_mod
+
+
+class AuditLogWriterTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.artifacts_dir = Path(self.tmp.name) / "artifacts"
+
+    def test_writes_multiple_records_as_utf8_json_lines(self):
+        writer = audit_log.AuditLogWriter(
+            self.artifacts_dir, timestamp="20261223-120000-123456"
+        )
+        self.assertEqual(
+            writer.target_path,
+            str(self.artifacts_dir / "run-20261223-120000-123456.jsonl"),
+        )
+        self.assertFalse(self.artifacts_dir.exists())
+
+        self.assertTrue(
+            writer.write({"record": "profile", "sequence": 1, "name": "Sofia"})
+        )
+        with open(writer.path, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(
+            json.loads(lines[0]),
+            {"record": "profile", "sequence": 1, "name": "Sofia"},
+        )
+
+        self.assertTrue(writer.write({"record": "run", "note": "perché"}))
+        writer.close()
+        content = Path(writer.path).read_text(encoding="utf-8")
+        lines = content.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(
+            json.loads(lines[1]), {"record": "run", "note": "perché"}
+        )
+        self.assertIn("perché", content)
+        self.assertNotIn("\\u00e9", content)
+
+    def test_path_is_exposed_only_after_first_successful_write(self):
+        writer = audit_log.AuditLogWriter(
+            self.artifacts_dir, timestamp="20261223-120000-000001"
+        )
+        self.assertIsNone(writer.path)
+        self.assertFalse(self.artifacts_dir.exists())
+
+        self.assertTrue(writer.write({"record": "run"}))
+        self.assertEqual(
+            writer.path,
+            str(self.artifacts_dir / "run-20261223-120000-000001.jsonl"),
+        )
+        self.assertTrue(Path(writer.path).exists())
+        writer.close()
+
+    def test_failure_warns_to_stderr_at_most_once_without_raising(self):
+        self.artifacts_dir.write_text("not a directory", encoding="utf-8")
+        stderr = io.StringIO()
+        writer = audit_log.AuditLogWriter(
+            self.artifacts_dir, timestamp="20261223-120000-000002"
+        )
+        with contextlib.redirect_stderr(stderr):
+            self.assertFalse(writer.write({"record": "one"}))
+            self.assertFalse(writer.write({"record": "two"}))
+        self.assertEqual(stderr.getvalue().count("warning:"), 1)
+        self.assertIsNone(writer.path)
+        self.assertFalse(Path(writer.target_path).exists())
+
+    def test_open_failure_warns_once_and_stops_further_attempts(self):
+        warnings: list[str] = []
+        calls: list[tuple] = []
+
+        def failing_open(*args, **kwargs):
+            calls.append(args)
+            raise OSError("disk full")
+
+        writer = audit_log.AuditLogWriter(
+            self.artifacts_dir,
+            timestamp="20261223-120000-000003",
+            warn=warnings.append,
+        )
+        with mock.patch("builtins.open", side_effect=failing_open):
+            self.assertFalse(writer.write({"record": "one"}))
+            self.assertFalse(writer.write({"record": "two"}))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(warnings), 1)
+        self.assertIsNone(writer.path)
+        self.assertFalse(Path(writer.target_path).exists())
+
+    def test_serialization_failure_disables_before_creating_file(self):
+        warnings: list[str] = []
+        writer = audit_log.AuditLogWriter(
+            self.artifacts_dir,
+            timestamp="20261223-120000-000004",
+            warn=warnings.append,
+        )
+        self.assertFalse(writer.write({"record": "bad", "value": object()}))
+        self.assertFalse(writer.write({"record": "valid"}))
+        self.assertEqual(len(warnings), 1)
+        self.assertIsNone(writer.path)
+        self.assertFalse(self.artifacts_dir.exists())
+
+
+def _qualification(qualified: bool = True) -> location.QualificationResult:
+    return location.QualificationResult(
+        qualified=qualified,
+        source="deterministic",
+        verdict="in_campania" if qualified else "not_campania",
+        cues=(
+            location.Cue("strong_positive", "lives_in", "Lives in: Napoli"),
+        )
+        if qualified
+        else (),
+        evidence=("Lives in: Napoli",) if qualified else (),
+        reason="Test qualifier reason.",
+    )
+
+
+class ProfileAuditRecordTests(unittest.TestCase):
+    def test_sent_record_contains_all_reached_fields(self):
+        text_prompt = profile_mod.Prompt(
+            kind="text",
+            topic="Il mio posto preferito",
+            answer="Sono curiosa.",
+        )
+        option_prompt = profile_mod.Prompt(
+            kind="option",
+            topic="Due verità",
+            options=("Amo la cucina", "Ho un gatto"),
+        )
+        profile = profile_mod.Profile(
+            name="Sofia",
+            prompts=(text_prompt, option_prompt),
+            vitals=(
+                profile_mod.Vital("Age", "28"),
+                profile_mod.Vital("Lives in", "Napoli"),
+            ),
+        )
+        record = audit_log.build_profile_record(
+            sequence=2, profile=profile, complete=True, scrolls=3
+        )
+        record.set_qualification(_qualification())
+        result = ranker_mod.RankingResult(
+            selected_id="p1",
+            order=("p1", "p2"),
+            reason="Best conversation starter.",
+        )
+        record.set_ranking(
+            result, ranker_mod.build_candidates(profile)
+        )
+        record.set_selected_prompt(text_prompt)
+        record.opener = "Ma sei mio padre"
+        self.assertEqual(
+            record.to_dict("sent"),
+            {
+                "record": "profile",
+                "sequence": 2,
+                "profile_name": "Sofia",
+                "vitals": [
+                    {"label": "Age", "value": "28"},
+                    {"label": "Lives in", "value": "Napoli"},
+                ],
+                "extraction": {"complete": True, "scrolls": 3},
+                "qualification": {
+                    "source": "deterministic",
+                    "verdict": "in_campania",
+                    "cues": ["Lives in: Napoli"],
+                    "evidence": ["Lives in: Napoli"],
+                    "reason": "Test qualifier reason.",
+                },
+                "ranking": {
+                    "order": [
+                        {
+                            "id": "p1",
+                            "kind": "text",
+                            "topic": "Il mio posto preferito",
+                        },
+                        {
+                            "id": "p2",
+                            "kind": "option",
+                            "topic": "Due verità",
+                        },
+                    ],
+                    "reason": "Best conversation starter.",
+                },
+                "selected_prompt": {
+                    "kind": "text",
+                    "topic": "Il mio posto preferito",
+                    "answer": "Sono curiosa.",
+                    "options": [],
+                },
+                "opener": "Ma sei mio padre",
+                "status": "sent",
+            },
+        )
+
+    def test_skipped_record_leaves_unreached_stages_null(self):
+        first_prompt = profile_mod.Prompt(
+            kind="option",
+            topic="Due verità",
+            options=("Amo la cucina", "Ho un gatto"),
+        )
+        profile = profile_mod.Profile(
+            name="Alex",
+            prompts=(first_prompt,),
+            vitals=(profile_mod.Vital("Lives in", "Milano"),),
+        )
+        record = audit_log.build_profile_record(
+            sequence=1, profile=profile, complete=False, scrolls=5
+        )
+        record.set_qualification(_qualification(qualified=False))
+        data = record.to_dict("skipped")
+        self.assertIsNone(data["ranking"])
+        self.assertIsNone(data["selected_prompt"])
+        self.assertIsNone(data["opener"])
+        self.assertEqual(data["status"], "skipped")
+        self.assertEqual(data["profile_name"], "Alex")
+        self.assertEqual(data["extraction"], {"complete": False, "scrolls": 5})
+        self.assertEqual(data["qualification"]["verdict"], "not_campania")
+        self.assertEqual(data["qualification"]["cues"], [])
+
+    def test_failure_stop_record_preserves_only_reached_stages(self):
+        prompt = profile_mod.Prompt(
+            kind="text", topic="Weekend plans", answer="I love hiking."
+        )
+        profile = profile_mod.Profile(
+            name="Sofia", prompts=(prompt,), vitals=()
+        )
+        record = audit_log.build_profile_record(
+            sequence=1, profile=profile, complete=True, scrolls=0
+        )
+        record.set_qualification(_qualification())
+
+        ranking_failed = record.to_dict("ranking_failed")
+        self.assertIsNotNone(ranking_failed["qualification"])
+        self.assertIsNone(ranking_failed["ranking"])
+        self.assertIsNone(ranking_failed["selected_prompt"])
+        self.assertIsNone(ranking_failed["opener"])
+        self.assertEqual(ranking_failed["status"], "ranking_failed")
+
+        result = ranker_mod.RankingResult(
+            selected_id="p1", order=("p1",), reason="Reason."
+        )
+        record.set_ranking(result, ranker_mod.build_candidates(profile))
+        record.set_selected_prompt(prompt)
+        opener_failed = record.to_dict("opener_generation_failed")
+        self.assertIsNotNone(opener_failed["ranking"])
+        self.assertIsNotNone(opener_failed["selected_prompt"])
+        self.assertIsNone(opener_failed["opener"])
+        self.assertEqual(opener_failed["status"], "opener_generation_failed")
+
+    def test_photo_prompt_record_uses_description_without_screenshot_path(
+        self,
+    ):
+        photo_prompt = profile_mod.Prompt(
+            kind="photo",
+            topic="La mia foto",
+            screenshot_path="/tmp/secret/photo-prompt-1.png",
+        )
+        profile = profile_mod.Profile(
+            name="Sofia", prompts=(photo_prompt,), vitals=()
+        )
+        record = audit_log.build_profile_record(
+            sequence=1, profile=profile, complete=True, scrolls=1
+        )
+        record.set_qualification(_qualification())
+        result = ranker_mod.RankingResult(
+            selected_id="p1",
+            order=("p1",),
+            reason="Only photo.",
+            photo_description="Una spiaggia al tramonto.",
+        )
+        record.set_ranking(
+            result,
+            ranker_mod.build_candidates(
+                profile, {"La mia foto": photo_prompt.screenshot_path}
+            ),
+        )
+        record.set_selected_prompt(photo_prompt, result.photo_description)
+        record.opener = "Bel tramonto"
+        data = record.to_dict("sent")
+        self.assertEqual(
+            data["selected_prompt"],
+            {
+                "kind": "photo",
+                "topic": "La mia foto",
+                "photo_description": "Una spiaggia al tramonto.",
+            },
+        )
+        serialized = json.dumps(data, ensure_ascii=False)
+        self.assertNotIn("photo-prompt-1.png", serialized)
+        self.assertNotIn("/tmp/secret", serialized)
+        self.assertNotIn("screenshot_path", serialized)
+
+
+if __name__ == "__main__":
+    unittest.main()
