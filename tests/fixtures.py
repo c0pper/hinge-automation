@@ -1,0 +1,418 @@
+"""Shared helpers for synthetic accessibility node fixtures.
+
+Tests never touch a real phone: every node list is built from these helpers
+with deterministic text, content-desc and bounds centres.
+"""
+
+from __future__ import annotations
+
+from typing import Iterable
+
+from hinge_auto import ranker as ranker_mod
+from hinge_auto.ui import Node
+
+
+def node(text: str = "", desc: str = "", center: tuple[int, int] = (540, 1200)) -> Node:
+    """Build one synthetic accessibility node."""
+    return Node(text=text, desc=desc, center=center)
+
+
+def pos_node(
+    text: str = "", desc: str = "", *, y: int, x: int = 540, height: int = 40
+) -> Node:
+    """Build a synthetic node with explicit vertical bounds for scrolling."""
+    top = y - height // 2
+    bottom = y + height // 2
+    return Node(
+        text=text,
+        desc=desc,
+        center=(x, y),
+        bounds=(x - 100, top, x + 100, bottom),
+    )
+
+
+def scroll_snapshot(
+    content: Iterable[Node] = (),
+    *,
+    name: str = "Sofia",
+    like_labels: Iterable[str | tuple[str, int]] = ("Like photo",),
+    include_skip: bool = True,
+    include_save: bool = True,
+    include_chrome: bool = True,
+    include_name: bool = True,
+    like_y: int = 2100,
+    skip_y: int = 2050,
+    save_y: int = 1900,
+) -> list[Node]:
+    """Build one scroll viewport with positioned profile content and chrome."""
+    nodes: list[Node] = []
+    if include_chrome:
+        nodes.extend(
+            [
+                pos_node(desc="Dating Preferences", y=120, x=100),
+                pos_node(desc="Signals filter, Off", y=170, x=280),
+                pos_node(desc="Gender filter options", y=170, x=560),
+                pos_node(desc="Discover", y=2200, x=100),
+                pos_node(desc="Standouts", y=2200, x=320),
+                pos_node(desc="Likes You", y=2200, x=540),
+                pos_node(desc="Matches", y=2200, x=760),
+                pos_node(desc="Profile Hub", y=2200, x=980),
+                pos_node(desc="More", y=130, x=990),
+                pos_node(desc="Undo last skip", y=130, x=850),
+            ]
+        )
+    if include_name:
+        nodes.append(pos_node(text=name, y=450))
+    if include_save:
+        nodes.append(
+            pos_node(desc=f"Save {name}'s profile for later", y=save_y, x=130)
+        )
+    if include_skip:
+        nodes.append(pos_node(desc=f"Skip {name}", y=skip_y))
+    for entry in like_labels:
+        if isinstance(entry, tuple):
+            label, y = entry
+        else:
+            label, y = entry, like_y
+        nodes.append(pos_node(desc=label, y=y, x=900))
+    nodes.extend(content)
+    return nodes
+
+
+def text_prompt_nodes(
+    topic: str,
+    answer: str,
+    *,
+    y: int = 800,
+    combined: bool = False,
+) -> list[Node]:
+    """Build a text prompt card, either combined or split across nodes."""
+    if combined:
+        return [pos_node(desc=f"Prompt: {topic} Answer: {answer}", y=y)]
+    return [
+        pos_node(desc=f"Prompt: {topic}", y=y),
+        pos_node(desc=f"Answer: {answer}", y=y + 60),
+    ]
+
+
+def option_prompt_nodes(
+    topic: str,
+    options: Iterable[str],
+    *,
+    y: int = 800,
+) -> list[Node]:
+    """Build an option prompt card with ordered Option lines."""
+    nodes = [pos_node(desc=f"Prompt: {topic}", y=y)]
+    for offset, option in enumerate(options, start=1):
+        nodes.append(pos_node(desc=f"Option: {option}", y=y + offset * 60))
+    return nodes
+
+
+def photo_prompt_nodes(
+    title: str,
+    *,
+    name: str = "Sofia",
+    y: int = 800,
+    include_photo: bool = True,
+) -> list[Node]:
+    """Build a photo prompt heading and its attached photo card marker."""
+    nodes = [pos_node(desc=f"Photo prompt: {title}", y=y)]
+    if include_photo:
+        nodes.append(pos_node(desc=f"{name}'s photo", y=y + 80))
+    return nodes
+
+
+def vitals_nodes(
+    pairs: Iterable[tuple[str, str]],
+    *,
+    y: int = 800,
+    combined: bool = True,
+) -> list[Node]:
+    """Build vital fields either as `Label: Value` or separate label/value."""
+    nodes: list[Node] = []
+    current_y = y
+    for label, value in pairs:
+        if combined:
+            nodes.append(pos_node(desc=f"{label}: {value}", y=current_y))
+            current_y += 50
+        else:
+            nodes.append(pos_node(desc=label, y=current_y))
+            nodes.append(pos_node(text=value, y=current_y + 25))
+            current_y += 70
+    return nodes
+
+
+def video_card_nodes(
+    title: str,
+    *,
+    name: str = "Sofia",
+    y: int = 800,
+    elapsed: str = "2 seconds",
+    include_prompt: bool = True,
+    include_controls: bool = True,
+) -> list[Node]:
+    """Build an excluded video card with volatile playback labels."""
+    nodes: list[Node] = []
+    if include_prompt:
+        nodes.append(pos_node(desc=f"Video prompt: {title}", y=y))
+    nodes.append(pos_node(desc=f"{name}'s video", y=y + 80))
+    if include_controls:
+        nodes.append(pos_node(desc=f"Elapsed time: {elapsed}", y=y + 120))
+        nodes.append(pos_node(desc="Unmute video", y=y + 150))
+    return nodes
+
+
+def trailing_video_snapshots(
+    *,
+    name: str = "Sofia",
+    elapsed_values: Iterable[str] = ("1 second", "2 seconds", "3 seconds"),
+    base_content: Iterable[Node] = (),
+) -> list[list[Node]]:
+    """Snapshots of the same profile where only trailing video time changes."""
+    base = list(base_content)
+    snapshots: list[list[Node]] = []
+    for elapsed in elapsed_values:
+        content = base + video_card_nodes(
+            "Watch this", name=name, y=1200, elapsed=elapsed
+        )
+        snapshots.append(scroll_snapshot(content, name=name))
+    return snapshots
+
+
+def nodes_from(entries: Iterable[tuple[str, str]]) -> list[Node]:
+    """Build nodes from (text, desc) pairs with incrementing centres."""
+    result = []
+    for index, (text, desc) in enumerate(entries):
+        result.append(Node(text=text, desc=desc, center=(100, 100 + index * 50)))
+    return result
+
+
+def discover_nodes(
+    name: str = "Sofia",
+    topic: str = "Il mio posto preferito",
+    answer: str = "Sono una persona curiosa e amo cucinare la domenica sera.",
+    *,
+    like_label: str = "Like photo",
+    combined_prompt: bool = False,
+    extra: Iterable[Node] = (),
+) -> list[Node]:
+    """Build a synthetic Discover profile node list shaped like real dumps."""
+    nodes = [
+        Node(text="Discover", center=(100, 2200)),
+        Node(text="Standouts", center=(200, 2200)),
+        Node(text="Likes", center=(300, 2200)),
+        Node(text="Matches", center=(400, 2200)),
+        Node(text=name, center=(540, 500)),
+        Node(desc=f"Save {name}'s profile for later", center=(980, 180)),
+        Node(desc="Undo last skip", center=(200, 1900)),
+        Node(desc="More", center=(1000, 100)),
+        Node(desc="Skip " + name, center=(540, 2100)),
+        Node(desc=like_label, center=(800, 2100)),
+    ]
+    if combined_prompt:
+        nodes.append(
+            Node(text=f"Prompt: {topic} Answer: {answer}", center=(540, 800))
+        )
+    else:
+        nodes.append(Node(text=f"Prompt: {topic}", center=(540, 800)))
+        nodes.append(Node(text=f"Answer: {answer}", center=(540, 900)))
+    nodes.extend(extra)
+    return nodes
+
+
+def composer_nodes(
+    input_label: str = "Edit comment",
+    send_label: str = "Send like",
+    *,
+    with_message: bool = False,
+    extra: Iterable[Node] = (),
+) -> list[Node]:
+    """Sanitized fixture shaped like the captured like/comment composer."""
+    if with_message and send_label == "Send like":
+        send_label = "Send like with message"
+    rose_label = "Send a Rose with message" if with_message else "Send a Rose"
+    nodes = [
+        Node(desc=input_label, center=(540, 1167)),
+        Node(desc=rose_label, center=(258, 1366)),
+        Node(desc=send_label, center=(708, 1366)),
+    ]
+    nodes.extend(extra)
+    return nodes
+
+
+def send_confirmation_nodes(
+    *,
+    include_confirm: bool = True,
+    extra: Iterable[Node] = (),
+) -> list[Node]:
+    """Sanitized fixture shaped like the captured Rose upsell send sheet."""
+    nodes = [
+        Node(desc="Close sheet", center=(540, 592)),
+        Node(text="Send a Rose instead?", center=(540, 1548)),
+        Node(
+            text=(
+                "Upgrade your Like to a Rose to be seen first and increase "
+                "your chance of a match."
+            ),
+            center=(540, 1753),
+        ),
+        Node(text="Send a Rose", center=(539, 2029)),
+    ]
+    if include_confirm:
+        nodes.append(Node(text="Send Like anyway", center=(539, 2208)))
+    nodes.extend(extra)
+    return nodes
+
+
+def limit_nodes(
+    message: str = "You're out of likes for today",
+    extra: Iterable[Node] = (),
+) -> list[Node]:
+    """Fixture for the out-of-likes / subscription prompt."""
+    nodes = [
+        Node(text=message, center=(540, 1000)),
+        Node(text="Get Hinge+", center=(540, 1500)),
+        Node(text="Upgrade", center=(540, 1600)),
+    ]
+    nodes.extend(extra)
+    return nodes
+
+
+def unknown_nodes(label: str = "Unexpected dialog") -> list[Node]:
+    return [Node(text=label, center=(540, 1200)), Node(text="OK", center=(540, 1500))]
+
+
+class FakeRanker:
+    """In-memory ranker returning a deterministic candidate order."""
+
+    def __init__(
+        self,
+        selected_id: str | None = None,
+        *,
+        error: Exception | None = None,
+        photo_description: str = "",
+        opener: str | None = None,
+        opener_error: Exception | None = None,
+    ) -> None:
+        self.selected_id = selected_id
+        self.error = error
+        self.photo_description = photo_description
+        self.opener = opener
+        self.opener_error = opener_error
+        self.calls: list[dict] = []
+        self.opener_calls: list[dict] = []
+
+    def rank(self, profile, *, screenshots=None):
+        self.calls.append(
+            {"profile": profile, "screenshots": dict(screenshots or {})}
+        )
+        if self.error is not None:
+            raise self.error
+        candidates = ranker_mod.build_candidates(profile, screenshots)
+        if not candidates:
+            raise ranker_mod.InvalidRankingResult("no candidates")
+        ids = [candidate.id for candidate in candidates]
+        selected = self.selected_id or ids[0]
+        if selected not in ids:
+            raise ranker_mod.InvalidRankingResult(
+                f"test ranker selected unknown id {selected}"
+            )
+        order = [selected] + [candidate_id for candidate_id in ids if candidate_id != selected]
+        description = self.photo_description
+        if not description and selected:
+            chosen = next(c for c in candidates if c.id == selected)
+            if chosen.kind == "photo":
+                description = "Una foto bellissima"
+        return ranker_mod.RankingResult(
+            selected_id=selected,
+            order=tuple(order),
+            reason="Test ranker selection.",
+            photo_description=description,
+        )
+
+    def write_opener(
+        self,
+        profile,
+        prompt=None,
+        photo_description: str = "",
+        inspiration=(),
+    ) -> str:
+        selected_prompt = prompt if prompt is not None else profile.selected_prompt
+        self.opener_calls.append(
+            {
+                "profile": profile,
+                "prompt": selected_prompt,
+                "photo_description": photo_description,
+                "inspiration": list(inspiration),
+            }
+        )
+        if self.opener_error is not None:
+            raise self.opener_error
+        if self.opener is not None:
+            return self.opener
+        topic = selected_prompt.topic if selected_prompt is not None else profile.topic
+        return f"Opener generato per {profile.name}: {topic}"
+
+
+class FakeDriver:
+    """In-memory driver that records every side effect for offline tests."""
+
+    def __init__(
+        self,
+        nodes: Iterable[Node] = (),
+        *,
+        foreground: str = "co.hinge.app",
+        on_tap=None,
+        on_swipe=None,
+    ) -> None:
+        self.nodes = list(nodes)
+        self.foreground = foreground
+        self.on_tap = on_tap
+        self.on_swipe = on_swipe
+        self.taps: list[Node] = []
+        self.swipes: list[tuple[tuple[int, int], tuple[int, int], int]] = []
+        self.typed: list[str] = []
+        self.keys: list[str] = []
+        self.screenshots: list[str] = []
+        self.dump_calls = 0
+
+    def dump(self) -> list[Node]:
+        self.dump_calls += 1
+        return list(self.nodes)
+
+    def foreground_package(self) -> str:
+        return self.foreground
+
+    def tap(self, node: Node) -> None:
+        self.taps.append(node)
+        if self.on_tap is not None:
+            self.on_tap(self, node)
+
+    def swipe(
+        self,
+        start: tuple[int, int],
+        end: tuple[int, int],
+        duration_ms: int = 300,
+    ) -> None:
+        self.swipes.append((tuple(start), tuple(end), duration_ms))
+        if self.on_swipe is not None:
+            self.on_swipe(self, start, end, duration_ms)
+
+    def type_text(self, text: str) -> None:
+        self.typed.append(text)
+
+    def keyevent(self, code: str | int) -> None:
+        self.keys.append(str(code))
+
+    def screenshot(self, path) -> str:
+        self.screenshots.append(str(path))
+        return str(path)
+
+    @property
+    def input_calls(self) -> int:
+        """Action inputs (taps, typed text, key events); excludes scrolls."""
+        return len(self.taps) + len(self.typed) + len(self.keys)
+
+    @property
+    def scroll_calls(self) -> int:
+        return len(self.swipes)
