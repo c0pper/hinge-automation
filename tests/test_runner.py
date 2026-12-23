@@ -19,9 +19,12 @@ from tests.fixtures import (
     composer_nodes,
     discover_nodes,
     limit_nodes,
+    opener_example,
+    opener_examples,
     photo_prompt_nodes,
     scroll_snapshot,
     send_confirmation_nodes,
+    sender_persona,
     text_prompt_nodes,
     unknown_nodes,
     vitals_nodes,
@@ -44,7 +47,8 @@ def make_config(**overrides) -> runner.Config:
         qualification=runner.QualificationConfig(
             model="opencode-go/deepseek-v4.1-flash", timeout_sec=20.0
         ),
-        openers=["Ma sei mio padre", "Bel maglione bro"],
+        openers=opener_examples(),
+        sender=sender_persona(),
         max_likes=5,
         settle_delay_sec=0.0,
         timeout_sec=1.0,
@@ -86,6 +90,19 @@ class PhotoWritingDriver(FakeDriver):
         target.write_bytes(b"\x89PNG-dummy")
         self.screenshots.append(str(target))
         return str(target)
+
+
+class PhotoCaptureComposerFlowDriver(ComposerFlowDriver):
+    """Composer flow driver that creates temp photo captures on disk."""
+
+    def screenshot(self, path) -> str:
+        if "hinge-photo-prompts-" in str(path):
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"\x89PNG-dummy")
+            self.screenshots.append(str(target))
+            return str(target)
+        return super().screenshot(path)
 
 
 class ScrollFlowDriver(FakeDriver):
@@ -146,7 +163,7 @@ class RunnerTests(unittest.TestCase):
             answer="Sono Giulia e amo la cucina.",
         )
         driver = ComposerFlowDriver(discover_nodes(), next_profile)
-        config = make_config(max_likes=1, openers=["Ma sei mio padre"])
+        config = make_config(max_likes=1, openers=(opener_example("Ma sei mio padre"),))
         fake = FakeRanker()
         result, _ = self.run_with_clock(driver, config, ranker=fake)
 
@@ -163,7 +180,14 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len(driver.screenshots), 1)
         self.assertIn("stop-max_likes_reached", result.screenshot_path)
         self.assertEqual(len(fake.opener_calls), 1)
-        self.assertEqual(fake.opener_calls[0]["inspiration"], ["Ma sei mio padre"])
+        self.assertEqual(
+            fake.opener_calls[0]["inspiration"],
+            [opener_example("Ma sei mio padre")],
+        )
+        self.assertEqual(fake.opener_calls[0]["sender"], config.sender)
+        self.assertEqual(
+            fake.opener_calls[0]["ranking_reason"], "Test ranker selection."
+        )
 
     def test_skip_non_qualifying_profile_without_sending(self):
         first = discover_nodes(
@@ -194,7 +218,7 @@ class RunnerTests(unittest.TestCase):
     def test_unconfirmed_send_is_not_counted(self):
         original = discover_nodes()
         driver = ComposerFlowDriver(original, original)
-        config = make_config(openers=["Ma sei mio padre"])
+        config = make_config(openers=(opener_example("Ma sei mio padre"),))
         result, _ = self.run_with_clock(driver, config)
 
         self.assertEqual(result.stop_reason, runner.STOP_UNCONFIRMED_SEND)
@@ -213,7 +237,7 @@ class RunnerTests(unittest.TestCase):
             discover_nodes(), discover_nodes(), include_confirm=False
         )
         result, _ = self.run_with_clock(
-            driver, make_config(openers=["Ma sei mio padre"])
+            driver, make_config(openers=(opener_example("Ma sei mio padre"),))
         )
         self.assertEqual(result.stop_reason, runner.STOP_LIKE_FLOW_FAILED)
         self.assertEqual(result.likes_sent, 0)
@@ -264,7 +288,10 @@ class RunnerTests(unittest.TestCase):
         driver = TwoProfileDriver()
         config = make_config(
             max_likes=2,
-            openers=["Ma sei mio padre", "Bel maglione bro"],
+            openers=(
+                opener_example("Ma sei mio padre"),
+                opener_example("Bel maglione bro", kind="photo"),
+            ),
         )
         fake = FakeRanker()
         result, _ = self.run_with_clock(driver, config, ranker=fake)
@@ -317,7 +344,7 @@ class RunnerTests(unittest.TestCase):
         driver = ComposerFlowDriver(first, next_profile)
         config = make_config(
             max_likes=1,
-            openers=["Ma sei mio padre"],
+            openers=(opener_example("Ma sei mio padre"),),
         )
         fake = FakeRanker(selected_id="p2")
         result, _ = self.run_with_clock(driver, config, ranker=fake)
@@ -332,7 +359,12 @@ class RunnerTests(unittest.TestCase):
             "Second",
         )
         self.assertEqual(
-            fake.opener_calls[0]["inspiration"], ["Ma sei mio padre"]
+            fake.opener_calls[0]["inspiration"],
+            [opener_example("Ma sei mio padre")],
+        )
+        self.assertEqual(fake.opener_calls[0]["sender"], config.sender)
+        self.assertEqual(
+            fake.opener_calls[0]["ranking_reason"], "Test ranker selection."
         )
 
     def test_opener_generation_failure_stops_fail_closed_without_like(self):
@@ -372,7 +404,7 @@ class RunnerTests(unittest.TestCase):
             topic="La mia domenica",
             answer="Sono Giulia e cucino.",
         )
-        driver = ComposerFlowDriver(nodes, next_profile)
+        driver = PhotoCaptureComposerFlowDriver(nodes, next_profile)
         config = make_config(
             max_likes=1,
         )
@@ -387,6 +419,16 @@ class RunnerTests(unittest.TestCase):
             fake.opener_calls[0]["photo_description"],
             "Una spiaggia al tramonto.",
         )
+        photo_path = fake.opener_calls[0]["photo_path"]
+        self.assertTrue(photo_path)
+        self.assertEqual(photo_path, driver.screenshots[0])
+        self.assertTrue(fake.opener_calls[0]["photo_exists"])
+        self.assertEqual(fake.opener_calls[0]["sender"], config.sender)
+        self.assertEqual(
+            fake.opener_calls[0]["ranking_reason"], "Test ranker selection."
+        )
+        self.assertFalse(Path(photo_path).exists())
+        self.assertFalse(Path(photo_path).parent.exists())
 
     def test_taps_selected_cards_own_like_control_not_first_visible(self):
         first = scroll_snapshot(
@@ -403,7 +445,7 @@ class RunnerTests(unittest.TestCase):
             answer="Sono Giulia e cucino.",
         )
         driver = ComposerFlowDriver(first, next_profile)
-        config = make_config(max_likes=1, openers=["Ma sei mio padre"])
+        config = make_config(max_likes=1, openers=(opener_example("Ma sei mio padre"),))
         fake = FakeRanker(selected_id="p2")
         result, _ = self.run_with_clock(driver, config, ranker=fake)
         self.assertEqual(result.stop_reason, runner.STOP_MAX_LIKES_REACHED)
@@ -429,7 +471,7 @@ class RunnerTests(unittest.TestCase):
             answer="Sono Giulia e cucino.",
         )
         driver = ScrollFlowDriver(top, bottom, next_profile)
-        config = make_config(max_likes=1, openers=["Ma sei mio padre"])
+        config = make_config(max_likes=1, openers=(opener_example("Ma sei mio padre"),))
         fake = FakeRanker(selected_id="p1")
         result, _ = self.run_with_clock(driver, config, ranker=fake)
         self.assertEqual(result.stop_reason, runner.STOP_MAX_LIKES_REACHED)
@@ -447,7 +489,7 @@ class RunnerTests(unittest.TestCase):
             like_labels=(),
         )
         driver = FakeDriver(nodes)
-        config = make_config(openers=["Ma sei mio padre"])
+        config = make_config(openers=(opener_example("Ma sei mio padre"),))
         fake = FakeRanker(selected_id="p1")
         result, _ = self.run_with_clock(driver, config, ranker=fake)
         self.assertEqual(
@@ -649,6 +691,38 @@ class RunnerTests(unittest.TestCase):
                 self.assertFalse(capture.exists())
                 self.assertFalse(capture.parent.exists())
 
+    def test_live_skip_cleans_temp_photo_captures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            nodes = scroll_snapshot(
+                [
+                    *text_prompt_nodes("Primo", "Sono curiosa.", y=700),
+                    *photo_prompt_nodes("La mia foto", name="Sofia", y=1000),
+                ],
+                name="Sofia",
+            )
+            driver = PhotoWritingDriver(nodes)
+
+            def on_tap(driver, node):
+                if states.has_label([node], states.SKIP_PATTERN):
+                    driver.nodes = limit_nodes()
+
+            driver.on_tap = on_tap
+            config = make_config(artifacts_dir=str(Path(tmp) / "artifacts"))
+            result, _ = self.run_with_clock(
+                driver, config, qualifier=FakeQualifier(qualified=False)
+            )
+            self.assertEqual(result.stop_reason, runner.STOP_LIMIT_REACHED)
+            self.assertEqual(result.skipped, 1)
+            captures = [
+                Path(path)
+                for path in driver.screenshots
+                if "photo-prompt-" in path
+            ]
+            self.assertTrue(captures)
+            for capture in captures:
+                self.assertFalse(capture.exists())
+                self.assertFalse(capture.parent.exists())
+
     def test_audit_records_sent_profile_and_max_likes_run(self):
         next_profile = discover_nodes(
             name="Giulia",
@@ -656,7 +730,7 @@ class RunnerTests(unittest.TestCase):
             answer="Sono Giulia e amo la cucina.",
         )
         driver = ComposerFlowDriver(discover_nodes(), next_profile)
-        config = make_config(max_likes=1, openers=["Ma sei mio padre"])
+        config = make_config(max_likes=1, openers=(opener_example("Ma sei mio padre"),))
         writer = FakeAuditWriter()
         result, _ = self.run_with_clock(
             driver, config, ranker=FakeRanker(), audit_writer=writer
@@ -842,7 +916,7 @@ class RunnerTests(unittest.TestCase):
         writer = FakeAuditWriter()
         result, _ = self.run_with_clock(
             driver,
-            make_config(openers=["Ma sei mio padre"]),
+            make_config(openers=(opener_example("Ma sei mio padre"),)),
             audit_writer=writer,
         )
         self.assertEqual(result.stop_reason, runner.STOP_UNCONFIRMED_SEND)
@@ -931,7 +1005,7 @@ class RunnerTests(unittest.TestCase):
             driver = ComposerFlowDriver(discover_nodes(), next_profile)
             config = make_config(
                 max_likes=1,
-                openers=["Ma sei mio padre"],
+                openers=(opener_example("Ma sei mio padre"),),
                 artifacts_dir=str(blocked),
             )
             stderr = io.StringIO()

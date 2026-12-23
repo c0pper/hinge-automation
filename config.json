@@ -7,25 +7,156 @@
     "extra_tie_only_cues": []
   },
   "openers": [
-    "Ma sei mio padre",
-    "Riconosco una JoJo pose quando la vedo",
-    "Dove hai incontrato i BTS??",
-    "Guardi il diario della speziale?",
-    "Hello?àHello?àgHello?à",
-    "Teresa, per favore, se io fossi al tuo posto farei meglio a preservare questo nostro rimasuglio di un'intesa",
-    "Bel maglione bro",
-    "Duh, un classico! Chi non vorrebbe essere chiamato da qualcuno con cose tanto fascino? Hai mai pensato a chi vorresti dedicargli una serata in stile Elio?",
-    "Quali numeri preferisci tra: 36, 5055 e 256?",
-    "Il cuore lo riscalda, ma poi come la mettiamo con la bolletta del gas?",
-    "Musica come scusa per stare vicini nello stesso spazio vibrazionale... sei più da palco lontano o prima fila col sudore del cantante addosso?",
-    "Approvo pienamente. Anche io trovo che il rispetto sia la base di tutto. Qual è stata l'ultima volta che hai dovuto difendere il tuo concetto di rispetto?",
-    "Ecco perché mi piaci già, vedo che giochi sporco. Qual è stato il tuo colpo basso migliore?",
-    "Se potessi giocare a Pathfinder in qualsiasi luogo del mondo, dove sarebbe la tua ambientazione ideale?",
-    "Che fortuna la laurea a palazzo di mesnil! Ciao ex collega di uni",
-    "In genere sono o nell'armadio o nel frigorifero",
-    "Ciao, guarda steins;gate. Ciao",
-    "Plutone si o Plutone no?"
+    {
+      "kind": "text",
+      "prompt": "Apparently, my life's soundtrack is",
+      "answer": "pino daniele, enzo avitabile, beatles, rino gaetano, james senese, FABIO CONCATOtoquinho, lucio dalla, battiato, strokes ecc ecc",
+      "opener": "Ma sei mio padre"
+    },
+    {
+      "kind": "text",
+      "prompt": "Don't hate me if I",
+      "answer": "Sono una trentenne campana. Cerco solo appassionati di anime/manga over 28 con cui andare alle fiere o commentare l'ultimo episodio di qualche anime. Cercasi amici per organizzare serate giochi da tavolo!",
+      "opener": "Guardi il diario della speziale?"
+    },
+    {
+      "kind": "photo",
+      "opener": "Bel maglione bro"
+    },
+    {
+      "kind": "text",
+      "prompt": "Il mio libro LGBTQIA+ preferito è",
+      "answer": "Chiamami col tuo nome (duh)",
+      "opener": "Duh, un classico! Chi non vorrebbe essere chiamato da qualcuno con cosi tanto fascino? Hai mai pensato a chi vorresti dedicargli una serata in stile Elio?"
+    },
+    {
+      "kind": "text",
+      "prompt": "Una cosa inutile che ricordo è",
+      "answer": "Numeri particolari che mi piacciono, alcune date storiche e altri che non hanno alcun senso ad essere nel mio cervello ma ci sono",
+      "opener": "Quali numeri preferisci tra: 36, 5055 e 256?"
+    },
+    {
+      "kind": "text",
+      "prompt": "Mi vanterò di te con gli amici se",
+      "answer": "Hai un sorriso che riscalda il cuore",
+      "opener": "Il cuore lo riscalda, ma poi come la mettiamo con la bolletta del gas?"
+    },
+    {
+      "kind": "text",
+      "prompt": "Insieme potremmo",
+      "answer": "andare a un concerto (anche a caso, di chiunque, l’importante è la musica)",
+      "opener": "Musica come scusa per stare vicini nello stesso spazio vibrazionale... sei più da palco lontano o prima fila col sudore del cantante addosso?"
+    },
+    {
+      "kind": "text",
+      "prompt": "Cose da nerd: la mia preferita è",
+      "answer": "Giochi da tavolo e di ruolo<br>Dicono che non so perdere per questo vinco sempre 🙊",
+      "opener": "Ecco perché mi piaci già, vedo che giochi sporco. Qual è stato il tuo colpo basso migliore?"
+    },
+    {
+      "kind": "text",
+      "prompt": "La mia domenica tipo",
+      "answer": "Giocare a pathfinder",
+      "opener": "Se potessi giocare a Pathfinder in qualsiasi luogo del mondo, dove sarebbe la tua ambientazione ideale?"
+    },
+    {
+      "kind": "text",
+      "prompt": "My proudest moment",
+      "opener": "Che fortuna la laurea a palazzo di mesnil! Ciao ex collega di uni"
+    },
+    {
+      "kind": "text",
+      "prompt": "Le cose che cerco",
+      "answer": "Di solito non le trovo",
+      "opener": "In genere sono o nell'armadio o nel frigorifero"
+    },
+    {
+      "kind": "text",
+      "prompt": "I go crazy for",
+      "answer": "Fumetti, Anime e Manga, Cosplay, Fiere, Movies (soprattutto Sci-Fi, Thriller, Horror), serie TV e Giochi! (Adesso in fissa con Baldur's Gate 3, FFXIV e Once Human. Adesso persa nel mondo di Elden Ring)",
+      "opener": "Ciao, cosa ne pensi di steins;gate. Ciao"
+    },
+    {
+      "kind": "text",
+      "prompt": "A random fact I love is",
+      "answer": "L'ordine dei pianeti 🪐",
+      "opener": "Plutone pianeta o Plutone non pianeta?"
+    }
   ],
+  "sender": {
+    "gender": "male",
+    "age": 33,
+    "city_or_neighbourhood": "Quartieri spagnoli",
+    "languages": [
+      "Italiano",
+      "english",
+      "russian",
+      "spanish",
+      "japanese"
+    ],
+    "job_or_study": "Software engineer, laureato in traduzione specialistica e mediazione linguistica all'Orientale di napoli",
+    "looking_for": "conoscere nuove persone",
+    "interests": [
+      "Artificial Intelligence & Natural Language Processing",
+      "Knowledge Engineering & Large Language Models",
+      "Software Development & Web Development (Python, Astro, React)",
+      "Linux & Open-Source Software",
+      "Self-Hosting, Homelabs & DevOps",
+      "Home Automation & Internet of Things (IoT)",
+      "Home Assistant & Embedded Systems (ESP32)",
+      "Cybersecurity & Computer Networking",
+      "Science & Technology Communication",
+      "Japanese Language & Culture",
+      "Hand Embroidery & Textile Crafts",
+      "Balcony Gardening & Plants",
+      "Cooking, Gastronomy & Meal Prep",
+      "Kettlebell, Total Body Fitness & Strength Training",
+      "Fat E-Biking, Roller Skating & Outdoor Activities",
+      "Camping, Nature & Long Walks",
+      "Travel & Cultural Exploration",
+      "Rhythm Games (Clone Hero)",
+      "Video Games & Gaming Culture",
+      "Fashion History",
+      "Cyberpunk Anime & Science Fiction (Serial Experiments Lain)",
+      "Personal Productivity & Minimalism",
+      "Smart Home Technology & Home Improvement",
+      "Geography, Cartography & Travel Mapping"
+    ],
+    "bio": "I'm a curious person who enjoys figuring out how things work, whether that's experimenting with new technologies, tinkering with my homelab, or finding ways to make everyday life a little more interesting.\n\nI work in Artificial Intelligence, developing language technologies. I enjoy what I do, especially the creative side of turning ideas into working prototypes.\n\nOutside work, I'm into cooking and expanding my culinary repertoire, balcony gardening, hand embroidery, gaming, comics, and cyberpunk anime. I enjoy learning Japanese, exploring new places, long walks, camping, and spending time in nature. Lately, I've also been getting into fitness and outdoor activities.\n\nI appreciate good conversations, intellectual curiosity, a bit of nerdiness, and people who are passionate about their interests. I'm equally happy exploring somewhere new or staying in for a homemade dinner and a good film.\n\nAlways curious, occasionally overambitious with hobbies, and usually working on some new project.",
+    "tone": [
+      "Casual",
+      "Direct",
+      "Curious",
+      "Natural and conversational",
+      "Dry humor",
+      "Playful sarcasm",
+      "Genuine interest",
+      "Thoughtful",
+      "Open-minded",
+      "Intellectually playful",
+      "Witty",
+      "Authentic",
+      "Understated",
+      "Enjoys intellectual banter",
+      "Dislikes scripted small talk",
+      "Dislikes cheesy lines and exaggerated enthusiasm"
+    ],
+    "emoji": "never",
+    "use_my_details": "Only when genuinely connected to the selected prompt; usually none or at most one detail; never force interests or biography.",
+    "never_mention": [
+      "appearance or body comments",
+      "religion",
+      "politics",
+      "ethnicity",
+      "sexual orientation",
+      "height",
+      "children or family plans",
+      "drinking, smoking, or drugs",
+      "explicit sexual content",
+      "invented facts or shared history",
+      "references to the automation, ranking, filters, or this tool"
+    ]
+  },
   "max_likes": 8,
   "enable_dnd": true,
   "settle_delay_sec": 0.5,

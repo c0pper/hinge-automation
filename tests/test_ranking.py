@@ -10,9 +10,12 @@ from hinge_auto import profile as profile_mod
 from hinge_auto import ranker, runner
 from tests.fixtures import (
     FakeRanker,
+    opener_example,
+    opener_examples,
     option_prompt_nodes,
     photo_prompt_nodes,
     scroll_snapshot,
+    sender_persona,
     text_prompt_nodes,
     video_card_nodes,
     vitals_nodes,
@@ -261,7 +264,9 @@ class ProfileRankerTests(unittest.TestCase):
         opener = ranker_obj.write_opener(
             profile,
             profile.prompts[1],
-            inspiration=["Ma sei mio padre", "Bel maglione bro"],
+            inspiration=opener_examples(),
+            sender=sender_persona(),
+            ranking_reason="Second prompt is strongest.",
         )
 
         self.assertEqual(opener, "Che bella domenica!")
@@ -277,8 +282,34 @@ class ProfileRankerTests(unittest.TestCase):
         self.assertIn("So suonare il piano", prompt)
         self.assertIn("Ma sei mio padre", prompt)
         self.assertIn("Bel maglione bro", prompt)
+        self.assertIn("Curious and direct.", prompt)
+        self.assertIn("Second prompt is strongest.", prompt)
         self.assertIn('{"opener":', prompt)
         self.assertIn("strict JSON", prompt)
+
+    def test_write_opener_attaches_only_selected_photo_screenshot(self):
+        client = FakeClient(json.dumps({"opener": "Che tramonto!"}))
+        ranker_obj = ranker.ProfileRanker(client)
+        profile = sample_profile()
+        ranker_obj.write_opener(
+            profile,
+            profile.prompts[2],
+            photo_description="Una spiaggia al tramonto.",
+            inspiration=opener_examples(),
+            sender=sender_persona(),
+            photo_path="/tmp/photo-1.png",
+        )
+        self.assertEqual(client.calls[0]["images"], ["/tmp/photo-1.png"])
+
+        client.calls.clear()
+        ranker_obj.write_opener(
+            profile,
+            profile.prompts[0],
+            inspiration=opener_examples(),
+            sender=sender_persona(),
+            photo_path="/tmp/photo-1.png",
+        )
+        self.assertEqual(client.calls[0]["images"], [])
 
     def test_write_opener_uses_selected_photo_description_when_provided(self):
         client = FakeClient(json.dumps({"opener": "Che tramonto!"}))
@@ -291,9 +322,11 @@ class ProfileRankerTests(unittest.TestCase):
             selected,
             profile.prompts[2],
             photo_description="Una spiaggia al tramonto.",
-            inspiration=["Ma sei mio padre"],
+            inspiration=[opener_example("Ma sei mio padre")],
+            sender=sender_persona(),
         )
         self.assertEqual(opener, "Che tramonto!")
+        self.assertEqual(client.calls[0]["images"], [])
         prompt = client.calls[0]["prompt"]
         self.assertIn("La mia foto preferita", prompt)
         self.assertIn("Una spiaggia al tramonto.", prompt)
@@ -310,7 +343,9 @@ class ProfileRankerTests(unittest.TestCase):
                 profile = sample_profile()
                 with self.assertRaises(type(error)):
                     ranker.ProfileRanker(client).write_opener(
-                        profile, profile.prompts[0]
+                        profile,
+                        profile.prompts[0],
+                        sender=sender_persona(),
                     )
 
     def test_write_opener_rejects_invalid_responses(self):
@@ -321,6 +356,7 @@ class ProfileRankerTests(unittest.TestCase):
             json.dumps({"opener": ""}),
             json.dumps({"opener": "Ciao {name}"}),
             json.dumps({"opener": "Ciao", "extra": "x"}),
+            json.dumps({"opener": "a" * 256}),
         ]
         for raw in bad_responses:
             with self.subTest(raw=raw):
@@ -328,7 +364,9 @@ class ProfileRankerTests(unittest.TestCase):
                 profile = sample_profile()
                 with self.assertRaises(ranker.InvalidRankingResult):
                     ranker.ProfileRanker(client).write_opener(
-                        profile, profile.prompts[0]
+                        profile,
+                        profile.prompts[0],
+                        sender=sender_persona(),
                     )
 
     def test_write_opener_other_client_failure_is_wrapped_as_unavailable(self):
@@ -338,7 +376,9 @@ class ProfileRankerTests(unittest.TestCase):
         profile = sample_profile()
         with self.assertRaises(ranker.RankerUnavailable):
             ranker.ProfileRanker(client).write_opener(
-                profile, profile.prompts[0]
+                profile,
+                profile.prompts[0],
+                sender=sender_persona(),
             )
 
     def test_other_client_failure_is_wrapped_as_unavailable(self):
@@ -617,7 +657,7 @@ class OpenCodeClientTests(unittest.TestCase):
 
 
 class SelectedProfileFieldTests(unittest.TestCase):
-    inspiration = ["Ma sei mio padre"]
+    inspiration = (opener_example("Ma sei mio padre"),)
 
     def test_text_prompt_drives_name_topic_and_detail_for_opener(self):
         profile = sample_profile()
@@ -631,7 +671,10 @@ class SelectedProfileFieldTests(unittest.TestCase):
             },
         )
         prompt = openers.build_opener_prompt(
-            selected, profile.prompts[0], inspiration=self.inspiration
+            selected,
+            profile.prompts[0],
+            inspiration=self.inspiration,
+            sender=sender_persona(),
         )
         self.assertIn("Il mio posto preferito", prompt)
         self.assertIn("Sono curiosa e amo viaggiare.", prompt)
@@ -643,7 +686,10 @@ class SelectedProfileFieldTests(unittest.TestCase):
         self.assertEqual(selected.topic, "Due verità")
         self.assertEqual(selected.detail, "Ho vissuto a Roma")
         prompt = openers.build_opener_prompt(
-            selected, profile.prompts[1], inspiration=self.inspiration
+            selected,
+            profile.prompts[1],
+            inspiration=self.inspiration,
+            sender=sender_persona(),
         )
         self.assertIn("Due verità", prompt)
         self.assertIn("Ho vissuto a Roma", prompt)
@@ -662,6 +708,7 @@ class SelectedProfileFieldTests(unittest.TestCase):
             profile.prompts[2],
             photo_description=description,
             inspiration=self.inspiration,
+            sender=sender_persona(),
         )
         self.assertIn("La mia foto preferita", prompt)
         self.assertIn(description, prompt)
@@ -673,7 +720,10 @@ class SelectedProfileFieldTests(unittest.TestCase):
         self.assertEqual(selected.topic, "La mia foto preferita")
         self.assertEqual(selected.detail, "")
         prompt = openers.build_opener_prompt(
-            selected, profile.prompts[2], inspiration=self.inspiration
+            selected,
+            profile.prompts[2],
+            inspiration=self.inspiration,
+            sender=sender_persona(),
         )
         self.assertIn("La mia foto preferita", prompt)
 

@@ -495,7 +495,11 @@ class ProfileRanker:
         profile: profile_mod.Profile,
         prompt: profile_mod.Prompt | None = None,
         photo_description: str = "",
-        inspiration: Sequence[str] = (),
+        inspiration: Sequence[openers.OpenerExample] = (),
+        *,
+        sender: openers.SenderPersona,
+        ranking_reason: str = "",
+        photo_path: str = "",
     ) -> str:
         """Generate one opener for the selected prompt through the model client."""
         selected_prompt = prompt if prompt is not None else profile.selected_prompt
@@ -508,11 +512,18 @@ class ProfileRanker:
             selected_prompt,
             photo_description=photo_description,
             inspiration=inspiration,
+            sender=sender,
+            ranking_reason=ranking_reason,
+        )
+        images = (
+            [photo_path]
+            if selected_prompt.kind == "photo" and photo_path
+            else []
         )
         try:
             raw = self.client.complete(
                 prompt_text,
-                images=(),
+                images=images,
                 model=self.model,
                 timeout_sec=self.timeout_sec,
             )

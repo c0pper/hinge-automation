@@ -8,9 +8,13 @@ from tests.fixtures import (
     FakeDriver,
     composer_nodes,
     limit_nodes,
+    opener_examples,
+    opener_examples_payload,
     photo_prompt_nodes,
     scroll_snapshot,
     send_confirmation_nodes,
+    sender_persona,
+    sender_persona_payload,
     text_prompt_nodes,
     trailing_video_snapshots,
     vitals_strip_page,
@@ -22,7 +26,8 @@ def make_config(**overrides) -> runner.Config:
         qualification=runner.QualificationConfig(
             model="opencode-go/deepseek-v4.1-flash", timeout_sec=20.0
         ),
-        openers=["Ciao {name}!"],
+        openers=opener_examples(),
+        sender=sender_persona(),
         max_likes=5,
         settle_delay_sec=0.0,
         timeout_sec=0.0,
@@ -461,7 +466,8 @@ class ConfigMaxScrollsTests(unittest.TestCase):
                 "model": "opencode-go/deepseek-v4.1-flash",
                 "timeout_sec": 20.0,
             },
-            "openers": ["Ciao {name}!"],
+            "sender": sender_persona_payload(),
+            "openers": opener_examples_payload(),
             "max_likes": 1,
         }
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import unittest
 from pathlib import Path
@@ -10,19 +11,74 @@ from hinge_auto import runner
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "config.json"
 README_PATH = Path(__file__).resolve().parents[1] / "README.md"
 
+VALID_EXAMPLE = {
+    "kind": "text",
+    "prompt": "Il mio posto preferito",
+    "answer": "Napoli",
+    "opener": "Ma sei mio padre",
+}
 
-def configured_openers() -> list[str]:
+
+def sample_sender(**overrides):
+    sender = {
+        "gender": "female",
+        "age": 29,
+        "city_or_neighbourhood": "Vomero",
+        "languages": ["Italiano", "English"],
+        "job_or_study": "Architect",
+        "looking_for": "A relationship",
+        "interests": ["Cooking", "Hiking"],
+        "bio": "Curious and direct.",
+        "tone": ["Playful", "Direct"],
+        "emoji": "never",
+        "use_my_details": "Only when genuinely connected.",
+        "never_mention": ["politics"],
+    }
+    sender.update(overrides)
+    return sender
+
+
+def configured_openers() -> list[dict]:
     data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     return data["openers"]
 
 
-def base_config(openers):
+def curated_readme_examples() -> list[dict]:
+    readme = README_PATH.read_text(encoding="utf-8")
+    section = readme.split("### Proven opener sample")[1].split(
+        "### Prompt ranking"
+    )[0]
+    examples: list[dict] = []
+    for line in section.splitlines():
+        if (
+            not line.startswith("|")
+            or line.startswith("| ---")
+            or line.startswith("| #")
+        ):
+            continue
+        parts = [part.strip() for part in line.strip().strip("|").split("|")]
+        if len(parts) != 5:
+            continue
+        _, _, prompt, answer, opener = parts
+        if prompt == "(photo like)":
+            examples.append({"kind": "photo", "opener": opener})
+            continue
+        entry: dict = {"kind": "text", "prompt": prompt}
+        if answer and answer != "—":
+            entry["answer"] = answer
+        entry["opener"] = opener
+        examples.append(entry)
+    return examples
+
+
+def base_config(openers=None, sender=None):
     data = {
         "qualification": {
             "model": "opencode-go/deepseek-v4.1-flash",
             "timeout_sec": 20.0,
         },
-        "openers": openers,
+        "openers": [copy.deepcopy(VALID_EXAMPLE)] if openers is None else openers,
+        "sender": sample_sender() if sender is None else sender,
         "max_likes": 1,
     }
     return data
@@ -30,7 +86,7 @@ def base_config(openers):
 
 class ConfigDndTests(unittest.TestCase):
     def test_enable_dnd_defaults_true_and_parses_booleans(self):
-        data = base_config(["Ma sei mio padre"])
+        data = base_config()
         self.assertTrue(runner.config_from_dict(data).enable_dnd)
         data["enable_dnd"] = False
         self.assertFalse(runner.config_from_dict(data).enable_dnd)
@@ -40,7 +96,7 @@ class ConfigDndTests(unittest.TestCase):
     def test_enable_dnd_rejects_non_booleans(self):
         for bad in (None, 0, 1, "true", "", [], {}):
             with self.subTest(bad=bad):
-                data = base_config(["Ma sei mio padre"])
+                data = base_config()
                 data["enable_dnd"] = bad
                 with self.assertRaises(runner.ConfigError):
                     runner.config_from_dict(data)
@@ -52,30 +108,89 @@ class ConfigDndTests(unittest.TestCase):
 
 
 class ConfigOpenerTests(unittest.TestCase):
-    def test_configured_openers_are_proven_inspiration_strings(self):
+    def test_configured_openers_match_curated_readme_provenance(self):
         examples = configured_openers()
         self.assertIsInstance(examples, list)
-        self.assertTrue(examples, "opener inspiration list must not be empty")
-        readme = README_PATH.read_text(encoding="utf-8")
-        for opener in examples:
+        self.assertEqual(len(examples), 13)
+        self.assertEqual(examples, curated_readme_examples())
+        for example in examples:
+            self.assertIn(example["kind"], {"text", "photo"})
+            opener = example["opener"]
             self.assertIsInstance(opener, str)
             self.assertTrue(opener.strip())
-            self.assertIn(opener, readme)
+            self.assertIn(opener, README_PATH.read_text(encoding="utf-8"))
             self.assertNotIn("{", opener)
             self.assertNotIn("captured text truncated", opener)
+            self.assertLessEqual(len(opener), 255)
+            if example["kind"] == "text":
+                self.assertTrue(example["prompt"].strip())
+            else:
+                self.assertEqual(set(example), {"kind", "opener"})
+        joined = " ".join(example["opener"] for example in examples)
+        self.assertNotIn("Hello?à", joined)
+        self.assertNotIn("Dove hai incontrato i BTS", joined)
+        self.assertNotIn("Teresa, per favore", joined)
+        self.assertNotIn("Riconosco una JoJo pose", joined)
+        self.assertNotIn("Approvo pienamente", joined)
 
-    def test_inspiration_examples_are_loaded_without_template_validation(self):
+    def test_readme_opener_json_block_matches_config(self):
+        readme = README_PATH.read_text(encoding="utf-8")
+        marker = "Current `config.json` opener inspiration examples:\n\n```json\n"
+        start = readme.index(marker) + len(marker)
+        end = readme.index("\n```", start)
+        self.assertEqual(
+            json.loads(readme[start:end]), configured_openers()
+        )
+
+    def test_readme_documents_structured_example_and_sender_keys(self):
+        readme = README_PATH.read_text(encoding="utf-8")
+        for key in ("kind", "prompt", "answer", "opener", "sender"):
+            self.assertIn(f"`{key}`", readme)
+        for key in (
+            "gender",
+            "age",
+            "city_or_neighbourhood",
+            "languages",
+            "job_or_study",
+            "looking_for",
+            "interests",
+            "bio",
+            "tone",
+            "emoji",
+            "use_my_details",
+            "never_mention",
+        ):
+            self.assertIn(f"`{key}`", readme)
+
+    def test_structured_examples_are_loaded_without_template_validation(self):
         # Braces are ordinary text in an inspiration example, not placeholders.
-        examples = ["Ciao {name}, che bel profilo!", "Ma sei mio padre"]
+        examples = [
+            {
+                "kind": "text",
+                "prompt": "Prompt",
+                "answer": "Answer",
+                "opener": "Ciao {name}, che bel profilo!",
+            },
+            {"kind": "photo", "opener": "Bel maglione bro"},
+        ]
         config = runner.config_from_dict(base_config(examples))
-        self.assertEqual(config.openers, examples)
+        self.assertEqual(
+            [example.opener for example in config.openers],
+            ["Ciao {name}, che bel profilo!", "Bel maglione bro"],
+        )
+        self.assertEqual(config.openers[0].prompt, "Prompt")
+        self.assertEqual(config.openers[0].answer, "Answer")
+        self.assertEqual(config.openers[1].kind, "photo")
+        self.assertEqual(config.openers[1].prompt, "")
 
     def test_missing_or_empty_inspiration_config_is_rejected(self):
-        for bad in (None, [], ["   "], [""], [12], "Ma sei mio padre"):
+        for bad in (None, [], ["   "], [""], [12], "Ma sei mio padre", [{}]):
             with self.subTest(bad=bad):
-                data = base_config(bad)
+                data = base_config()
                 if bad is None:
                     data.pop("openers")
+                else:
+                    data["openers"] = bad
                 with self.assertRaises(runner.ConfigError):
                     runner.config_from_dict(data)
 
@@ -83,6 +198,111 @@ class ConfigOpenerTests(unittest.TestCase):
         data = base_config([])
         with self.assertRaises(runner.ConfigError):
             runner.config_from_dict(data)
+
+    def test_malformed_structured_examples_are_rejected(self):
+        malformed_entries = [
+            {"kind": "video", "prompt": "P", "opener": "O"},
+            {"kind": "text", "opener": "O"},
+            {"kind": "text", "prompt": "  ", "opener": "O"},
+            {"kind": "text", "prompt": "P", "answer": "", "opener": "O"},
+            {"kind": "text", "prompt": "P", "answer": 3, "opener": "O"},
+            {"kind": "text", "prompt": "P", "opener": "  "},
+            {"kind": "text", "prompt": "P", "opener": 3},
+            {"kind": "text", "prompt": "P", "opener": "O", "extra": "x"},
+            {"kind": "photo", "opener": "O", "prompt": "P"},
+            {"kind": "photo", "opener": "O", "answer": "A"},
+            {"kind": "photo", "opener": ""},
+            {"kind": 3, "opener": "O"},
+            "not an object",
+        ]
+        for entry in malformed_entries:
+            with self.subTest(entry=entry):
+                data = base_config([copy.deepcopy(VALID_EXAMPLE)])
+                data["openers"].append(entry)
+                with self.assertRaises(runner.ConfigError):
+                    runner.config_from_dict(data)
+
+
+class ConfigSenderTests(unittest.TestCase):
+    def test_shipped_sender_persona_is_valid_and_preserved(self):
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        config = runner.config_from_dict(data)
+        sender = config.sender
+        self.assertEqual(sender.gender, "male")
+        self.assertEqual(sender.age, 33)
+        self.assertEqual(sender.city_or_neighbourhood, "Quartieri spagnoli")
+        self.assertEqual(
+            sender.languages,
+            ("Italiano", "english", "russian", "spanish", "japanese"),
+        )
+        self.assertIn("Software engineer", sender.job_or_study)
+        self.assertEqual(sender.looking_for, "conoscere nuove persone")
+        self.assertTrue(sender.bio.strip())
+        self.assertEqual(sender.emoji, "never")
+        self.assertTrue(sender.use_my_details.strip())
+        self.assertTrue(sender.never_mention)
+        self.assertEqual(
+            set(sender.to_payload()),
+            {
+                "gender",
+                "age",
+                "city_or_neighbourhood",
+                "languages",
+                "job_or_study",
+                "looking_for",
+                "interests",
+                "bio",
+                "tone",
+                "emoji",
+                "use_my_details",
+                "never_mention",
+            },
+        )
+
+    def test_missing_or_malformed_sender_is_rejected(self):
+        bad_senders = [
+            None,
+            [],
+            "sender",
+            {},
+            {key: value for key, value in sample_sender().items() if key != "bio"},
+            {**sample_sender(), "unknown": "x"},
+            sample_sender(gender=""),
+            sample_sender(gender=3),
+            sample_sender(age=True),
+            sample_sender(age=-1),
+            sample_sender(age="33"),
+            sample_sender(city_or_neighbourhood=" "),
+            sample_sender(languages=[]),
+            sample_sender(languages="Italiano"),
+            sample_sender(languages=["Italiano", ""]),
+            sample_sender(job_or_study=""),
+            sample_sender(looking_for=""),
+            sample_sender(interests=[]),
+            sample_sender(interests=["Cooking", None]),
+            sample_sender(bio=""),
+            sample_sender(tone=[]),
+            sample_sender(tone=[""]),
+            sample_sender(emoji=""),
+            sample_sender(use_my_details=3),
+            sample_sender(never_mention="politics"),
+            sample_sender(never_mention=[""]),
+        ]
+        for bad in bad_senders:
+            with self.subTest(bad=bad):
+                data = base_config()
+                if bad is None:
+                    data.pop("sender")
+                else:
+                    data["sender"] = bad
+                with self.assertRaises(runner.ConfigError):
+                    runner.config_from_dict(data)
+
+    def test_empty_never_mention_list_is_allowed(self):
+        config = runner.config_from_dict(
+            base_config(sender=sample_sender(never_mention=[]))
+        )
+        self.assertEqual(config.sender.never_mention, ())
 
 
 class ConfigQualificationTests(unittest.TestCase):
@@ -99,7 +319,7 @@ class ConfigQualificationTests(unittest.TestCase):
         self.assertEqual(config.qualification.extra_places, [])
 
     def test_qualification_defaults_and_optional_lists(self):
-        data = base_config(["Ma sei mio padre"])
+        data = base_config()
         config = runner.config_from_dict(data)
         self.assertEqual(config.qualification.model, "opencode-go/deepseek-v4.1-flash")
         self.assertEqual(config.qualification.timeout_sec, 20.0)
@@ -124,7 +344,7 @@ class ConfigQualificationTests(unittest.TestCase):
         self.assertEqual(config.qualification.extra_tie_only_cues, ["Forza"])
 
     def test_missing_or_invalid_qualification_block_is_rejected(self):
-        base = base_config(["Ma sei mio padre"])
+        base = base_config()
         bad_blocks = (None, {}, [], "opencode-go/model", 3)
         for bad in bad_blocks:
             with self.subTest(bad=bad):
@@ -137,7 +357,7 @@ class ConfigQualificationTests(unittest.TestCase):
                     runner.config_from_dict(data)
 
     def test_invalid_qualification_fields_are_rejected(self):
-        base = base_config(["Ma sei mio padre"])
+        base = base_config()
         bad_fields = (
             ("model", None),
             ("model", ""),
@@ -164,7 +384,7 @@ class ConfigQualificationTests(unittest.TestCase):
                     runner.config_from_dict(data)
 
     def test_legacy_signals_are_ignored(self):
-        data = base_config(["Ma sei mio padre"])
+        data = base_config()
         data["signals"] = {"italian_words": ["sono", "cucina"]}
         config = runner.config_from_dict(data)
         self.assertFalse(hasattr(config, "signals"))

@@ -15,9 +15,11 @@ from tests.fixtures import (
     FakeRanker,
     discover_nodes,
     limit_nodes,
+    opener_examples_payload,
     option_prompt_nodes,
     photo_prompt_nodes,
     scroll_snapshot,
+    sender_persona_payload,
     text_prompt_nodes,
     unknown_nodes,
     vitals_nodes,
@@ -87,7 +89,8 @@ class CliTests(unittest.TestCase):
                 "model": "opencode-go/deepseek-v4.1-flash",
                 "timeout_sec": 20.0,
             },
-            "openers": ["Ma sei mio padre", "Bel maglione bro"],
+            "openers": opener_examples_payload(),
+            "sender": sender_persona_payload(),
             "max_likes": 2,
             "settle_delay_sec": 0.0,
             "timeout_sec": 0.1,
@@ -450,9 +453,7 @@ class CliTests(unittest.TestCase):
         )
 
     def test_dry_run_uses_ranked_prompt_for_generated_opener(self):
-        self.config_path = self.write_config(
-            openers=["Ma sei mio padre", "Bel maglione bro"]
-        )
+        self.config_path = self.write_config()
         nodes = scroll_snapshot(
             [
                 *text_prompt_nodes("First", "Sono primo.", y=700),
@@ -478,10 +479,21 @@ class CliTests(unittest.TestCase):
             fake.opener_calls[0]["prompt"].topic,
             "Second",
         )
+        inspiration = fake.opener_calls[0]["inspiration"]
         self.assertEqual(
-            fake.opener_calls[0]["inspiration"],
+            [example.opener for example in inspiration],
             ["Ma sei mio padre", "Bel maglione bro"],
         )
+        self.assertEqual([example.kind for example in inspiration], ["text", "photo"])
+        self.assertEqual(fake.opener_calls[0]["sender"].gender, "male")
+        self.assertEqual(
+            fake.opener_calls[0]["sender"].city_or_neighbourhood,
+            "Quartieri spagnoli",
+        )
+        self.assertEqual(
+            fake.opener_calls[0]["ranking_reason"], "Test ranker selection."
+        )
+        self.assertEqual(fake.opener_calls[0]["photo_path"], "")
         self.assertEqual(driver.input_calls, 0)
 
     def test_dry_run_unqualified_profile_does_not_call_ranker(self):
@@ -559,13 +571,17 @@ class CliTests(unittest.TestCase):
             name="Sofia",
         )
         driver = WritingFakeDriver(nodes)
-        fake = FakeRanker(selected_id="p1")
+        fake = FakeRanker(selected_id="p2")
         code, out, err = self.call_main(
             ["--dry-run", "--config", self.config_path],
             lambda: driver,
             lambda config: fake,
         )
         self.assertEqual(code, 0, err)
+        photo_path = fake.opener_calls[0]["photo_path"]
+        self.assertTrue(photo_path)
+        self.assertTrue(fake.opener_calls[0]["photo_exists"])
+        self.assertIn(photo_path, driver.screenshots)
         self.assertTrue(driver.screenshots)
         for capture in driver.screenshots:
             path = Path(capture)

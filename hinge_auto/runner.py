@@ -14,6 +14,7 @@ from typing import Any, Callable, Mapping, Sequence
 from hinge_auto import (
     audit_log,
     location as location_mod,
+    openers as openers_mod,
     profile as profile_mod,
     ranker as ranker_mod,
     states,
@@ -71,7 +72,8 @@ class QualificationConfig:
 @dataclass(frozen=True)
 class Config:
     qualification: QualificationConfig
-    openers: list[str]
+    openers: tuple[openers_mod.OpenerExample, ...]
+    sender: openers_mod.SenderPersona
     max_likes: int = 8
     settle_delay_sec: float = 0.5
     timeout_sec: float = 10.0
@@ -153,15 +155,14 @@ def config_from_dict(data: Any) -> Config:
 
     qualification = _parse_qualification(data)
 
-    openers_data = data.get("openers")
-    if (
-        not isinstance(openers_data, list)
-        or not openers_data
-        or not all(isinstance(value, str) and value.strip() for value in openers_data)
-    ):
-        raise ConfigError(
-            "config.openers must be a non-empty list of non-empty strings"
-        )
+    try:
+        parsed_openers = openers_mod.parse_opener_examples(data.get("openers"))
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    try:
+        sender = openers_mod.parse_sender_persona(data.get("sender"))
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
 
     max_likes = data.get("max_likes")
     if isinstance(max_likes, bool) or not isinstance(max_likes, int) or max_likes < 0:
@@ -207,7 +208,8 @@ def config_from_dict(data: Any) -> Config:
 
     return Config(
         qualification=qualification,
-        openers=list(openers_data),
+        openers=parsed_openers,
+        sender=sender,
         max_likes=max_likes,
         settle_delay_sec=_require_number(data, "settle_delay_sec", 0.5),
         timeout_sec=_require_number(data, "timeout_sec", 10.0),
@@ -931,6 +933,13 @@ def dry_run(
                     else ""
                 ),
                 inspiration=config.openers,
+                sender=config.sender,
+                ranking_reason=ranked.result.reason,
+                photo_path=(
+                    ranked.prompt.screenshot_path
+                    if ranked.prompt.kind == "photo"
+                    else ""
+                ),
             )
         except Exception:
             return DryRunReport(
@@ -1376,123 +1385,129 @@ class Runner:
                         else ""
                     ),
                 )
-            finally:
-                cleanup_photo_captures(extraction.capture_dir)
+                try:
+                    opener_text = self.ranker.write_opener(
+                        selected_profile,
+                        chosen_prompt,
+                        photo_description=(
+                            ranked.result.photo_description
+                            if chosen_prompt.kind == "photo"
+                            else ""
+                        ),
+                        inspiration=self.config.openers,
+                        sender=self.config.sender,
+                        ranking_reason=ranked.result.reason,
+                        photo_path=(
+                            chosen_prompt.screenshot_path
+                            if chosen_prompt.kind == "photo"
+                            else ""
+                        ),
+                    )
+                except Exception:
+                    return self._stop(
+                        result, STOP_OPENER_GENERATION_FAILED, profile_record
+                    )
+                profile_record.opener = opener_text
 
-            try:
-                opener_text = self.ranker.write_opener(
-                    selected_profile,
-                    chosen_prompt,
-                    photo_description=(
-                        ranked.result.photo_description
-                        if chosen_prompt.kind == "photo"
-                        else ""
-                    ),
-                    inspiration=self.config.openers,
+                like_node, _, target_state = self._locate_like_target(
+                    chosen_prompt, extraction.nodes
                 )
-            except Exception:
-                return self._stop(
-                    result, STOP_OPENER_GENERATION_FAILED, profile_record
-                )
-            profile_record.opener = opener_text
+                if like_node is None:
+                    if target_state == states.LIMIT_PROMPT:
+                        return self._stop(
+                            result, STOP_LIMIT_REACHED, profile_record
+                        )
+                    return self._stop(
+                        result, STOP_LIKE_TARGET_NOT_FOUND, profile_record
+                    )
+                self.driver.tap(like_node)
+                self._settle()
 
-            like_node, _, target_state = self._locate_like_target(
-                chosen_prompt, extraction.nodes
-            )
-            if like_node is None:
-                if target_state == states.LIMIT_PROMPT:
+                composer_state, composer_nodes = self._wait_for_screen(
+                    {states.LIKE_COMPOSER}
+                )
+                if composer_state == states.LIMIT_PROMPT:
                     return self._stop(
                         result, STOP_LIMIT_REACHED, profile_record
                     )
-                return self._stop(
-                    result, STOP_LIKE_TARGET_NOT_FOUND, profile_record
-                )
-            self.driver.tap(like_node)
-            self._settle()
+                if composer_state != states.LIKE_COMPOSER:
+                    reason = (
+                        STOP_UNKNOWN_SCREEN
+                        if composer_state == states.UNKNOWN_SCREEN
+                        else STOP_LIKE_FLOW_FAILED
+                    )
+                    return self._stop(result, reason, profile_record)
 
-            composer_state, composer_nodes = self._wait_for_screen(
-                {states.LIKE_COMPOSER}
-            )
-            if composer_state == states.LIMIT_PROMPT:
-                return self._stop(
-                    result, STOP_LIMIT_REACHED, profile_record
+                input_node = states.find_label(
+                    composer_nodes, states.COMPOSER_INPUT_PATTERNS
                 )
-            if composer_state != states.LIKE_COMPOSER:
-                reason = (
-                    STOP_UNKNOWN_SCREEN
-                    if composer_state == states.UNKNOWN_SCREEN
-                    else STOP_LIKE_FLOW_FAILED
-                )
-                return self._stop(result, reason, profile_record)
-
-            input_node = states.find_label(
-                composer_nodes, states.COMPOSER_INPUT_PATTERNS
-            )
-            if input_node is None:
-                return self._stop(
-                    result, STOP_LIKE_FLOW_FAILED, profile_record
-                )
-            self.driver.tap(input_node)
-            self._settle()
-            self.driver.type_text(opener_text)
-            self._settle()
-
-            after_type_nodes = self.driver.dump()
-            after_type_state = states.classify_screen(
-                after_type_nodes, self.config.limit_markers
-            )
-            if after_type_state == states.LIMIT_PROMPT:
-                return self._stop(
-                    result, STOP_LIMIT_REACHED, profile_record
-                )
-            if after_type_state == states.UNKNOWN_SCREEN:
-                return self._stop(
-                    result, STOP_UNKNOWN_SCREEN, profile_record
-                )
-            if after_type_state != states.LIKE_COMPOSER:
-                return self._stop(
-                    result, STOP_LIKE_FLOW_FAILED, profile_record
-                )
-
-            send_node = states.find_label(after_type_nodes, states.SEND_PATTERNS)
-            if send_node is None:
-                return self._stop(
-                    result, STOP_LIKE_FLOW_FAILED, profile_record
-                )
-
-            before_key = top_profile.identity()
-            self.driver.tap(send_node)
-            self._settle()
-            outcome, _, post_nodes = self._wait_for_send_result(before_key)
-            if outcome == "confirmation":
-                confirm_node = states.find_label(
-                    post_nodes, states.CONFIRM_SEND_PATTERNS
-                )
-                if confirm_node is None:
+                if input_node is None:
                     return self._stop(
                         result, STOP_LIKE_FLOW_FAILED, profile_record
                     )
-                self.driver.tap(confirm_node)
+                self.driver.tap(input_node)
                 self._settle()
-                outcome, post_state, post_nodes = self._wait_for_send_result(
-                    before_key, accept_confirmation=False
+                self.driver.type_text(opener_text)
+                self._settle()
+
+                after_type_nodes = self.driver.dump()
+                after_type_state = states.classify_screen(
+                    after_type_nodes, self.config.limit_markers
                 )
-                if outcome == "timeout" and post_state == states.SEND_CONFIRMATION:
+                if after_type_state == states.LIMIT_PROMPT:
+                    return self._stop(
+                        result, STOP_LIMIT_REACHED, profile_record
+                    )
+                if after_type_state == states.UNKNOWN_SCREEN:
+                    return self._stop(
+                        result, STOP_UNKNOWN_SCREEN, profile_record
+                    )
+                if after_type_state != states.LIKE_COMPOSER:
                     return self._stop(
                         result, STOP_LIKE_FLOW_FAILED, profile_record
                     )
-            if outcome == "limit":
-                return self._stop(
-                    result, STOP_LIMIT_REACHED, profile_record
-                )
-            if outcome != "new_profile":
-                return self._stop(
-                    result, STOP_UNCONFIRMED_SEND, profile_record
-                )
 
-            result.likes_sent += 1
-            self._write_profile(profile_record, "sent")
-            pending_nodes = post_nodes
+                send_node = states.find_label(after_type_nodes, states.SEND_PATTERNS)
+                if send_node is None:
+                    return self._stop(
+                        result, STOP_LIKE_FLOW_FAILED, profile_record
+                    )
+
+                before_key = top_profile.identity()
+                self.driver.tap(send_node)
+                self._settle()
+                outcome, _, post_nodes = self._wait_for_send_result(before_key)
+                if outcome == "confirmation":
+                    confirm_node = states.find_label(
+                        post_nodes, states.CONFIRM_SEND_PATTERNS
+                    )
+                    if confirm_node is None:
+                        return self._stop(
+                            result, STOP_LIKE_FLOW_FAILED, profile_record
+                        )
+                    self.driver.tap(confirm_node)
+                    self._settle()
+                    outcome, post_state, post_nodes = self._wait_for_send_result(
+                        before_key, accept_confirmation=False
+                    )
+                    if outcome == "timeout" and post_state == states.SEND_CONFIRMATION:
+                        return self._stop(
+                            result, STOP_LIKE_FLOW_FAILED, profile_record
+                        )
+                if outcome == "limit":
+                    return self._stop(
+                        result, STOP_LIMIT_REACHED, profile_record
+                    )
+                if outcome != "new_profile":
+                    return self._stop(
+                        result, STOP_UNCONFIRMED_SEND, profile_record
+                    )
+
+                result.likes_sent += 1
+                self._write_profile(profile_record, "sent")
+                pending_nodes = post_nodes
+            finally:
+                cleanup_photo_captures(extraction.capture_dir)
 
 
 def run(

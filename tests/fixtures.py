@@ -7,10 +7,65 @@ with deterministic text, content-desc and bounds centres.
 from __future__ import annotations
 
 import copy
+from pathlib import Path
 from typing import Iterable
 
-from hinge_auto import location, ranker as ranker_mod
+from hinge_auto import location, openers, ranker as ranker_mod
 from hinge_auto.ui import Node
+
+
+def sender_persona_payload(**overrides) -> dict:
+    """Build a valid sender persona config object for tests."""
+    data = {
+        "gender": "male",
+        "age": 33,
+        "city_or_neighbourhood": "Quartieri spagnoli",
+        "languages": ["Italiano", "English"],
+        "job_or_study": "Software engineer",
+        "looking_for": "conoscere nuove persone",
+        "interests": ["Cooking", "Linux"],
+        "bio": "Curious and direct.",
+        "tone": ["Casual", "Dry humor"],
+        "emoji": "never",
+        "use_my_details": (
+            "Only when genuinely connected to the selected prompt; "
+            "usually none or at most one detail."
+        ),
+        "never_mention": ["politics"],
+    }
+    data.update(overrides)
+    return data
+
+
+def sender_persona(**overrides) -> openers.SenderPersona:
+    return openers.parse_sender_persona(sender_persona_payload(**overrides))
+
+
+def opener_examples_payload() -> list[dict]:
+    """Build valid structured opener examples for tests."""
+    return [
+        {
+            "kind": "text",
+            "prompt": "Il mio posto preferito",
+            "answer": "Napoli",
+            "opener": "Ma sei mio padre",
+        },
+        {"kind": "photo", "opener": "Bel maglione bro"},
+    ]
+
+
+def opener_examples() -> tuple[openers.OpenerExample, ...]:
+    return openers.parse_opener_examples(opener_examples_payload())
+
+
+def opener_example(
+    opener: str, *, kind: str = "text", prompt: str = "Prompt", answer: str = ""
+) -> openers.OpenerExample:
+    if kind == "photo":
+        return openers.OpenerExample(kind="photo", opener=opener)
+    return openers.OpenerExample(
+        kind="text", opener=opener, prompt=prompt, answer=answer
+    )
 
 
 def node(text: str = "", desc: str = "", center: tuple[int, int] = (540, 1200)) -> Node:
@@ -337,6 +392,10 @@ class FakeRanker:
         prompt=None,
         photo_description: str = "",
         inspiration=(),
+        *,
+        sender=None,
+        ranking_reason: str = "",
+        photo_path: str = "",
     ) -> str:
         selected_prompt = prompt if prompt is not None else profile.selected_prompt
         self.opener_calls.append(
@@ -345,6 +404,10 @@ class FakeRanker:
                 "prompt": selected_prompt,
                 "photo_description": photo_description,
                 "inspiration": list(inspiration),
+                "sender": sender,
+                "ranking_reason": ranking_reason,
+                "photo_path": photo_path,
+                "photo_exists": bool(photo_path) and Path(photo_path).exists(),
             }
         )
         if self.opener_error is not None:
