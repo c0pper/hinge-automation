@@ -29,7 +29,7 @@ The system SHALL invoke the configured vision-capable model through the local Op
 - **THEN** the ranker receives the structured candidate list and photo screenshots and returns a ranked choice
 
 #### Scenario: Unqualified profile does not call the ranker
-- **WHEN** a profile has no matched qualification signals
+- **WHEN** a profile is not qualified by the Campania residence qualifier
 - **THEN** no ranking request is made for that profile
 
 ### Requirement: Strict ranking result validation
@@ -55,19 +55,19 @@ The system SHALL stop the run with a distinct ranking failure stop reason when t
 - **THEN** the run does not fall back to an unranked prompt and sends no like
 
 ### Requirement: Chosen prompt drives opener and target
-The system SHALL use the selected prompt's fields when rendering the opener and SHALL target the like control belonging to that selected prompt card.
+The system SHALL use the selected prompt's topic, answer or options, and any validated photo visual description as the input for generating the opener, and SHALL target the like control belonging to that selected prompt card.
 
 #### Scenario: Opener uses chosen prompt
 - **WHEN** the ranker selects a prompt with a topic and answer or options
-- **THEN** the opener placeholders resolve from that selected prompt rather than the first prompt on the profile
+- **THEN** the generated opener is based on that selected prompt rather than the first prompt on the profile
 
 #### Scenario: Like control targets chosen card
 - **WHEN** the selected prompt card is a text prompt or photo prompt
 - **THEN** the like action uses that card's like control rather than the first visible like control on the profile
 
 ### Requirement: Photo prompt visual detail
-The system SHALL allow the ranker's validated result to provide a short description of a selected photo prompt's visual answer for use in opener fields when textual answer fields are absent.
+The system SHALL allow the ranker's validated result to provide a short description of a selected photo prompt's visual answer for use as opener generation input when textual answer fields are absent.
 
 #### Scenario: Photo prompt selected
 - **WHEN** the ranker selects a photo prompt card whose answer exists only in the photo
-- **THEN** the opener may use the ranker-provided short visual description as the prompt detail
+- **THEN** the ranker-provided short visual description is passed to opener generation as the prompt detail

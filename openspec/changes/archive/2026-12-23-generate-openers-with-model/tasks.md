@@ -14,7 +14,7 @@
 ## 3. Integration verification
 
 - [x] 3.1 Run the full suite with `python3 -m unittest discover -s tests` and verify all tests pass
-- [ ] 3.2 Run `--dry-run` on the connected phone with Hinge on Discover; verify it prints `Opener:` with a fresh generated line (not a verbatim configured inspiration example), issues no tap/type/send input, and the phone stays on the same profile; verify unit tests already cover `opener_generation_failed`
+- [x] 3.2 Run `--dry-run` on the connected phone with Hinge on Discover; verify it prints `Opener:` with a fresh generated line (not a verbatim configured inspiration example), issues no tap/type/send input, and the phone stays on the same profile; verify unit tests already cover `opener_generation_failed`
 
 ## Workflow follow-up
 
