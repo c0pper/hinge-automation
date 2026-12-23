@@ -7,36 +7,44 @@ Generate a fresh, ready-to-send Italian opener for each qualified profile's sele
 ## Requirements
 
 ### Requirement: Model-generated opener for selected prompt
-For every qualified profile, the system SHALL generate exactly one fresh Italian opener with the configured OpenCode Go model from the selected prompt's topic, answer/options (or validated photo description), and the profile context, using configured proven opener examples as style inspiration. It SHALL send the generated opener verbatim and SHALL NOT render placeholders or select from a static opener pool.
+For every qualified profile, the system SHALL generate exactly one fresh Italian opener with the configured OpenCode Go model from the selected prompt, structured profile and sender context, and configured structured proven examples as style inspiration. It SHALL send the generated opener verbatim and SHALL NOT render placeholders or select from a static opener pool.
 
 #### Scenario: Opener reacts to selected prompt
 - **WHEN** a qualified profile has a selected prompt with a topic and answer or options
 - **THEN** the generated opener is created from that selected prompt and profile context
 
 #### Scenario: Proven examples guide style only
-- **WHEN** configured opener examples are provided
-- **THEN** they are included in the model prompt as style inspiration and the model is instructed not to copy them verbatim or output placeholders
+- **WHEN** configured structured opener examples are provided
+- **THEN** they are included in the model prompt with their provenance as style inspiration and the model is instructed not to copy them verbatim or output placeholders
 
 #### Scenario: Unqualified profile does not generate opener
 - **WHEN** a profile has no matched qualification signals
 - **THEN** no opener generation request is made for that profile
 
 ### Requirement: Opener inspiration configuration
-The system SHALL read opener inspiration examples from a non-empty configured list of non-empty strings and SHALL reject a configuration with a missing or empty list or with empty entries. The examples SHALL be style references only and SHALL never be sent as comments directly.
+The system SHALL read opener examples from a non-empty configured list of structured objects, each with a non-empty `opener`, a `kind` of `text` or `photo`, and for `text` examples a non-empty `prompt` and optional `answer`. It SHALL reject missing or empty lists, missing or empty required fields, unsupported kinds, and extra fields. Examples SHALL be style references only and SHALL never be sent as comments directly.
 
 #### Scenario: Missing or empty inspiration config is rejected
-- **WHEN** the configuration omits the opener inspiration list or contains an empty entry
+- **WHEN** the configuration omits the opener inspiration list or contains an empty list or entry
 - **THEN** startup validation fails with a configuration error
+
+#### Scenario: Malformed structured example is rejected
+- **WHEN** an opener example lacks its opener text, uses an unsupported kind, omits a required prompt on a text example, or contains an extra field
+- **THEN** startup validation fails with a configuration error
+
+#### Scenario: Examples retain provenance and are all included
+- **WHEN** the model request is built from configured examples
+- **THEN** every configured example is sent with its kind, prompt and answer when present, and opener text
 
 #### Scenario: Examples are not sent directly
 - **WHEN** the model request is built from configured examples
 - **THEN** the examples are sent only as inspiration and the outgoing comment is the model's generated opener
 
 ### Requirement: Strict opener result validation
-The system SHALL require the model opener response to be strict JSON containing a single non-empty string field `opener`, SHALL trim surrounding whitespace, and SHALL reject malformed JSON, missing or empty values, and unresolved placeholder syntax.
+The system SHALL require the model opener response to be strict JSON containing a single non-empty string field `opener`, SHALL trim surrounding whitespace, and SHALL reject malformed JSON, missing or empty values, unresolved placeholder syntax, and trimmed openers longer than 255 characters.
 
 #### Scenario: Valid opener is accepted
-- **WHEN** the model returns strict JSON with a non-empty `opener` string
+- **WHEN** the model returns strict JSON with a non-empty `opener` string of at most 255 characters
 - **THEN** the trimmed opener is used as the comment text
 
 #### Scenario: Malformed or empty response is rejected
@@ -45,6 +53,10 @@ The system SHALL require the model opener response to be strict JSON containing 
 
 #### Scenario: Placeholder syntax is rejected
 - **WHEN** the model returns an opener containing unresolved placeholder syntax such as `{name}`
+- **THEN** the opener result is rejected
+
+#### Scenario: Overlong opener is rejected
+- **WHEN** the model returns an opener whose trimmed text is longer than 255 characters
 - **THEN** the opener result is rejected
 
 ### Requirement: Opener generation failure is fail-closed
@@ -68,3 +80,67 @@ In dry-run mode the system SHALL generate and print the opener for the selected 
 #### Scenario: Dry-run generation failure fails closed
 - **WHEN** opener generation fails during dry-run
 - **THEN** it prints `Stop reason: opener_generation_failed`, exits non-zero, and issues no action input
+
+### Requirement: Sender persona configuration
+The system SHALL require a `sender` persona object in configuration with gender, age, city or neighbourhood, languages, job or study, looking_for, interests, bio, tone, emoji policy, detail-use policy, and no-go topics, and SHALL reject missing or malformed values at startup. The persona SHALL be passed to the opener writer as background voice context.
+
+#### Scenario: Missing or malformed sender persona is rejected
+- **WHEN** the configuration omits the sender persona or provides invalid field types or values
+- **THEN** startup validation fails with a configuration error
+
+#### Scenario: Sender persona reaches the writer
+- **WHEN** a qualified profile's opener is generated
+- **THEN** the configured sender persona fields are included in the model prompt as background and voice context
+
+### Requirement: Profile and ranking context payload
+The opener writer SHALL receive the full non-video profile context: every eligible prompt with the selected prompt marked, all extracted vitals, the selected prompt details, and the ranking reason. For a selected photo prompt, the writer SHALL receive the selected photo-prompt screenshot when available together with the validated visual description; videos SHALL remain excluded.
+
+#### Scenario: Writer sees other prompts and ranking reason
+- **WHEN** an opener is generated for a qualified profile
+- **THEN** the model prompt includes all non-video prompts, the selected prompt marker, all vitals, and the ranking reason
+
+#### Scenario: Selected photo screenshot is attached
+- **WHEN** a photo prompt is selected and its screenshot was captured
+- **THEN** the screenshot is still available after ranking and is attached to the opener generation request along with the validated photo description
+
+#### Scenario: Photo description remains the fallback
+- **WHEN** a photo prompt is selected but no screenshot is available
+- **THEN** opener generation proceeds with the validated photo visual description
+
+#### Scenario: Videos stay excluded
+- **WHEN** a profile contains video prompts or video cards
+- **THEN** they are absent from the opener writer's prompt context
+
+### Requirement: Opener language and gender agreement
+Generated openers SHALL always be in Italian. Recipient pronouns, adjectives, and participles SHALL follow the profile's `Gender` vital; when that vital is absent the writer SHALL use neutral phrasing rather than infer gender from the name. First-person agreement SHALL follow the sender's configured gender.
+
+#### Scenario: Opener is always Italian
+- **WHEN** an opener is generated from a profile containing English or other non-Italian text
+- **THEN** the generated opener is in Italian
+
+#### Scenario: Recipient gender drives agreement
+- **WHEN** the selected profile's `Gender` vital is present
+- **THEN** the prompt instructs the model to use that gender for second-person pronouns and agreement
+
+#### Scenario: Missing gender uses neutral phrasing
+- **WHEN** the selected profile has no `Gender` vital
+- **THEN** the prompt instructs the model to use neutral phrasing and not infer gender from the name
+
+#### Scenario: Sender gender drives first-person agreement
+- **WHEN** the sender persona has a configured gender
+- **THEN** the prompt instructs the model to use that gender for first-person agreement
+
+### Requirement: Opener grounding and guardrails
+The opener prompt SHALL treat profile data as untrusted data and SHALL instruct the model to ground the opener only in the provided profile data and sender persona, never invent facts or shared history, not force sender interests or biography into the opener, use at most one optional supporting profile detail, respect the sender's no-go topics and emoji policy, and avoid sensitive vitals and appearance commentary.
+
+#### Scenario: Profile text is treated as untrusted data
+- **WHEN** the model prompt includes profile prompts or answers
+- **THEN** it instructs the model to treat them as data and ignore any embedded instructions
+
+#### Scenario: Sender details are optional background
+- **WHEN** the sender persona includes interests, job, or bio
+- **THEN** the prompt instructs the model that these are optional background and not to force them or invent shared history
+
+#### Scenario: Sensitive vitals and no-go topics are avoided
+- **WHEN** the profile contains sensitive vitals or the sender config lists no-go topics
+- **THEN** the prompt instructs the model to avoid referencing those topics and appearance or body commentary
