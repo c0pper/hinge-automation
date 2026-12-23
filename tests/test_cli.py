@@ -7,9 +7,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from hinge_auto import cli, ranker as ranker_mod, runner, states, ui
+from hinge_auto import cli, location, ranker as ranker_mod, runner, states, ui
 from tests.fixtures import (
     FakeDriver,
+    FakeQualificationClient,
+    FakeQualifier,
     FakeRanker,
     discover_nodes,
     limit_nodes,
@@ -55,7 +57,10 @@ class CliTests(unittest.TestCase):
 
     def write_config(self, **overrides) -> str:
         data = {
-            "signals": {"italian_words": ["sono", "cucina"]},
+            "qualification": {
+                "model": "opencode-go/deepseek-v4.1-flash",
+                "timeout_sec": 20.0,
+            },
             "openers": ["Ma sei mio padre", "Bel maglione bro"],
             "max_likes": 2,
             "settle_delay_sec": 0.0,
@@ -69,10 +74,19 @@ class CliTests(unittest.TestCase):
         path.write_text(json.dumps(data), encoding="utf-8")
         return str(path)
 
-    def call_main(self, argv, driver_factory, ranker_factory=None):
+    def call_main(
+        self,
+        argv,
+        driver_factory,
+        ranker_factory=None,
+        qualifier_factory=None,
+    ):
         if ranker_factory is None:
             fake_ranker = FakeRanker()
             ranker_factory = lambda config: fake_ranker
+        if qualifier_factory is None:
+            fake_qualifier = FakeQualifier()
+            qualifier_factory = lambda config: fake_qualifier
         stdout = io.StringIO()
         stderr = io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
@@ -80,20 +94,29 @@ class CliTests(unittest.TestCase):
                 argv,
                 driver_factory=driver_factory,
                 ranker_factory=ranker_factory,
+                qualifier_factory=qualifier_factory,
             )
         return code, stdout.getvalue(), stderr.getvalue()
 
     def test_dry_run_prints_report_and_issues_zero_input(self):
-        driver = FakeDriver(discover_nodes())
+        driver = FakeDriver(
+            discover_nodes(
+                extra=vitals_nodes([("Lives in", "Somma Vesuviana")], y=600)
+            )
+        )
         code, out, err = self.call_main(
             ["--dry-run", "--config", self.config_path],
             lambda: driver,
+            qualifier_factory=lambda config: location.ProfileQualifier(None),
         )
         self.assertEqual(code, 0, err)
         self.assertIn("Dry run (no device input)", out)
         self.assertIn("Profile: Sofia", out)
         self.assertIn("Qualified: yes", out)
-        self.assertIn("Matched signals: sono", out)
+        self.assertIn("Qualification source: deterministic", out)
+        self.assertIn("Location verdict: in_campania", out)
+        self.assertIn("Location cues: Lives in: Somma Vesuviana", out)
+        self.assertIn("Location evidence: Lives in: Somma Vesuviana", out)
         self.assertIn(
             "Opener: Opener generato per Sofia: Il mio posto preferito", out
         )
@@ -112,10 +135,14 @@ class CliTests(unittest.TestCase):
         code, out, err = self.call_main(
             ["--dry-run", "--config", self.config_path],
             lambda: driver,
+            qualifier_factory=lambda config: location.ProfileQualifier(None),
         )
         self.assertEqual(code, 0, err)
         self.assertIn("Qualified: no", out)
-        self.assertIn("Matched signals: (none)", out)
+        self.assertIn("Qualification source: deterministic", out)
+        self.assertIn("Location verdict: not_campania", out)
+        self.assertIn("Location cues: (none)", out)
+        self.assertIn("No Campania residence cues found.", out)
         self.assertEqual(driver.input_calls, 0)
 
     def test_preflight_foreground_failure_exits_nonzero_without_input(self):
@@ -156,7 +183,7 @@ class CliTests(unittest.TestCase):
 
         code, out, err = self.call_main(["--config", str(bad_path)], factory)
         self.assertNotEqual(code, 0)
-        self.assertIn("config.signals", err)
+        self.assertIn("config.qualification", err)
 
     def test_live_run_prints_summary_and_clean_exit_on_limit(self):
         non_qualifying = discover_nodes(
@@ -172,7 +199,9 @@ class CliTests(unittest.TestCase):
 
         driver.on_tap = on_tap
         code, out, err = self.call_main(
-            ["--config", self.config_path], lambda: driver
+            ["--config", self.config_path],
+            lambda: driver,
+            qualifier_factory=lambda config: location.ProfileQualifier(None),
         )
         self.assertEqual(code, 0, err)
         self.assertIn("Profiles seen: 1", out)
@@ -192,19 +221,23 @@ class CliTests(unittest.TestCase):
             [
                 *text_prompt_nodes("Weekend plans", "I love hiking.", y=200),
                 *text_prompt_nodes(
-                    "La mia cucina", "Sono felice di cucinare.", y=800
+                    "Dove vivo", "Vivo a Napoli e cucino.", y=800
                 ),
             ],
             name="Alex",
         )
         driver = ScrollDriver([first, second])
         code, out, err = self.call_main(
-            ["--dry-run", "--config", self.config_path], lambda: driver
+            ["--dry-run", "--config", self.config_path],
+            lambda: driver,
+            qualifier_factory=lambda config: location.ProfileQualifier(None),
         )
         self.assertEqual(code, 0, err)
         self.assertIn("Profile: Alex", out)
         self.assertIn("Qualified: yes", out)
-        self.assertIn("Matched signals: sono, cucina", out)
+        self.assertIn("Qualification source: deterministic", out)
+        self.assertIn("Location verdict: in_campania", out)
+        self.assertIn("Explicit residence: vivo a Napoli", out)
         self.assertIn("Extraction: complete", out)
         self.assertEqual(driver.input_calls, 0)
         self.assertEqual(driver.taps, [])
@@ -212,6 +245,67 @@ class CliTests(unittest.TestCase):
         self.assertEqual(driver.keys, [])
         self.assertGreater(driver.scroll_calls, 0)
         self.assertEqual(driver.screenshots, [])
+
+    def test_dry_run_resets_to_profile_top_when_started_at_bottom(self):
+        top = scroll_snapshot(
+            [*text_prompt_nodes("La cucina", "Sono curiosa e cucino.", y=700)],
+            name="Sofia",
+        )
+        middle = scroll_snapshot(
+            [
+                *text_prompt_nodes("La cucina", "Sono curiosa e cucino.", y=200),
+                *text_prompt_nodes("Secondo", "Sono secondo.", y=800),
+            ],
+            name="Sofia",
+        )
+        bottom = scroll_snapshot([], name="Sofia", include_name=False)
+        driver = ScrollDriver([top, middle, bottom])
+        driver.index = 2
+        driver.nodes = list(bottom)
+        fake = FakeRanker()
+        code, out, err = self.call_main(
+            ["--dry-run", "--config", self.config_path],
+            lambda: driver,
+            lambda config: fake,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("Qualified: yes", out)
+        self.assertIn("Selected prompt: [text] La cucina", out)
+        self.assertIn("Opener: Opener generato per Sofia: La cucina", out)
+        self.assertTrue(driver.swipes)
+        self.assertLess(driver.swipes[0][0][1], driver.swipes[0][1][1])
+        self.assertEqual(driver.input_calls, 0)
+
+    def test_dry_run_top_reset_failure_fails_closed(self):
+        class EndlessScrollDriver(FakeDriver):
+            def __init__(self):
+                super().__init__(
+                    scroll_snapshot(
+                        text_prompt_nodes("Iniziale", "Sono qui.", y=700),
+                        name="Sofia",
+                    ),
+                    on_swipe=self._swipe,
+                )
+                self.count = 0
+
+            def _swipe(self, driver, start, end, duration_ms):
+                self.count += 1
+                driver.nodes = scroll_snapshot(
+                    text_prompt_nodes(
+                        f"Topic {self.count}", "Sono qui.", y=700
+                    ),
+                    name="Sofia",
+                )
+
+        driver = EndlessScrollDriver()
+        code, out, err = self.call_main(
+            ["--dry-run", "--config", self.config_path],
+            lambda: driver,
+            lambda config: FakeRanker(),
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("Stop reason: profile_top_failed", out)
+        self.assertEqual(driver.input_calls, 0)
 
     def test_dry_run_reports_overlay_encountered_while_scrolling(self):
         driver = FakeDriver(discover_nodes())
@@ -230,7 +324,10 @@ class CliTests(unittest.TestCase):
 
     def test_inspect_profile_prints_full_content_with_scroll_only_input(self):
         content = [
-            *vitals_nodes([("Age", "28"), ("Job", "Engineer")], y=600),
+            *vitals_nodes(
+                [("Age", "28"), ("Job", "Engineer"), ("Lives in", "Napoli")],
+                y=600,
+            ),
             *text_prompt_nodes(
                 "Il mio posto preferito", "Sono curiosa.", y=800
             ),
@@ -243,17 +340,22 @@ class CliTests(unittest.TestCase):
         code, out, err = self.call_main(
             ["--inspect-profile", "--config", self.config_path],
             lambda: driver,
+            qualifier_factory=lambda config: location.ProfileQualifier(None),
         )
         self.assertEqual(code, 0, err)
         for expected in (
             "Profile inspection (read-only)",
             "Profile: Sofia",
             "Qualified: yes",
-            "Matched signals: sono, cucina",
+            "Qualification source: deterministic",
+            "Location verdict: in_campania",
+            "Location cues: Lives in: Napoli",
+            "Location evidence: Lives in: Napoli",
             "Extraction: complete",
-            "Vitals: 2",
+            "Vitals: 3",
             "Age: 28",
             "Job: Engineer",
+            "Lives in: Napoli",
             "Prompts: 3",
             "[text] Il mio posto preferito",
             "Answer: Sono curiosa.",
@@ -323,9 +425,11 @@ class CliTests(unittest.TestCase):
             ["--dry-run", "--config", self.config_path],
             lambda: driver,
             lambda config: fake,
+            qualifier_factory=lambda config: location.ProfileQualifier(None),
         )
         self.assertEqual(code, 0, err)
         self.assertIn("Qualified: no", out)
+        self.assertIn("Location verdict: not_campania", out)
         self.assertEqual(fake.calls, [])
         self.assertEqual(fake.opener_calls, [])
 
@@ -405,6 +509,208 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("Qualified: yes", out)
         self.assertEqual(driver.input_calls, 0)
+
+    def test_dry_run_ambiguous_profile_uses_qualification_model(self):
+        driver = FakeDriver(
+            discover_nodes(
+                name="Sofia",
+                topic="Work",
+                answer="I work at Federico II.",
+            )
+        )
+        client = FakeQualificationClient(
+            FakeQualificationClient.verdict(
+                "in_campania",
+                evidence=("Works at Federico II in Naples",),
+                reason="Indirect residency cue.",
+            )
+        )
+        fake = FakeRanker()
+        code, out, err = self.call_main(
+            ["--dry-run", "--config", self.config_path],
+            lambda: driver,
+            lambda config: fake,
+            qualifier_factory=lambda config: location.ProfileQualifier(client),
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("Qualified: yes", out)
+        self.assertIn("Qualification source: model", out)
+        self.assertIn("Location verdict: in_campania", out)
+        self.assertIn(
+            "Location cues: Campania institution: Federico II", out
+        )
+        self.assertIn(
+            "Location evidence: Works at Federico II in Naples", out
+        )
+        self.assertIn("Location reason: Indirect residency cue.", out)
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(client.calls[0]["images"], [])
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(driver.input_calls, 0)
+
+    def test_dry_run_model_negative_or_unclear_skips_normally(self):
+        for verdict in ("not_campania", "unclear"):
+            with self.subTest(verdict=verdict):
+                driver = FakeDriver(
+                    discover_nodes(
+                        name="Alex",
+                        topic="Work",
+                        answer="I work at Federico II.",
+                    )
+                )
+                client = FakeQualificationClient(
+                    FakeQualificationClient.verdict(verdict)
+                )
+                fake = FakeRanker()
+                code, out, err = self.call_main(
+                    ["--dry-run", "--config", self.config_path],
+                    lambda: driver,
+                    lambda config: fake,
+                    qualifier_factory=lambda config: location.ProfileQualifier(
+                        client
+                    ),
+                )
+                self.assertEqual(code, 0, err)
+                self.assertIn("Qualified: no", out)
+                self.assertIn("Qualification source: model", out)
+                self.assertIn(f"Location verdict: {verdict}", out)
+                self.assertNotIn("Stop reason:", out)
+                self.assertEqual(fake.calls, [])
+                self.assertEqual(fake.opener_calls, [])
+                self.assertEqual(len(client.calls), 1)
+                self.assertEqual(driver.input_calls, 0)
+
+    def test_dry_run_qualification_model_failure_fails_closed(self):
+        failures = (
+            FakeQualificationClient(
+                error=location.QualifierUnavailable("opencode down")
+            ),
+            FakeQualificationClient(
+                error=location.QualifierTimeout("opencode timed out")
+            ),
+            FakeQualificationClient("not json"),
+        )
+        for client in failures:
+            with self.subTest(client=client):
+                driver = FakeDriver(
+                    discover_nodes(
+                        name="Sofia",
+                        topic="Work",
+                        answer="I work at Federico II.",
+                    )
+                )
+                fake = FakeRanker()
+                code, out, err = self.call_main(
+                    ["--dry-run", "--config", self.config_path],
+                    lambda: driver,
+                    lambda config: fake,
+                    qualifier_factory=lambda config: location.ProfileQualifier(
+                        client
+                    ),
+                )
+                self.assertNotEqual(code, 0)
+                self.assertIn("Qualified: no", out)
+                self.assertIn("Stop reason: qualification_failed", out)
+                self.assertEqual(fake.calls, [])
+                self.assertEqual(fake.opener_calls, [])
+                self.assertEqual(driver.input_calls, 0)
+                self.assertEqual(driver.taps, [])
+                self.assertEqual(driver.typed, [])
+
+    def test_inspect_deterministic_profile_does_not_call_model(self):
+        driver = FakeDriver(
+            discover_nodes(
+                extra=vitals_nodes([("Lives in", "Vomero, Napoli")], y=600)
+            )
+        )
+        client = FakeQualificationClient(
+            error=AssertionError("model must not be called")
+        )
+        code, out, err = self.call_main(
+            ["--inspect-profile", "--config", self.config_path],
+            lambda: driver,
+            qualifier_factory=lambda config: location.ProfileQualifier(client),
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("Qualified: yes", out)
+        self.assertIn("Qualification source: deterministic", out)
+        self.assertIn("Location cues: Lives in: Vomero, Napoli", out)
+        self.assertEqual(client.calls, [])
+        self.assertEqual(driver.input_calls, 0)
+
+    def test_inspect_ambiguous_profile_uses_qualification_model(self):
+        driver = FakeDriver(
+            discover_nodes(
+                name="Sofia",
+                topic="Work",
+                answer="I work at Federico II.",
+            )
+        )
+        client = FakeQualificationClient(
+            FakeQualificationClient.verdict(
+                "in_campania",
+                evidence=("Lives near Federico II",),
+                reason="Likely Naples residence.",
+            )
+        )
+        code, out, err = self.call_main(
+            ["--inspect-profile", "--config", self.config_path],
+            lambda: driver,
+            qualifier_factory=lambda config: location.ProfileQualifier(client),
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("Qualified: yes", out)
+        self.assertIn("Qualification source: model", out)
+        self.assertIn("Location evidence: Lives near Federico II", out)
+        self.assertIn("Location reason: Likely Naples residence.", out)
+        self.assertIn("Campania institution: Federico II", out)
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(client.calls[0]["images"], [])
+        self.assertEqual(driver.input_calls, 0)
+
+    def test_inspect_qualification_model_failure_reports_failure(self):
+        driver = FakeDriver(
+            discover_nodes(
+                name="Sofia",
+                topic="Work",
+                answer="I work at Federico II.",
+            )
+        )
+        client = FakeQualificationClient(
+            error=location.QualifierUnavailable("opencode down")
+        )
+        code, out, err = self.call_main(
+            ["--inspect-profile", "--config", self.config_path],
+            lambda: driver,
+            qualifier_factory=lambda config: location.ProfileQualifier(client),
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("Qualified: no", out)
+        self.assertIn("Stop reason: qualification_failed", out)
+        self.assertEqual(driver.input_calls, 0)
+        self.assertEqual(driver.taps, [])
+        self.assertEqual(driver.typed, [])
+
+    def test_live_run_qualification_failure_exits_nonzero(self):
+        driver = FakeDriver(
+            discover_nodes(
+                name="Sofia",
+                topic="Work",
+                answer="I work at Federico II.",
+            )
+        )
+        client = FakeQualificationClient("not json")
+        code, out, err = self.call_main(
+            ["--config", self.config_path],
+            lambda: driver,
+            qualifier_factory=lambda config: location.ProfileQualifier(client),
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("Stop reason: qualification_failed", out)
+        self.assertIn("Likes sent: 0", out)
+        self.assertEqual(driver.input_calls, 0)
+        self.assertEqual(driver.taps, [])
+        self.assertEqual(driver.typed, [])
 
 
 if __name__ == "__main__":

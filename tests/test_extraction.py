@@ -13,12 +13,15 @@ from tests.fixtures import (
     send_confirmation_nodes,
     text_prompt_nodes,
     trailing_video_snapshots,
+    vitals_strip_page,
 )
 
 
 def make_config(**overrides) -> runner.Config:
     values = dict(
-        signals={"italian_words": ["sono", "ciao"]},
+        qualification=runner.QualificationConfig(
+            model="opencode-go/deepseek-v4.1-flash", timeout_sec=20.0
+        ),
         openers=["Ciao {name}!"],
         max_likes=5,
         settle_delay_sec=0.0,
@@ -33,12 +36,12 @@ def make_config(**overrides) -> runner.Config:
 
 
 class SequenceDriver(FakeDriver):
-    """FakeDriver that advances through snapshots on each upward swipe."""
+    """FakeDriver that advances through snapshots on upward swipes."""
 
-    def __init__(self, snapshots):
+    def __init__(self, snapshots, *, start_index=0):
         self.snapshots = [list(snapshot) for snapshot in snapshots]
-        self.index = 0
-        super().__init__(self.snapshots[0], on_swipe=self._swipe)
+        self.index = start_index
+        super().__init__(self.snapshots[self.index], on_swipe=self._swipe)
 
     def _swipe(self, driver, start, end, duration_ms):
         if start[1] > end[1]:
@@ -142,6 +145,222 @@ class ExtractionLoopTests(unittest.TestCase):
         self.assertGreater(driver.scroll_calls, 0)
 
 
+STRIP_PAGES = [
+    [("Age", "28"), ("Gender", "Woman"), ("Sexuality", "Straight")],
+    [("Height", "170 cm"), ("Location", "Napoli"), ("Pets", "Dog, Cat")],
+    [("Zodiac Sign", "Virgo"), ("Drinking", "Yes"), ("Smoking", "Sometimes")],
+    [("Marijuana", "Sometimes")],
+]
+
+
+class HorizontalVitalsDriver(FakeDriver):
+    """FakeDriver with a horizontally scrollable vitals strip."""
+
+    def __init__(self, *, initial_page=0, overlay_after=None):
+        self.initial_page = initial_page
+        self.page = initial_page
+        self.overlay_after = overlay_after
+        self.horizontal_swipes = 0
+        super().__init__(self.snapshot(), on_swipe=self._handle_swipe)
+
+    def snapshot(self):
+        return scroll_snapshot(
+            [
+                *text_prompt_nodes("Sulla mia pelle", "Sono curiosa.", y=650),
+                *vitals_strip_page(STRIP_PAGES[self.page]),
+            ],
+            name="Sofia",
+        )
+
+    def _handle_swipe(self, driver, start, end, duration_ms):
+        if abs(start[1] - end[1]) > 5:
+            return
+        self.horizontal_swipes += 1
+        if (
+            self.overlay_after is not None
+            and self.horizontal_swipes == self.overlay_after
+        ):
+            driver.nodes = limit_nodes()
+            return
+        if end[0] < start[0] and self.page < len(STRIP_PAGES) - 1:
+            self.page += 1
+        elif end[0] > start[0] and self.page > 0:
+            self.page -= 1
+        driver.nodes = self.snapshot()
+
+
+class HorizontalVitalsExtractionTests(unittest.TestCase):
+    def assert_all_vitals(self, result):
+        vitals = {vital.label: vital.value for vital in result.profile.vitals}
+        self.assertEqual(
+            vitals,
+            {
+                "Age": "28",
+                "Gender": "Woman",
+                "Sexuality": "Straight",
+                "Height": "170 cm",
+                "Location": "Napoli",
+                "Pets": "Dog, Cat",
+                "Zodiac Sign": "Virgo",
+                "Drinking": "Yes",
+                "Smoking": "Sometimes",
+                "Marijuana": "Sometimes",
+            },
+        )
+        for expected in ("Location", "Napoli", "Pets", "Marijuana", "Zodiac Sign"):
+            self.assertIn(expected, result.profile.visible_text)
+
+    def test_extracts_hidden_strip_pages_and_ends_at_left_edge(self):
+        for initial_page in (0, len(STRIP_PAGES) - 1):
+            with self.subTest(initial_page=initial_page):
+                driver = HorizontalVitalsDriver(initial_page=initial_page)
+                result = runner.extract_full_profile(
+                    driver, make_config(max_scrolls=5)
+                )
+                self.assertTrue(result.complete)
+                self.assertFalse(result.profile.incomplete)
+                self.assertEqual(result.screen_state, states.DISCOVER_PROFILE)
+                self.assert_all_vitals(result)
+                self.assertEqual(driver.input_calls, 0)
+                self.assertEqual(driver.taps, [])
+                self.assertEqual(driver.page, 0)
+                self.assertEqual(result.scrolls, driver.scroll_calls)
+                horizontal = [
+                    (start, end)
+                    for start, end, _ in driver.swipes
+                    if start[1] == end[1]
+                ]
+                self.assertTrue(horizontal)
+                for start, end in horizontal:
+                    self.assertEqual(start[1], 1578)
+                    self.assertTrue(60 <= start[0] <= 1020)
+                    self.assertTrue(60 <= end[0] <= 1020)
+
+    def test_horizontal_scroll_budget_marks_extraction_incomplete(self):
+        driver = HorizontalVitalsDriver()
+        result = runner.extract_full_profile(
+            driver,
+            make_config(max_scrolls=5, max_horizontal_scrolls=2),
+        )
+        self.assertFalse(result.complete)
+        self.assertTrue(result.profile.incomplete)
+        self.assertEqual(result.screen_state, states.DISCOVER_PROFILE)
+        self.assertLessEqual(driver.horizontal_swipes, 2)
+        self.assertEqual(driver.input_calls, 0)
+
+    def test_overlay_during_horizontal_swipe_aborts_without_action_input(self):
+        driver = HorizontalVitalsDriver(overlay_after=1)
+        result = runner.extract_full_profile(
+            driver, make_config(max_scrolls=5)
+        )
+        self.assertEqual(result.screen_state, states.LIMIT_PROMPT)
+        self.assertFalse(result.complete)
+        self.assertTrue(result.profile.incomplete)
+        self.assertEqual(result.scrolls, 1)
+        self.assertEqual(driver.scroll_calls, 1)
+        self.assertEqual(driver.input_calls, 0)
+        self.assertEqual(driver.taps, [])
+
+
+class TopResetTests(unittest.TestCase):
+    def snapshots(self):
+        top = scroll_snapshot(
+            [*text_prompt_nodes("La cucina", "Sono curiosa e cucino.", y=700)],
+            name="Sofia",
+        )
+        middle = scroll_snapshot(
+            [
+                *text_prompt_nodes("La cucina", "Sono curiosa e cucino.", y=200),
+                *text_prompt_nodes("Secondo", "Sono secondo.", y=800),
+            ],
+            name="Sofia",
+        )
+        bottom = scroll_snapshot([], name="Sofia", include_name=False)
+        return [top, middle, bottom]
+
+    def test_scroll_to_top_reaches_stable_top_from_bottom(self):
+        snapshots = self.snapshots()
+        driver = SequenceDriver(snapshots, start_index=2)
+        result = runner.scroll_to_top(
+            driver,
+            make_config(settle_delay_sec=0.0),
+        )
+        self.assertTrue(result.reached_top)
+        self.assertEqual(result.screen_state, states.DISCOVER_PROFILE)
+        self.assertEqual(result.scrolls, 3)
+        self.assertEqual(result.nodes, snapshots[0])
+        self.assertEqual(driver.scroll_calls, 3)
+        self.assertTrue(
+            all(start[1] < end[1] for start, end, _ in driver.swipes)
+        )
+        self.assertEqual(driver.input_calls, 0)
+
+    def test_extract_with_ensure_top_recovers_top_prompts_from_bottom(self):
+        driver = SequenceDriver(self.snapshots(), start_index=2)
+        result = runner.extract_full_profile(
+            driver,
+            make_config(max_scrolls=5),
+            ensure_top=True,
+        )
+        self.assertTrue(result.complete)
+        self.assertTrue(result.top_reached)
+        self.assertEqual(
+            [prompt.topic for prompt in result.profile.prompts],
+            ["La cucina", "Secondo"],
+        )
+        self.assertIn("Sono curiosa e cucino.", result.profile.visible_text)
+        self.assertEqual(driver.input_calls, 0)
+
+    def test_overlay_during_top_reset_aborts_without_action_input(self):
+        driver = SequenceDriver(self.snapshots(), start_index=2)
+
+        def on_swipe(driver, start, end, duration_ms):
+            driver.nodes = limit_nodes()
+
+        driver.on_swipe = on_swipe
+        result = runner.extract_full_profile(
+            driver,
+            make_config(),
+            ensure_top=True,
+        )
+        self.assertEqual(result.screen_state, states.LIMIT_PROMPT)
+        self.assertFalse(result.complete)
+        self.assertEqual(result.scrolls, 1)
+        self.assertEqual(driver.scroll_calls, 1)
+        self.assertEqual(driver.input_calls, 0)
+
+    def test_top_reset_that_never_stabilizes_reports_failure(self):
+        class EndlessDriver(FakeDriver):
+            def __init__(self):
+                super().__init__(
+                    scroll_snapshot(
+                        text_prompt_nodes("Iniziale", "Sono qui.", y=700),
+                        name="Sofia",
+                    ),
+                    on_swipe=self._swipe,
+                )
+                self.count = 0
+
+            def _swipe(self, driver, start, end, duration_ms):
+                self.count += 1
+                driver.nodes = scroll_snapshot(
+                    text_prompt_nodes(
+                        f"Topic {self.count}", "Sono qui.", y=700
+                    ),
+                    name="Sofia",
+                )
+
+        driver = EndlessDriver()
+        result = runner.extract_full_profile(
+            driver,
+            make_config(max_scrolls=2),
+            ensure_top=True,
+        )
+        self.assertFalse(result.top_reached)
+        self.assertFalse(result.complete)
+        self.assertEqual(driver.input_calls, 0)
+
+
 class WritingScreenshotDriver(FakeDriver):
     def screenshot(self, path) -> str:
         target = Path(path)
@@ -238,7 +457,10 @@ class PhotoCaptureTests(unittest.TestCase):
 class ConfigMaxScrollsTests(unittest.TestCase):
     def base_config(self):
         return {
-            "signals": {"italian_words": ["sono"]},
+            "qualification": {
+                "model": "opencode-go/deepseek-v4.1-flash",
+                "timeout_sec": 20.0,
+            },
             "openers": ["Ciao {name}!"],
             "max_likes": 1,
         }
@@ -258,6 +480,24 @@ class ConfigMaxScrollsTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 data = self.base_config()
                 data["max_scrolls"] = bad
+                with self.assertRaises(runner.ConfigError):
+                    runner.config_from_dict(data)
+
+    def test_default_max_horizontal_scrolls(self):
+        config = runner.config_from_dict(self.base_config())
+        self.assertEqual(config.max_horizontal_scrolls, 16)
+
+    def test_override_max_horizontal_scrolls(self):
+        data = self.base_config()
+        data["max_horizontal_scrolls"] = 4
+        config = runner.config_from_dict(data)
+        self.assertEqual(config.max_horizontal_scrolls, 4)
+
+    def test_invalid_max_horizontal_scrolls_rejected(self):
+        for bad in (-1, 1.5, "3", True):
+            with self.subTest(bad=bad):
+                data = self.base_config()
+                data["max_horizontal_scrolls"] = bad
                 with self.assertRaises(runner.ConfigError):
                     runner.config_from_dict(data)
 

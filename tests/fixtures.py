@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Iterable
 
-from hinge_auto import ranker as ranker_mod
+from hinge_auto import location, ranker as ranker_mod
 from hinge_auto.ui import Node
 
 
@@ -354,6 +354,101 @@ class FakeRanker:
         return f"Opener generato per {profile.name}: {topic}"
 
 
+class FakeQualifier:
+    """In-memory qualifier returning a fixed location verdict unless overridden."""
+
+    def __init__(
+        self,
+        result: location.QualificationResult | None = None,
+        *,
+        qualified: bool = True,
+        error: Exception | None = None,
+        results: Iterable[location.QualificationResult] = (),
+    ) -> None:
+        self.result = result
+        self.qualified = qualified
+        self.error = error
+        self.results = list(results)
+        self.calls: list = []
+
+    def qualify(self, profile):
+        self.calls.append(profile)
+        if self.error is not None:
+            raise self.error
+        if self.results:
+            return self.results.pop(0)
+        if self.result is not None:
+            return self.result
+        if self.qualified:
+            return location.QualificationResult(
+                qualified=True,
+                source="deterministic",
+                verdict="in_campania",
+                cues=(
+                    location.Cue(
+                        "strong_positive",
+                        "lives_in",
+                        "Lives in: Napoli",
+                    ),
+                ),
+                evidence=("Lives in: Napoli",),
+                reason="Test qualifier confirmed Campania residence.",
+            )
+        return location.QualificationResult(
+            qualified=False,
+            source="deterministic",
+            verdict="not_campania",
+            evidence=(),
+            reason="No Campania residence cues found.",
+        )
+
+
+class FakeQualificationClient:
+    """Fake text-only qualification completion client."""
+
+    def __init__(self, response=None, *, error: Exception | None = None) -> None:
+        self.response = response
+        self.error = error
+        self.calls: list[dict] = []
+
+    def complete(
+        self,
+        prompt,
+        *,
+        images=(),
+        model=location.DEFAULT_MODEL,
+        timeout_sec=location.DEFAULT_TIMEOUT_SEC,
+    ):
+        self.calls.append(
+            {
+                "prompt": prompt,
+                "images": list(images),
+                "model": model,
+                "timeout_sec": timeout_sec,
+            }
+        )
+        if self.error is not None:
+            raise self.error
+        return self.response
+
+    @staticmethod
+    def verdict(
+        verdict: str = "in_campania",
+        *,
+        evidence=("Naples cue",),
+        reason: str = "Model reason.",
+    ) -> str:
+        import json
+
+        return json.dumps(
+            {
+                "verdict": verdict,
+                "evidence": list(evidence),
+                "reason": reason,
+            }
+        )
+
+
 class FakeDriver:
     """In-memory driver that records every side effect for offline tests."""
 
@@ -416,3 +511,40 @@ class FakeDriver:
     @property
     def scroll_calls(self) -> int:
         return len(self.swipes)
+
+
+def vitals_strip_page(
+    pairs: Iterable[tuple[str, str]],
+    *,
+    y: int = 1578,
+    scrollable: bool = True,
+) -> list[Node]:
+    """Build one synthetic page of the horizontally scrollable vitals strip."""
+    nodes: list[Node] = []
+    if scrollable:
+        nodes.append(
+            Node(
+                center=(540, y),
+                bounds=(60, y - 114, 1020, y + 114),
+                scrollable=True,
+            )
+        )
+    x = 110
+    for label, value in pairs:
+        nodes.append(
+            Node(
+                desc=label,
+                center=(x, y),
+                bounds=(x - 36, y - 36, x + 36, y + 36),
+            )
+        )
+        value_x = x + 100
+        nodes.append(
+            Node(
+                text=value,
+                center=(value_x, y),
+                bounds=(value_x - 70, y - 30, value_x + 70, y + 30),
+            )
+        )
+        x += 340
+    return nodes

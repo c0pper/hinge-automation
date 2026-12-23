@@ -5,7 +5,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from hinge_auto import openers
+from hinge_auto import location, openers
 from hinge_auto import profile as profile_mod
 from hinge_auto import ranker, runner
 from tests.fixtures import (
@@ -587,13 +587,33 @@ class OpenCodeClientTests(unittest.TestCase):
         spy = SpyRanker()
         profile = sample_profile()
         self.assertIsNone(
-            ranker.rank_if_qualified(profile, [], spy)
+            ranker.rank_if_qualified(profile, False, spy)
         )
         self.assertEqual(spy.calls, 0)
+        unqualified = location.QualificationResult(
+            qualified=False,
+            source="deterministic",
+            verdict="not_campania",
+            reason="No campania cues.",
+        )
+        self.assertIsNone(
+            ranker.rank_if_qualified(profile, unqualified, spy)
+        )
+        self.assertEqual(spy.calls, 0)
+        qualified = location.QualificationResult(
+            qualified=True,
+            source="deterministic",
+            verdict="in_campania",
+            reason="Campania residence.",
+        )
         self.assertIsNotNone(
-            ranker.rank_if_qualified(profile, ["sono"], spy)
+            ranker.rank_if_qualified(profile, qualified, spy)
         )
         self.assertEqual(spy.calls, 1)
+        self.assertIsNotNone(
+            ranker.rank_if_qualified(profile, True, spy)
+        )
+        self.assertEqual(spy.calls, 2)
 
 
 class SelectedProfileFieldTests(unittest.TestCase):
@@ -660,7 +680,13 @@ class SelectedProfileFieldTests(unittest.TestCase):
     def test_rank_profile_selection_resolves_photo_description(self):
         profile = sample_profile()
         fake = FakeRanker(selected_id="p3")
-        ranked = runner.rank_profile_selection(profile, ["sono"], fake)
+        qualified = location.QualificationResult(
+            qualified=True,
+            source="deterministic",
+            verdict="in_campania",
+            reason="Campania residence.",
+        )
+        ranked = runner.rank_profile_selection(profile, qualified, fake)
         self.assertIsNotNone(ranked)
         self.assertEqual(ranked.prompt.kind, "photo")
         self.assertEqual(ranked.profile.topic, "La mia foto preferita")

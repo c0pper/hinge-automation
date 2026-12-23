@@ -18,7 +18,10 @@ def configured_openers() -> list[str]:
 
 def base_config(openers):
     data = {
-        "signals": {"italian_words": ["sono"]},
+        "qualification": {
+            "model": "opencode-go/deepseek-v4.1-flash",
+            "timeout_sec": 20.0,
+        },
         "openers": openers,
         "max_likes": 1,
     }
@@ -57,6 +60,92 @@ class ConfigOpenerTests(unittest.TestCase):
         data = base_config([])
         with self.assertRaises(runner.ConfigError):
             runner.config_from_dict(data)
+
+
+class ConfigQualificationTests(unittest.TestCase):
+    def test_config_json_has_qualification_block_and_no_signals(self):
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertIn("qualification", data)
+        self.assertNotIn("signals", data)
+        config = runner.config_from_dict(data)
+        self.assertEqual(
+            config.qualification.model,
+            "opencode-go/deepseek-v4.1-flash",
+        )
+        self.assertEqual(config.qualification.timeout_sec, 20.0)
+        self.assertEqual(config.qualification.extra_places, [])
+
+    def test_qualification_defaults_and_optional_lists(self):
+        data = base_config(["Ma sei mio padre"])
+        config = runner.config_from_dict(data)
+        self.assertEqual(config.qualification.model, "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(config.qualification.timeout_sec, 20.0)
+        self.assertEqual(config.qualification.extra_places, [])
+        self.assertEqual(config.qualification.extra_institutions, [])
+        self.assertEqual(config.qualification.extra_tie_only_cues, [])
+
+        data["qualification"].update(
+            {
+                "model": "opencode-go/other",
+                "timeout_sec": 5,
+                "extra_places": ["Borgo"],
+                "extra_institutions": ["Azienda"],
+                "extra_tie_only_cues": ["Forza"],
+            }
+        )
+        config = runner.config_from_dict(data)
+        self.assertEqual(config.qualification.model, "opencode-go/other")
+        self.assertEqual(config.qualification.timeout_sec, 5.0)
+        self.assertEqual(config.qualification.extra_places, ["Borgo"])
+        self.assertEqual(config.qualification.extra_institutions, ["Azienda"])
+        self.assertEqual(config.qualification.extra_tie_only_cues, ["Forza"])
+
+    def test_missing_or_invalid_qualification_block_is_rejected(self):
+        base = base_config(["Ma sei mio padre"])
+        bad_blocks = (None, {}, [], "opencode-go/model", 3)
+        for bad in bad_blocks:
+            with self.subTest(bad=bad):
+                data = dict(base)
+                if bad is None:
+                    data.pop("qualification")
+                else:
+                    data["qualification"] = bad
+                with self.assertRaises(runner.ConfigError):
+                    runner.config_from_dict(data)
+
+    def test_invalid_qualification_fields_are_rejected(self):
+        base = base_config(["Ma sei mio padre"])
+        bad_fields = (
+            ("model", None),
+            ("model", ""),
+            ("model", "   "),
+            ("model", 5),
+            ("timeout_sec", None),
+            ("timeout_sec", 0),
+            ("timeout_sec", -1),
+            ("timeout_sec", "20"),
+            ("timeout_sec", True),
+            ("extra_places", "Napoli"),
+            ("extra_places", [""]),
+            ("extra_places", [12]),
+            ("extra_institutions", "Federico II"),
+            ("extra_institutions", [" "]),
+            ("extra_tie_only_cues", "SSC Napoli"),
+            ("extra_tie_only_cues", [None]),
+        )
+        for key, value in bad_fields:
+            with self.subTest(key=key, value=value):
+                data = json.loads(json.dumps(base))
+                data["qualification"][key] = value
+                with self.assertRaises(runner.ConfigError):
+                    runner.config_from_dict(data)
+
+    def test_legacy_signals_are_ignored(self):
+        data = base_config(["Ma sei mio padre"])
+        data["signals"] = {"italian_words": ["sono", "cucina"]}
+        config = runner.config_from_dict(data)
+        self.assertFalse(hasattr(config, "signals"))
+        self.assertEqual(config.qualification.model, "opencode-go/deepseek-v4.1-flash")
 
 
 if __name__ == "__main__":

@@ -47,6 +47,25 @@ class ParseDumpTests(unittest.TestCase):
         nodes = ui.parse_dump('<node text="x" bounds="[0,0][3,5]" />')
         self.assertEqual(nodes[0].center, (1, 2))
 
+    def test_keeps_unlabelled_scrollable_containers_only(self):
+        xml = (
+            '<hierarchy>'
+            '<node text="" content-desc="" scrollable="true" '
+            'bounds="[60,1464][1020,1692]" />'
+            '<node text="" content-desc="" scrollable="false" '
+            'bounds="[0,0][10,10]" />'
+            '<node text="Age" content-desc="" scrollable="false" '
+            'bounds="[96,1542][168,1614]" />'
+            '</hierarchy>'
+        )
+        nodes = ui.parse_dump(xml)
+        self.assertEqual(len(nodes), 2)
+        container, label = nodes
+        self.assertTrue(container.scrollable)
+        self.assertEqual(container.labels(), ())
+        self.assertEqual(container.bounds, (60, 1464, 1020, 1692))
+        self.assertFalse(label.scrollable)
+
 
 class SerialResolutionTests(unittest.TestCase):
     def test_env_serial_short_circuits_adb(self):

@@ -12,9 +12,9 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from hinge_auto import (
+    location as location_mod,
     profile as profile_mod,
     ranker as ranker_mod,
-    signals,
     states,
     ui,
 )
@@ -27,19 +27,25 @@ SCROLL_END = (540, 700)
 SCROLL_DURATION_MS = 300
 SCROLL_TOP_START = (540, 700)
 SCROLL_TOP_END = (540, 1700)
+HORIZONTAL_SCROLL_DURATION_MS = 300
+DEFAULT_MAX_HORIZONTAL_SCROLLS = 16
 
 STOP_LIMIT_REACHED = "limit_reached"
 STOP_MAX_LIKES_REACHED = "max_likes_reached"
 STOP_UNKNOWN_SCREEN = "unknown_screen"
 STOP_OPENER_GENERATION_FAILED = "opener_generation_failed"
+STOP_PROFILE_TOP_FAILED = "profile_top_failed"
 STOP_UNCONFIRMED_SEND = "unconfirmed_send"
 STOP_SKIP_UNCONFIRMED = "skip_unconfirmed"
 STOP_LIKE_FLOW_FAILED = "like_flow_failed"
 STOP_RANKING_FAILED = "ranking_failed"
 STOP_LIKE_TARGET_NOT_FOUND = "like_target_not_found"
+STOP_QUALIFICATION_FAILED = "qualification_failed"
 
 DEFAULT_RANKER_MODEL = "opencode-go/deepseek-v4.1-flash"
 DEFAULT_RANKER_TIMEOUT_SEC = 60.0
+DEFAULT_QUALIFIER_MODEL = location_mod.DEFAULT_MODEL
+DEFAULT_QUALIFIER_TIMEOUT_SEC = location_mod.DEFAULT_TIMEOUT_SEC
 
 CLEAN_STOP_REASONS = frozenset({STOP_LIMIT_REACHED, STOP_MAX_LIKES_REACHED})
 
@@ -53,8 +59,17 @@ class PreflightError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class QualificationConfig:
+    model: str = DEFAULT_QUALIFIER_MODEL
+    timeout_sec: float = DEFAULT_QUALIFIER_TIMEOUT_SEC
+    extra_places: list[str] = field(default_factory=list)
+    extra_institutions: list[str] = field(default_factory=list)
+    extra_tie_only_cues: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
 class Config:
-    signals: dict[str, list[str]]
+    qualification: QualificationConfig
     openers: list[str]
     max_likes: int = 8
     settle_delay_sec: float = 0.5
@@ -63,6 +78,7 @@ class Config:
     limit_markers: list[str] = field(default_factory=list)
     artifacts_dir: str = "artifacts"
     max_scrolls: int = 8
+    max_horizontal_scrolls: int = DEFAULT_MAX_HORIZONTAL_SCROLLS
     ranker_model: str = DEFAULT_RANKER_MODEL
     ranker_timeout_sec: float = DEFAULT_RANKER_TIMEOUT_SEC
 
@@ -85,20 +101,55 @@ def _require_number(data: Mapping[str, Any], key: str, default: float) -> float:
     return float(value)
 
 
+def _require_string_list(
+    data: Mapping[str, Any], key: str, prefix: str
+) -> list[str]:
+    value = data.get(key, [])
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) and item.strip() for item in value
+    ):
+        raise ConfigError(f"{prefix}.{key} must be a list of non-empty strings")
+    return list(value)
+
+
+def _parse_qualification(data: Mapping[str, Any]) -> QualificationConfig:
+    qualification = data.get("qualification")
+    if not isinstance(qualification, dict):
+        raise ConfigError("config.qualification must be an object")
+    model = qualification.get("model")
+    if not isinstance(model, str) or not model.strip():
+        raise ConfigError(
+            "config.qualification.model must be a non-empty string"
+        )
+    timeout = qualification.get("timeout_sec")
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or timeout <= 0
+    ):
+        raise ConfigError(
+            "config.qualification.timeout_sec must be a number > 0"
+        )
+    return QualificationConfig(
+        model=model.strip(),
+        timeout_sec=float(timeout),
+        extra_places=_require_string_list(
+            qualification, "extra_places", "config.qualification"
+        ),
+        extra_institutions=_require_string_list(
+            qualification, "extra_institutions", "config.qualification"
+        ),
+        extra_tie_only_cues=_require_string_list(
+            qualification, "extra_tie_only_cues", "config.qualification"
+        ),
+    )
+
+
 def config_from_dict(data: Any) -> Config:
     if not isinstance(data, dict):
         raise ConfigError("config must be a JSON object")
 
-    signals_data = data.get("signals")
-    if not isinstance(signals_data, dict) or not signals_data:
-        raise ConfigError("config.signals must be a non-empty object of signal groups")
-    signal_groups: dict[str, list[str]] = {}
-    for group, values in signals_data.items():
-        if not isinstance(group, str) or not isinstance(values, list):
-            raise ConfigError(f"config.signals.{group} must be a list of strings")
-        if not all(isinstance(value, str) and value.strip() for value in values):
-            raise ConfigError(f"config.signals.{group} must contain non-empty strings")
-        signal_groups[group] = list(values)
+    qualification = _parse_qualification(data)
 
     openers_data = data.get("openers")
     if (
@@ -132,12 +183,24 @@ def config_from_dict(data: Any) -> Config:
     ):
         raise ConfigError("config.max_scrolls must be a non-negative integer")
 
+    max_horizontal_scrolls = data.get(
+        "max_horizontal_scrolls", DEFAULT_MAX_HORIZONTAL_SCROLLS
+    )
+    if (
+        isinstance(max_horizontal_scrolls, bool)
+        or not isinstance(max_horizontal_scrolls, int)
+        or max_horizontal_scrolls < 0
+    ):
+        raise ConfigError(
+            "config.max_horizontal_scrolls must be a non-negative integer"
+        )
+
     ranker_model = data.get("ranker_model", DEFAULT_RANKER_MODEL)
     if not isinstance(ranker_model, str) or not ranker_model.strip():
         raise ConfigError("config.ranker_model must be a non-empty string")
 
     return Config(
-        signals=signal_groups,
+        qualification=qualification,
         openers=list(openers_data),
         max_likes=max_likes,
         settle_delay_sec=_require_number(data, "settle_delay_sec", 0.5),
@@ -146,6 +209,7 @@ def config_from_dict(data: Any) -> Config:
         limit_markers=list(limit_markers),
         artifacts_dir=artifacts_dir.strip(),
         max_scrolls=max_scrolls,
+        max_horizontal_scrolls=max_horizontal_scrolls,
         ranker_model=ranker_model.strip(),
         ranker_timeout_sec=_require_positive_number(
             data, "ranker_timeout_sec", DEFAULT_RANKER_TIMEOUT_SEC
@@ -189,8 +253,57 @@ class ExtractionResult:
     complete: bool = True
     scrolls: int = 0
     nodes: list[ui.Node] = field(default_factory=list)
+    start_nodes: list[ui.Node] = field(default_factory=list)
+    top_reached: bool = True
     capture_dir: str | None = None
     photo_screenshots: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class ScrollTopResult:
+    """Result of scrolling a Discover profile back to its top."""
+
+    nodes: list[ui.Node]
+    screen_state: str
+    scrolls: int
+    reached_top: bool
+
+
+def _stable_signature(nodes: Sequence[ui.Node]) -> list[str]:
+    return [token.label for token in profile_mod.extract_stable_tokens(nodes)]
+
+
+def scroll_to_top(
+    driver: Any,
+    config: Config,
+    *,
+    nodes: Sequence[ui.Node] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> ScrollTopResult:
+    """Scroll down-gesture to the profile top until content stabilizes."""
+    current = list(nodes) if nodes is not None else list(driver.dump())
+    state = states.classify_screen(current, config.limit_markers)
+    if state != states.DISCOVER_PROFILE:
+        return ScrollTopResult(current, state, 0, False)
+
+    max_attempts = max(config.max_scrolls, 12)
+    previous = _stable_signature(current)
+    scrolls = 0
+    for _ in range(max_attempts):
+        driver.swipe(SCROLL_TOP_START, SCROLL_TOP_END, SCROLL_DURATION_MS)
+        scrolls += 1
+        if config.settle_delay_sec > 0:
+            sleep(config.settle_delay_sec)
+        next_nodes = list(driver.dump())
+        next_state = states.classify_screen(next_nodes, config.limit_markers)
+        if next_state != states.DISCOVER_PROFILE:
+            return ScrollTopResult(next_nodes, next_state, scrolls, False)
+        next_signature = _stable_signature(next_nodes)
+        if next_signature == previous:
+            return ScrollTopResult(next_nodes, next_state, scrolls, True)
+        current = next_nodes
+        previous = next_signature
+    return ScrollTopResult(current, state, scrolls, False)
 
 
 def cleanup_photo_captures(capture_dir: str | Path | None) -> None:
@@ -213,25 +326,154 @@ def _snapshot_photo_titles(nodes: Sequence[ui.Node]) -> tuple[list[str], bool]:
     return titles, has_photo_card
 
 
+@dataclass
+class _HorizontalScan:
+    """Result of exploring one horizontally scrollable vitals strip."""
+
+    vitals_snapshots: list[list[ui.Node]] = field(default_factory=list)
+    screen_state: str = states.DISCOVER_PROFILE
+    swipes: int = 0
+    complete: bool = True
+    nodes: list[ui.Node] = field(default_factory=list)
+
+
+def _strip_swipe_points(
+    bounds: tuple[int, int, int, int], *, forward: bool
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    x1, y1, x2, y2 = bounds
+    width = x2 - x1
+    height = y2 - y1
+    if width <= 0 or height <= 0:
+        return None
+    margin = max(20, min(120, width // 8))
+    left = x1 + margin
+    right = x2 - margin
+    if right <= left:
+        return None
+    y = (y1 + y2) // 2
+    if forward:
+        return (right, y), (left, y)
+    return (left, y), (right, y)
+
+
+def _scan_horizontal_vitals(
+    driver: Any,
+    config: Config,
+    nodes: Sequence[ui.Node],
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+) -> _HorizontalScan:
+    """Explore a clear Age-row strip in both directions and end at its left edge."""
+    current = list(nodes)
+    result = _HorizontalScan(nodes=current)
+    container = profile_mod.find_horizontal_vitals_container(current)
+    if container is None:
+        return result
+    bounds = container.bounds
+    current_sig = profile_mod.vitals_strip_signature(current, bounds)
+    budget = config.max_horizontal_scrolls
+
+    def step(forward: bool) -> list[ui.Node] | None:
+        nonlocal budget
+        if budget <= 0:
+            return None
+        points = _strip_swipe_points(bounds, forward=forward)
+        if points is None:
+            return None
+        budget -= 1
+        result.swipes += 1
+        driver.swipe(
+            points[0], points[1], HORIZONTAL_SCROLL_DURATION_MS
+        )
+        if config.settle_delay_sec > 0:
+            sleep(config.settle_delay_sec)
+        next_nodes = list(driver.dump())
+        state = states.classify_screen(next_nodes, config.limit_markers)
+        if state != states.DISCOVER_PROFILE:
+            result.screen_state = state
+            result.complete = False
+            result.nodes = next_nodes
+            return None
+        return next_nodes
+
+    def fail_incomplete(fallback: list[ui.Node]) -> _HorizontalScan:
+        result.complete = False
+        if result.screen_state == states.DISCOVER_PROFILE:
+            result.nodes = fallback
+        return result
+
+    # Sweep right from wherever the strip starts, then all the way left. The
+    # two passes cover every page even when the strip started mid-scroll and
+    # leave it at its left edge so later vertical snapshots stay consistent.
+    while True:
+        next_nodes = step(forward=True)
+        if next_nodes is None:
+            return fail_incomplete(current)
+        result.vitals_snapshots.append(next_nodes)
+        next_sig = profile_mod.vitals_strip_signature(next_nodes, bounds)
+        moved = next_sig != current_sig
+        current = next_nodes
+        current_sig = next_sig
+        if not moved:
+            break
+
+    while True:
+        next_nodes = step(forward=False)
+        if next_nodes is None:
+            return fail_incomplete(current)
+        result.vitals_snapshots.append(next_nodes)
+        next_sig = profile_mod.vitals_strip_signature(next_nodes, bounds)
+        moved = next_sig != current_sig
+        current = next_nodes
+        current_sig = next_sig
+        if not moved:
+            break
+
+    result.nodes = current
+    return result
+
+
 def extract_full_profile(
     driver: Any,
     config: Config,
     *,
     nodes: Sequence[ui.Node] | None = None,
     capture_photos: bool = False,
+    ensure_top: bool = False,
     sleep: Callable[[float], None] = time.sleep,
 ) -> ExtractionResult:
     """Scroll a Discover profile to the bottom using only safe swipe gestures."""
     current = list(nodes) if nodes is not None else list(driver.dump())
     state = states.classify_screen(current, config.limit_markers)
+    top_scrolls = 0
+    top_reached = True
+    if ensure_top and state == states.DISCOVER_PROFILE:
+        top = scroll_to_top(driver, config, nodes=current, sleep=sleep)
+        current = top.nodes
+        state = top.screen_state
+        top_scrolls = top.scrolls
+        top_reached = top.reached_top
+        if not top_reached and state == states.DISCOVER_PROFILE:
+            return ExtractionResult(
+                profile=profile_mod.Profile(incomplete=True),
+                screen_state=state,
+                complete=False,
+                scrolls=top_scrolls,
+                nodes=current,
+                start_nodes=current,
+                top_reached=False,
+            )
     if state != states.DISCOVER_PROFILE:
         return ExtractionResult(
             profile=profile_mod.Profile(incomplete=True),
             screen_state=state,
             complete=False,
-            scrolls=0,
+            scrolls=top_scrolls,
             nodes=current,
+            start_nodes=current,
+            top_reached=top_reached,
         )
+    start_nodes = list(current)
 
     snapshots: list[list[ui.Node]] = [current]
     captured: dict[str, str] = {}
@@ -266,15 +508,45 @@ def extract_full_profile(
                 heading_only[key] = str(target)
 
     maybe_capture(current)
-    stitched = profile_mod.stitch_snapshots(
-        [profile_mod.ordered_tokens(current)]
-    )
     consecutive_empty = 0
     complete = False
     scrolls = 0
     final_state = states.DISCOVER_PROFILE
+    horizontal_vitals_snapshots: list[list[ui.Node]] = []
+    horizontal_swipes = 0
+    horizontal_complete = True
+    horizontal_scanned = False
 
-    while scrolls < config.max_scrolls:
+    def explore_horizontal(
+        nodes: Sequence[ui.Node],
+    ) -> tuple[list[ui.Node] | None, str]:
+        nonlocal horizontal_swipes, horizontal_complete, horizontal_scanned
+        if horizontal_scanned:
+            return None, states.DISCOVER_PROFILE
+        if profile_mod.find_horizontal_vitals_container(nodes) is None:
+            return None, states.DISCOVER_PROFILE
+        horizontal_scanned = True
+        scan = _scan_horizontal_vitals(driver, config, nodes, sleep=sleep)
+        horizontal_vitals_snapshots.extend(scan.vitals_snapshots)
+        horizontal_swipes += scan.swipes
+        if not scan.complete:
+            horizontal_complete = False
+        if scan.screen_state != states.DISCOVER_PROFILE:
+            return None, scan.screen_state
+        return scan.nodes, scan.screen_state
+
+    restored, scan_state = explore_horizontal(current)
+    aborted = scan_state != states.DISCOVER_PROFILE
+    if aborted:
+        final_state = scan_state
+    elif restored is not None:
+        current = restored
+        snapshots[-1] = current
+    stitched = profile_mod.stitch_snapshots(
+        [profile_mod.ordered_tokens(snapshot) for snapshot in snapshots]
+    )
+
+    while not aborted and scrolls < config.max_scrolls:
         pre_state = states.classify_screen(current, config.limit_markers)
         if pre_state != states.DISCOVER_PROFILE:
             final_state = pre_state
@@ -291,6 +563,13 @@ def extract_full_profile(
         current = next_nodes
         snapshots.append(current)
         maybe_capture(current)
+        restored, scan_state = explore_horizontal(current)
+        if scan_state != states.DISCOVER_PROFILE:
+            final_state = scan_state
+            break
+        if restored is not None:
+            current = restored
+            snapshots[-1] = current
         new_stitched = profile_mod.stitch_snapshots(
             [profile_mod.ordered_tokens(snapshot) for snapshot in snapshots]
         )
@@ -306,18 +585,36 @@ def extract_full_profile(
     for key, path in heading_only.items():
         captured.setdefault(key, path)
 
+    extraction_complete = complete and horizontal_complete
     extracted = profile_mod.extract_profile_from_snapshots(
-        snapshots, incomplete=not complete
+        snapshots,
+        incomplete=not extraction_complete,
+        vitals_snapshots=horizontal_vitals_snapshots,
     )
     extracted = profile_mod.attach_photo_screenshots(extracted, captured)
     return ExtractionResult(
         profile=extracted,
         screen_state=final_state,
-        complete=complete,
-        scrolls=scrolls,
+        complete=extraction_complete,
+        scrolls=top_scrolls + scrolls + horizontal_swipes,
         nodes=current,
+        start_nodes=start_nodes,
+        top_reached=top_reached,
         capture_dir=str(capture_dir) if capture_dir is not None else None,
         photo_screenshots=captured,
+    )
+
+
+def default_qualifier(config: Config) -> location_mod.ProfileQualifier:
+    """Create the production Campania qualifier backed by the OpenCode client."""
+    qualification = config.qualification
+    return location_mod.ProfileQualifier(
+        ranker_mod.OpenCodeClient(),
+        model=qualification.model,
+        timeout_sec=qualification.timeout_sec,
+        extra_places=qualification.extra_places,
+        extra_institutions=qualification.extra_institutions,
+        extra_tie_only_cues=qualification.extra_tie_only_cues,
     )
 
 
@@ -339,13 +636,13 @@ class RankedSelection:
 
 def rank_profile_selection(
     profile: profile_mod.Profile,
-    matches: Sequence[str],
+    qualification: Any,
     active_ranker: Any,
     screenshots: Mapping[str, str] | None = None,
 ) -> RankedSelection | None:
-    """Rank a qualified profile and resolve the selected prompt/fields."""
+    """Rank a location-qualified profile and resolve the selected prompt/fields."""
     result = ranker_mod.rank_if_qualified(
-        profile, matches, active_ranker, screenshots=screenshots
+        profile, qualification, active_ranker, screenshots=screenshots
     )
     if result is None:
         return None
@@ -372,11 +669,39 @@ def rank_profile_selection(
     )
 
 
+def _qualification_fields(
+    qualification: location_mod.QualificationResult,
+) -> dict[str, Any]:
+    return {
+        "source": qualification.source,
+        "verdict": qualification.verdict,
+        "cues": list(qualification.cue_texts),
+        "evidence": list(qualification.evidence),
+        "reason": qualification.reason,
+    }
+
+
+def _format_location_lines(report: Any) -> list[str]:
+    cues = "; ".join(report.cues) if report.cues else "(none)"
+    evidence = "; ".join(report.evidence) if report.evidence else "(none)"
+    return [
+        f"Qualification source: {report.source or '(none)'}",
+        f"Location verdict: {report.verdict or '(none)'}",
+        f"Location cues: {cues}",
+        f"Location evidence: {evidence}",
+        f"Location reason: {report.reason or '(none)'}",
+    ]
+
+
 @dataclass
 class DryRunReport:
     profile_name: str = ""
     qualified: bool = False
-    matched_signals: list[str] = field(default_factory=list)
+    source: str = ""
+    verdict: str = ""
+    cues: list[str] = field(default_factory=list)
+    evidence: list[str] = field(default_factory=list)
+    reason: str = ""
     opener: str | None = None
     screen_state: str = states.UNKNOWN_SCREEN
     complete: bool = True
@@ -385,6 +710,26 @@ class DryRunReport:
     selected_prompt_kind: str = ""
     selected_prompt_topic: str = ""
 
+    @property
+    def qualification_source(self) -> str:
+        return self.source
+
+    @property
+    def qualification_verdict(self) -> str:
+        return self.verdict
+
+    @property
+    def qualification_cues(self) -> list[str]:
+        return self.cues
+
+    @property
+    def qualification_evidence(self) -> list[str]:
+        return self.evidence
+
+    @property
+    def qualification_reason(self) -> str:
+        return self.reason
+
     def format(self) -> str:
         lines = ["Dry run (no device input)"]
         if self.screen_state != states.DISCOVER_PROFILE:
@@ -392,8 +737,7 @@ class DryRunReport:
             return "\n".join(lines)
         lines.append(f"Profile: {self.profile_name or '(unknown)'}")
         lines.append(f"Qualified: {'yes' if self.qualified else 'no'}")
-        signals_text = ", ".join(self.matched_signals) if self.matched_signals else "(none)"
-        lines.append(f"Matched signals: {signals_text}")
+        lines.extend(_format_location_lines(self))
         if self.selected_prompt_topic:
             lines.append(
                 "Selected prompt: "
@@ -414,12 +758,37 @@ class InspectReport:
     screen_state: str = states.DISCOVER_PROFILE
     profile_name: str = ""
     qualified: bool = False
-    matched_signals: list[str] = field(default_factory=list)
+    source: str = ""
+    verdict: str = ""
+    cues: list[str] = field(default_factory=list)
+    evidence: list[str] = field(default_factory=list)
+    reason: str = ""
     prompts: tuple[profile_mod.Prompt, ...] = ()
     vitals: tuple[profile_mod.Vital, ...] = ()
     complete: bool = True
     scrolls: int = 0
     capture_dir: str | None = None
+    stop_reason: str | None = None
+
+    @property
+    def qualification_source(self) -> str:
+        return self.source
+
+    @property
+    def qualification_verdict(self) -> str:
+        return self.verdict
+
+    @property
+    def qualification_cues(self) -> list[str]:
+        return self.cues
+
+    @property
+    def qualification_evidence(self) -> list[str]:
+        return self.evidence
+
+    @property
+    def qualification_reason(self) -> str:
+        return self.reason
 
     def format(self) -> str:
         lines = ["Profile inspection (read-only)"]
@@ -428,11 +797,13 @@ class InspectReport:
             return "\n".join(lines)
         lines.append(f"Profile: {self.profile_name or '(unknown)'}")
         lines.append(f"Qualified: {'yes' if self.qualified else 'no'}")
-        signals_text = (
-            ", ".join(self.matched_signals) if self.matched_signals else "(none)"
+        lines.extend(_format_location_lines(self))
+        if self.stop_reason:
+            lines.append(f"Stop reason: {self.stop_reason}")
+        lines.append(
+            f"Extraction: {'complete' if self.complete else 'incomplete'} "
+            f"({self.scrolls} scrolls)"
         )
-        lines.append(f"Matched signals: {signals_text}")
-        lines.append(f"Extraction: {'complete' if self.complete else 'incomplete'} ({self.scrolls} scrolls)")
         lines.append(f"Vitals: {len(self.vitals)}")
         if not self.vitals:
             lines.append("  (none)")
@@ -466,11 +837,15 @@ def dry_run(
     *,
     nodes: Sequence[ui.Node] | None = None,
     ranker: Any | None = None,
+    qualifier: Any | None = None,
 ) -> DryRunReport:
     """Extract the full profile read-only, rank qualified profiles, and report."""
     active_ranker = ranker if ranker is not None else default_ranker(config)
+    active_qualifier = (
+        qualifier if qualifier is not None else default_qualifier(config)
+    )
     extraction = extract_full_profile(
-        driver, config, nodes=nodes, capture_photos=True
+        driver, config, nodes=nodes, capture_photos=True, ensure_top=True
     )
     try:
         if extraction.screen_state != states.DISCOVER_PROFILE:
@@ -479,13 +854,34 @@ def dry_run(
                 complete=extraction.complete,
                 scrolls=extraction.scrolls,
             )
+        if not extraction.top_reached:
+            return DryRunReport(
+                screen_state=extraction.screen_state,
+                complete=False,
+                scrolls=extraction.scrolls,
+                stop_reason=STOP_PROFILE_TOP_FAILED,
+            )
         profile = extraction.profile
-        matches = signals.match_signals(profile.visible_text, config.signals)
-        if not matches:
+        try:
+            qualification = active_qualifier.qualify(profile)
+        except Exception:
             return DryRunReport(
                 profile_name=profile.name,
                 qualified=False,
-                matched_signals=[],
+                source=location_mod.SOURCE_MODEL,
+                reason="Qualification model adjudication failed.",
+                opener=None,
+                screen_state=extraction.screen_state,
+                complete=extraction.complete,
+                scrolls=extraction.scrolls,
+                stop_reason=STOP_QUALIFICATION_FAILED,
+            )
+        fields = _qualification_fields(qualification)
+        if not qualification.qualified:
+            return DryRunReport(
+                profile_name=profile.name,
+                qualified=False,
+                **fields,
                 opener=None,
                 screen_state=extraction.screen_state,
                 complete=extraction.complete,
@@ -494,7 +890,7 @@ def dry_run(
         try:
             ranked = rank_profile_selection(
                 profile,
-                matches,
+                qualification,
                 active_ranker,
                 extraction.photo_screenshots,
             )
@@ -502,18 +898,18 @@ def dry_run(
             return DryRunReport(
                 profile_name=profile.name,
                 qualified=True,
-                matched_signals=matches,
+                **fields,
                 opener=None,
                 screen_state=extraction.screen_state,
                 complete=extraction.complete,
                 scrolls=extraction.scrolls,
                 stop_reason=STOP_RANKING_FAILED,
             )
-        if ranked is None:  # pragma: no cover - matches non-empty reaches ranking
+        if ranked is None:  # pragma: no cover - qualified reaches ranking
             return DryRunReport(
                 profile_name=profile.name,
                 qualified=False,
-                matched_signals=[],
+                **fields,
                 screen_state=extraction.screen_state,
                 complete=extraction.complete,
                 scrolls=extraction.scrolls,
@@ -533,7 +929,7 @@ def dry_run(
             return DryRunReport(
                 profile_name=profile.name,
                 qualified=True,
-                matched_signals=matches,
+                **fields,
                 opener=None,
                 screen_state=extraction.screen_state,
                 complete=extraction.complete,
@@ -545,7 +941,7 @@ def dry_run(
         return DryRunReport(
             profile_name=profile.name,
             qualified=True,
-            matched_signals=matches,
+            **fields,
             opener=selected_opener,
             screen_state=extraction.screen_state,
             complete=extraction.complete,
@@ -562,10 +958,11 @@ def inspect_profile(
     config: Config,
     *,
     nodes: Sequence[ui.Node] | None = None,
+    qualifier: Any | None = None,
 ) -> InspectReport:
     """Read-only scroll extraction with prompt/vitals/screenshot reporting."""
     extraction = extract_full_profile(
-        driver, config, nodes=nodes, capture_photos=True
+        driver, config, nodes=nodes, capture_photos=True, ensure_top=True
     )
     if extraction.screen_state != states.DISCOVER_PROFILE:
         return InspectReport(
@@ -574,13 +971,39 @@ def inspect_profile(
             scrolls=extraction.scrolls,
             capture_dir=extraction.capture_dir,
         )
+    if not extraction.top_reached:
+        return InspectReport(
+            screen_state=extraction.screen_state,
+            complete=False,
+            scrolls=extraction.scrolls,
+            capture_dir=extraction.capture_dir,
+            stop_reason=STOP_PROFILE_TOP_FAILED,
+        )
     profile = extraction.profile
-    matches = signals.match_signals(profile.visible_text, config.signals)
+    active_qualifier = (
+        qualifier if qualifier is not None else default_qualifier(config)
+    )
+    try:
+        qualification = active_qualifier.qualify(profile)
+    except Exception:
+        return InspectReport(
+            screen_state=extraction.screen_state,
+            profile_name=profile.name,
+            qualified=False,
+            source=location_mod.SOURCE_MODEL,
+            reason="Qualification model adjudication failed.",
+            prompts=profile.prompts,
+            vitals=profile.vitals,
+            complete=extraction.complete,
+            scrolls=extraction.scrolls,
+            capture_dir=extraction.capture_dir,
+            stop_reason=STOP_QUALIFICATION_FAILED,
+        )
     return InspectReport(
         screen_state=extraction.screen_state,
         profile_name=profile.name,
-        qualified=bool(matches),
-        matched_signals=matches,
+        qualified=qualification.qualified,
+        **_qualification_fields(qualification),
         prompts=profile.prompts,
         vitals=profile.vitals,
         complete=extraction.complete,
@@ -623,6 +1046,7 @@ class Runner:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         ranker: Any | None = None,
+        qualifier: Any | None = None,
     ) -> None:
         self.driver = driver
         self.config = config
@@ -632,6 +1056,9 @@ class Runner:
         self._sleep = sleep
         self._clock = clock
         self.ranker = ranker if ranker is not None else default_ranker(config)
+        self.qualifier = (
+            qualifier if qualifier is not None else default_qualifier(config)
+        )
 
     def _settle(self) -> None:
         if self.config.settle_delay_sec > 0:
@@ -782,6 +1209,7 @@ class Runner:
                 config=self.config,
                 nodes=nodes,
                 capture_photos=True,
+                ensure_top=True,
                 sleep=self._sleep,
             )
             try:
@@ -789,22 +1217,26 @@ class Runner:
                     if extraction.screen_state == states.LIMIT_PROMPT:
                         return self._stop(result, STOP_LIMIT_REACHED)
                     return self._stop(result, STOP_UNKNOWN_SCREEN)
+                if not extraction.top_reached:
+                    return self._stop(result, STOP_PROFILE_TOP_FAILED)
 
                 result.profiles_seen += 1
                 profile = extraction.profile
-                top_profile = states.extract_profile(nodes)
-                matches = signals.match_signals(
-                    profile.visible_text, self.config.signals
-                )
+                top_nodes = extraction.start_nodes or list(nodes)
+                top_profile = states.extract_profile(top_nodes)
+                try:
+                    qualification = self.qualifier.qualify(profile)
+                except Exception:
+                    return self._stop(result, STOP_QUALIFICATION_FAILED)
 
-                if not matches:
+                if not qualification.qualified:
                     result.skipped += 1
                     skip_node = states.find_label(
                         extraction.nodes, states.SKIP_PATTERN
                     )
                     if skip_node is None:
                         skip_node = states.find_label(
-                            nodes, states.SKIP_PATTERN
+                            top_nodes, states.SKIP_PATTERN
                         )
                     if skip_node is None:
                         return self._stop(result, STOP_UNKNOWN_SCREEN)
@@ -828,7 +1260,7 @@ class Runner:
                 try:
                     ranked = rank_profile_selection(
                         profile,
-                        matches,
+                        qualification,
                         self.ranker,
                         extraction.photo_screenshots,
                     )
@@ -937,6 +1369,7 @@ def run(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     ranker: Any | None = None,
+    qualifier: Any | None = None,
 ) -> RunResult:
     return Runner(
         driver,
@@ -945,4 +1378,5 @@ def run(
         sleep=sleep,
         clock=clock,
         ranker=ranker,
+        qualifier=qualifier,
     ).run()

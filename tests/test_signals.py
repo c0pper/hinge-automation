@@ -2,88 +2,43 @@ from __future__ import annotations
 
 import unittest
 
-from hinge_auto import signals, states
+from hinge_auto import location, states
 from hinge_auto.ui import Node
-from tests.fixtures import discover_nodes
+from tests.fixtures import (
+    FakeQualificationClient,
+    discover_nodes,
+    option_prompt_nodes,
+    photo_prompt_nodes,
+    scroll_snapshot,
+    video_card_nodes,
+    vitals_nodes,
+)
 
 
-class NormalizationAndSignalTests(unittest.TestCase):
-    def test_normalize_strips_accents_case_and_extra_whitespace(self):
-        self.assertEqual(signals.normalize("  Perché   È  BELLO "), "perche e bello")
-        self.assertEqual(signals.normalize("CAFFÈ"), "caffe")
+def qualify(profile):
+    return location.ProfileQualifier(None).qualify(profile)
 
-    def test_italian_stopword_matches_as_whole_word(self):
-        groups = {"italian_words": ["sono", "cucina"]}
-        matches = signals.match_signals("Ciao, sono Marco e amo la cucina.", groups)
-        self.assertEqual(matches, ["sono", "cucina"])
 
-    def test_accent_insensitive_signal_matches_accented_text(self):
-        groups = {"italian_words": ["perche", "caffe"]}
-        self.assertEqual(
-            signals.match_signals("PERCHÉ prendiamo un caffè?", groups),
-            ["perche", "caffe"],
+class LocationGateOnExtractedProfileTests(unittest.TestCase):
+    def test_italian_language_italy_and_flag_do_not_qualify(self):
+        nodes = scroll_snapshot(
+            [
+                *vitals_nodes([("Job", "Ingegnere")], y=600),
+                *option_prompt_nodes(
+                    "Due verità", ["Ho vissuto a Roma", "Suono il piano"], y=800
+                ),
+                *photo_prompt_nodes("Cucina della domenica", name="Sofia", y=1100),
+                *option_prompt_nodes("Preferenze", ["Pizza"], y=1400),
+            ],
+            name="Sofia",
         )
+        extracted = states.extract_profile(nodes)
+        result = qualify(extracted)
+        self.assertFalse(result.qualified)
+        self.assertEqual(result.source, "deterministic")
+        self.assertEqual(result.verdict, "not_campania")
 
-    def test_italy_reference_and_flag_match(self):
-        self.assertEqual(
-            signals.match_signals(
-                "Living in Italy for work", {"italy_references": ["italy"]}
-            ),
-            ["italy"],
-        )
-        self.assertEqual(
-            signals.match_signals("Neapolitan roots 🇮🇹", {"flags": ["🇮🇹"]}),
-            ["🇮🇹"],
-        )
-
-    def test_english_only_profile_does_not_qualify(self):
-        groups = {
-            "italian_words": ["sono", "ciao", "cucina"],
-            "italy_references": ["italy"],
-            "flags": ["🇮🇹"],
-        }
-        self.assertEqual(
-            signals.match_signals("I love hiking and coffee on weekends.", groups),
-            [],
-        )
-        self.assertFalse(
-            signals.is_qualified("I love hiking and coffee on weekends.", groups)
-        )
-
-    def test_signal_inside_longer_word_is_rejected(self):
-        groups = {"italian_words": ["per"]}
-        self.assertEqual(signals.match_signals("I am super excited", groups), [])
-        self.assertEqual(signals.match_signals("per favore", groups), ["per"])
-
-
-class ProfileExtractionTests(unittest.TestCase):
-    def test_synthetic_fixture_extracts_fields_and_excludes_chrome(self):
-        profile = states.extract_profile(discover_nodes())
-
-        self.assertEqual(profile.name, "Sofia")
-        self.assertEqual(profile.topic, "Il mio posto preferito")
-        self.assertEqual(
-            profile.detail,
-            "Sono una persona curiosa e amo cucinare la domenica sera",
-        )
-        self.assertEqual(
-            profile.visible_text,
-            "Sofia\n"
-            "Il mio posto preferito\n"
-            "Sono una persona curiosa e amo cucinare la domenica sera.",
-        )
-        for chrome in ("Like photo", "Skip Sofia", "Discover", "Undo last skip", "More"):
-            self.assertNotIn(chrome, profile.visible_text)
-        self.assertEqual(
-            profile.fields(),
-            {
-                "name": "Sofia",
-                "topic": "Il mio posto preferito",
-                "detail": "Sono una persona curiosa e amo cucinare la domenica sera",
-            },
-        )
-
-    def test_captured_shape_dump_extracts_fields_and_excludes_chrome(self):
+    def test_captured_shape_dump_italian_references_do_not_qualify(self):
         topic = "Il mio viaggio preferito"
         answer = "Vorrei visitare l'Italy 🇮🇹 e mangiare pizza ogni domenica."
         nodes = [
@@ -120,12 +75,113 @@ class ProfileExtractionTests(unittest.TestCase):
             f"{topic}\n"
             "Vorrei visitare l'Italy 🇮🇹 e mangiare pizza ogni domenica.",
         )
+        result = qualify(profile)
+        self.assertFalse(result.qualified)
+        self.assertEqual(result.source, "deterministic")
+        self.assertEqual(result.cues, ())
+
+    def test_campania_vital_in_extracted_profile_qualifies_deterministically(self):
+        nodes = scroll_snapshot(
+            [
+                *vitals_nodes([("Lives in", "Pollena Trocchia")], y=600),
+                *option_prompt_nodes(
+                    "Due verità", ["I love hiking", "Coffee"], y=800
+                ),
+                *photo_prompt_nodes("Weekend", name="Sofia", y=1100),
+            ],
+            name="Sofia",
+        )
+        extracted = states.extract_profile(nodes)
+        result = qualify(extracted)
+        self.assertTrue(result.qualified)
+        self.assertEqual(result.source, "deterministic")
+        self.assertEqual(result.verdict, "in_campania")
+        self.assertIn("Lives in: Pollena Trocchia", result.evidence)
+
+    def test_video_only_campania_cue_does_not_qualify(self):
+        nodes = scroll_snapshot(
+            video_card_nodes("I live in Napoli", name="Sofia", y=800),
+            name="Sofia",
+            like_labels=("Like video prompt",),
+        )
+        extracted = states.extract_profile(nodes)
+        self.assertEqual(extracted.prompts, ())
+        self.assertNotIn("napoli", extracted.visible_text.casefold())
+        result = qualify(extracted)
+        self.assertFalse(result.qualified)
+        self.assertEqual(result.source, "deterministic")
+        self.assertEqual(result.cues, ())
+
+    def test_extracted_tie_only_cues_skip_without_model(self):
+        nodes = scroll_snapshot(
+            [
+                *vitals_nodes([("Hometown", "Napoli")], y=600),
+                *option_prompt_nodes(
+                    "Guilty pleasure",
+                    ["SSC Napoli fan", "I would love to visit Vomero"],
+                    y=800,
+                ),
+            ],
+            name="Sofia",
+        )
+        extracted = states.extract_profile(nodes)
+        result = qualify(extracted)
+        self.assertFalse(result.qualified)
+        self.assertEqual(result.source, "deterministic")
+        self.assertTrue(result.cues)
+        self.assertTrue(
+            all(cue.category == "tie_only" for cue in result.cues),
+            result.cues,
+        )
+
+    def test_extracted_institution_cue_uses_model_adjudication(self):
+        nodes = scroll_snapshot(
+            [
+                *vitals_nodes([("Job", "Engineer at Federico II")], y=600),
+                *option_prompt_nodes("Weekend", ["Hiking", "Coffee"], y=800),
+            ],
+            name="Sofia",
+        )
+        extracted = states.extract_profile(nodes)
+        client = FakeQualificationClient(
+            FakeQualificationClient.verdict(
+                "not_campania",
+                evidence=("Works remotely at Federico II",),
+                reason="No current Campania residence evidence.",
+            )
+        )
+        result = location.ProfileQualifier(client).qualify(extracted)
+        self.assertFalse(result.qualified)
+        self.assertEqual(result.source, "model")
+        self.assertEqual(result.verdict, "not_campania")
+        self.assertEqual(len(client.calls), 1)
+
+
+class ProfileExtractionTests(unittest.TestCase):
+    def test_synthetic_fixture_extracts_fields_and_excludes_chrome(self):
+        profile = states.extract_profile(discover_nodes())
+
+        self.assertEqual(profile.name, "Sofia")
+        self.assertEqual(profile.topic, "Il mio posto preferito")
         self.assertEqual(
-            signals.match_signals(
-                profile.visible_text,
-                {"italy_references": ["italy"], "flags": ["🇮🇹"]},
-            ),
-            ["italy", "🇮🇹"],
+            profile.detail,
+            "Sono una persona curiosa e amo cucinare la domenica sera",
+        )
+        self.assertEqual(
+            profile.visible_text,
+            "Sofia\n"
+            "Il mio posto preferito\n"
+            "Sono una persona curiosa e amo cucinare la domenica sera.",
+        )
+        for chrome in ("Like photo", "Skip Sofia", "Discover", "Undo last skip", "More"):
+            self.assertNotIn(chrome, profile.visible_text)
+        self.assertEqual(
+            profile.fields(),
+            {
+                "name": "Sofia",
+                "topic": "Il mio posto preferito",
+                "detail": "Sono una persona curiosa e amo cucinare la domenica sera",
+            },
         )
 
     def test_combined_prompt_node_is_parsed(self):
@@ -156,71 +212,7 @@ class ProfileExtractionTests(unittest.TestCase):
         self.assertFalse(detail.endswith(" "))
         self.assertTrue(answer.startswith(detail))
 
-
-class FullProfileQualificationTests(unittest.TestCase):
-    def test_signals_in_options_vitals_and_photo_titles_qualify(self):
-        from tests.fixtures import (
-            option_prompt_nodes,
-            photo_prompt_nodes,
-            scroll_snapshot,
-            vitals_nodes,
-        )
-
-        nodes = scroll_snapshot(
-            [
-                *vitals_nodes([("Job", "Ingegnere")], y=600),
-                *option_prompt_nodes(
-                    "Due verità", ["Ho vissuto a Roma", "Suono il piano"], y=800
-                ),
-                *photo_prompt_nodes("Cucina della domenica", name="Sofia", y=1100),
-                *option_prompt_nodes("Preferenze", ["Pizza"], y=1400),
-            ],
-            name="Sofia",
-        )
-        extracted = states.extract_profile(nodes)
-        matches = signals.match_signals(
-            extracted.visible_text,
-            {
-                "italian_words": ["cucina"],
-                "italian_cities": ["roma"],
-                "vitals": ["ingegnere"],
-            },
-        )
-        self.assertEqual(matches, ["cucina", "roma", "ingegnere"])
-        for expected in (
-            "Ingegnere",
-            "Ho vissuto a Roma",
-            "Cucina della domenica",
-        ):
-            self.assertIn(expected, extracted.visible_text)
-
-    def test_video_only_signal_does_not_qualify(self):
-        from tests.fixtures import scroll_snapshot, video_card_nodes
-
-        nodes = scroll_snapshot(
-            video_card_nodes("Sono un video segreto", name="Sofia", y=800),
-            name="Sofia",
-            like_labels=("Like video prompt",),
-        )
-        extracted = states.extract_profile(nodes)
-        self.assertEqual(extracted.prompts, ())
-        self.assertEqual(
-            signals.match_signals(
-                extracted.visible_text,
-                {"italian_words": ["sono", "segreto"]},
-            ),
-            [],
-        )
-        self.assertNotIn("segreto", extracted.visible_text)
-
     def test_profile_text_excludes_chrome_and_video_but_keeps_options_and_vitals(self):
-        from tests.fixtures import (
-            option_prompt_nodes,
-            scroll_snapshot,
-            video_card_nodes,
-            vitals_nodes,
-        )
-
         nodes = scroll_snapshot(
             [
                 *vitals_nodes([("Age", "28"), ("Job", "Engineer")], y=600),

@@ -249,15 +249,24 @@ def parse_ranking_result(
     )
 
 
+def _is_qualified(qualification: Any) -> bool:
+    if isinstance(qualification, bool):
+        return qualification
+    qualified = getattr(qualification, "qualified", None)
+    if qualified is not None:
+        return bool(qualified)
+    return bool(qualification)
+
+
 def rank_if_qualified(
     profile: profile_mod.Profile,
-    matched_signals: Sequence[str],
+    qualification: Any,
     ranker: Any,
     *,
     screenshots: Mapping[str, str] | None = None,
 ) -> RankingResult | None:
-    """Invoke ranking only for profiles that passed signal qualification."""
-    if not matched_signals:
+    """Invoke ranking only for profiles that passed location qualification."""
+    if not _is_qualified(qualification):
         return None
     if ranker is None:
         raise RankerUnavailable("no ranker configured")

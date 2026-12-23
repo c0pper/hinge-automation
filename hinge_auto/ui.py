@@ -32,6 +32,8 @@ class Node:
     desc: str = ""
     center: tuple[int, int] = (0, 0)
     bounds: tuple[int, int, int, int] = (0, 0, 0, 0)
+    scrollable: bool = False
+    clickable: bool = False
 
     @property
     def label(self) -> str:
@@ -60,7 +62,9 @@ def parse_dump(xml: str) -> list[Node]:
         attrs = dict(ATTR_RE.findall(tag))
         text = html.unescape(attrs.get("text", ""))
         desc = html.unescape(attrs.get("content-desc", ""))
-        if not text and not desc:
+        scrollable = attrs.get("scrollable", "").strip().casefold() == "true"
+        clickable = attrs.get("clickable", "").strip().casefold() == "true"
+        if not text and not desc and not scrollable:
             continue
         bounds_match = BOUNDS_RE.search(attrs.get("bounds", ""))
         if bounds_match is None:
@@ -72,6 +76,8 @@ def parse_dump(xml: str) -> list[Node]:
                 desc=desc,
                 center=((x1 + x2) // 2, (y1 + y2) // 2),
                 bounds=(x1, y1, x2, y2),
+                scrollable=scrollable,
+                clickable=clickable,
             )
         )
     return nodes

@@ -14,17 +14,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python3 -m hinge_auto",
         description=(
-            "Automate a Hinge Discover run: qualify profiles by Italian text "
-            "signals, send one like with a model-generated opener comment, and "
-            "stop at the free-like or subscription boundary."
+            "Automate a Hinge Discover run: qualify profiles by current "
+            "Campania residence cues, send one like with a model-generated "
+            "opener comment, and stop at the free-like or subscription "
+            "boundary."
         ),
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
         help=(
-            "scroll the current profile read-only, report qualification and "
-            "the generated opener without tapping, typing, keys, or sending"
+            "scroll the current profile read-only, report location "
+            "qualification verdict/cues/source and the generated opener "
+            "without tapping, typing, keys, or sending"
         ),
     )
     parser.add_argument(
@@ -32,7 +34,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "scroll the current profile read-only and print all prompts, "
-            "photo prompts with screenshots, vitals, signals, and qualification"
+            "photo prompts with screenshots, vitals, location verdict, "
+            "cues/evidence, and qualification (using model adjudication for "
+            "ambiguous profiles)"
         ),
     )
     parser.add_argument(
@@ -62,6 +66,7 @@ def main(
     sleep: Callable[[float], None] | None = None,
     clock: Callable[[], float] | None = None,
     ranker_factory: Callable[[runner.Config], Any] | None = None,
+    qualifier_factory: Callable[[runner.Config], Any] | None = None,
 ) -> int:
     parser = build_parser()
     try:
@@ -91,8 +96,15 @@ def main(
         return 2
 
     if args.inspect_profile:
+        active_qualifier = (
+            qualifier_factory(config)
+            if qualifier_factory is not None
+            else runner.default_qualifier(config)
+        )
         try:
-            report = runner.inspect_profile(driver, config, nodes=nodes)
+            report = runner.inspect_profile(
+                driver, config, nodes=nodes, qualifier=active_qualifier
+            )
             try:
                 print(report.format())
             finally:
@@ -100,7 +112,12 @@ def main(
         except (ui.AdbError, OSError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
-        return 0 if report.screen_state == states.DISCOVER_PROFILE else 1
+        return (
+            0
+            if report.screen_state == states.DISCOVER_PROFILE
+            and report.stop_reason is None
+            else 1
+        )
 
     if args.dry_run:
         active_ranker = (
@@ -108,8 +125,17 @@ def main(
             if ranker_factory is not None
             else runner.default_ranker(config)
         )
+        active_qualifier = (
+            qualifier_factory(config)
+            if qualifier_factory is not None
+            else runner.default_qualifier(config)
+        )
         report = runner.dry_run(
-            driver, config, nodes=nodes, ranker=active_ranker
+            driver,
+            config,
+            nodes=nodes,
+            ranker=active_ranker,
+            qualifier=active_qualifier,
         )
         print(report.format())
         return 0 if report.stop_reason is None else 1
@@ -119,6 +145,11 @@ def main(
         if ranker_factory is not None
         else runner.default_ranker(config)
     )
+    active_qualifier = (
+        qualifier_factory(config)
+        if qualifier_factory is not None
+        else runner.default_qualifier(config)
+    )
     try:
         result = runner.run(
             driver,
@@ -127,6 +158,7 @@ def main(
             sleep=sleep or time.sleep,
             clock=clock or time.monotonic,
             ranker=active_ranker,
+            qualifier=active_qualifier,
         )
     except (ui.AdbError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)

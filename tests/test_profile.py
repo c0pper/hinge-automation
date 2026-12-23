@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 
+from hinge_auto import location
 from hinge_auto import profile as profile_mod
 from hinge_auto.ui import Node
 from tests.fixtures import (
@@ -12,6 +13,7 @@ from tests.fixtures import (
     text_prompt_nodes,
     video_card_nodes,
     vitals_nodes,
+    vitals_strip_page,
 )
 
 
@@ -238,6 +240,105 @@ class CardParsingTests(unittest.TestCase):
                 ("School", "Accademia delle Belle Arti di Napoli"),
             ],
         )
+
+    def test_horizontal_vitals_strip_pages_add_hidden_vitals(self):
+        visible = vitals_strip_page(
+            [("Age", "28"), ("Gender", "Woman"), ("Sexuality", "Straight")]
+        )
+        hidden_pages = [
+            vitals_strip_page(
+                [("Height", "170 cm"), ("Location", "Napoli"), ("Pets", "Dog, Cat")]
+            ),
+            vitals_strip_page(
+                [
+                    ("Zodiac Sign", "Virgo"),
+                    ("Drinking", "Yes"),
+                    ("Smoking", "Sometimes"),
+                ]
+            ),
+            vitals_strip_page([("Marijuana", "Sometimes")]),
+        ]
+        content = [
+            *visible,
+            *vitals_nodes([("Job", "Documentarista")], y=1800, combined=False),
+        ]
+        parsed = profile_mod.extract_profile_from_snapshots(
+            [scroll_snapshot(content, name="Dalila")],
+            vitals_snapshots=hidden_pages,
+        )
+        self.assertEqual(
+            [(vital.label, vital.value) for vital in parsed.vitals],
+            [
+                ("Age", "28"),
+                ("Gender", "Woman"),
+                ("Sexuality", "Straight"),
+                ("Job", "Documentarista"),
+                ("Height", "170 cm"),
+                ("Location", "Napoli"),
+                ("Pets", "Dog, Cat"),
+                ("Zodiac Sign", "Virgo"),
+                ("Drinking", "Yes"),
+                ("Smoking", "Sometimes"),
+                ("Marijuana", "Sometimes"),
+            ],
+        )
+        for expected in ("Location", "Napoli", "Marijuana", "Zodiac Sign"):
+            self.assertIn(expected, parsed.visible_text)
+
+    def test_finds_horizontal_vitals_container_only_when_scrollable(self):
+        strip = vitals_strip_page([("Age", "28"), ("Gender", "Woman")])
+        container = profile_mod.find_horizontal_vitals_container(strip)
+        self.assertIsNotNone(container)
+        self.assertEqual(container.bounds, (60, 1464, 1020, 1692))
+        self.assertTrue(container.scrollable)
+        not_scrollable = [
+            Node(
+                text=node.text,
+                desc=node.desc,
+                center=node.center,
+                bounds=node.bounds,
+                scrollable=False,
+            )
+            for node in strip
+        ]
+        self.assertIsNone(
+            profile_mod.find_horizontal_vitals_container(not_scrollable)
+        )
+        blocker = Node(
+            desc="Save Dalila 's profile for later",
+            center=(132, 1590),
+            bounds=(60, 1500, 204, 1680),
+            clickable=True,
+        )
+        self.assertIsNone(
+            profile_mod.find_horizontal_vitals_container([*strip, blocker])
+        )
+        corner = Node(
+            desc="More",
+            center=(990, 1456),
+            bounds=(918, 1400, 1062, 1462),
+            clickable=True,
+        )
+        self.assertIsNotNone(
+            profile_mod.find_horizontal_vitals_container([*strip, corner])
+        )
+
+    def test_lives_in_vital_extracts_and_qualifies_deterministically(self):
+        content = [
+            *vitals_nodes([("Lives in", "Somma Vesuviana")], y=700),
+            *text_prompt_nodes("Weekend", "I love hiking.", y=1000),
+        ]
+        parsed = profile_mod.extract_profile_from_snapshots(
+            [scroll_snapshot(content, name="Sofia")]
+        )
+        self.assertIn(
+            ("Lives in", "Somma Vesuviana"),
+            [(vital.label, vital.value) for vital in parsed.vitals],
+        )
+        result = location.ProfileQualifier(None).qualify(parsed)
+        self.assertTrue(result.qualified)
+        self.assertEqual(result.source, "deterministic")
+        self.assertEqual(result.verdict, "in_campania")
 
     def test_incomplete_flag_is_reported(self):
         parsed = profile_mod.extract_profile_from_snapshots(

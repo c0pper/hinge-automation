@@ -98,10 +98,13 @@ VITAL_DISPLAY = {
     "dating intentions": "Dating intentions",
     "hometown": "Hometown",
     "lives in": "Lives in",
+    "location": "Location",
     "from": "From",
     "star sign": "Star sign",
     "zodiac": "Star sign",
+    "zodiac sign": "Zodiac Sign",
     "vices": "Vices",
+    "marijuana": "Marijuana",
 }
 VITAL_COMBINED_PATTERN = re.compile(
     r"^(?P<label>[A-Za-z][A-Za-z /'\-]{0,30}?)\s*:\s*(?P<value>.+)$"
@@ -386,6 +389,95 @@ def _extract_name(tokens: Sequence[Token]) -> str:
 
 def _vital_display(label: str) -> str | None:
     return VITAL_DISPLAY.get(" ".join(label.casefold().split()))
+
+
+def is_vital_label(label: str) -> bool:
+    """Return True when a label names a recognised vital (including `Label: value`)."""
+    stripped = label.strip()
+    if not stripped:
+        return False
+    if _vital_display(stripped) is not None:
+        return True
+    combined = VITAL_COMBINED_PATTERN.match(stripped)
+    return bool(
+        combined and _vital_display(combined.group("label")) is not None
+    )
+
+
+def _point_in_bounds(point: tuple[int, int], bounds: tuple[int, int, int, int]) -> bool:
+    x, y = point
+    x1, y1, x2, y2 = bounds
+    return x1 <= x <= x2 and y1 <= y <= y2
+
+
+def _intersection_area(
+    first: tuple[int, int, int, int], second: tuple[int, int, int, int]
+) -> int:
+    x1 = max(first[0], second[0])
+    y1 = max(first[1], second[1])
+    x2 = min(first[2], second[2])
+    y2 = min(first[3], second[3])
+    if x2 <= x1 or y2 <= y1:
+        return 0
+    return (x2 - x1) * (y2 - y1)
+
+
+def find_horizontal_vitals_container(nodes: Sequence[Node]) -> Node | None:
+    """Find a clear horizontally scrollable vital strip such as the Age row.
+
+    A strip overlapped by a clickable floating action (for example Save/Skip,
+    which can hide the Age label or intercept the reverse gesture) is skipped
+    until a later vertical snapshot shows it unobstructed.
+    """
+    candidates: list[Node] = []
+    for node in nodes:
+        if not getattr(node, "scrollable", False):
+            continue
+        x1, y1, x2, y2 = node.bounds
+        width = x2 - x1
+        height = y2 - y1
+        if width <= 0 or height <= 0 or width <= height * 1.5:
+            continue
+        container_area = width * height
+        if any(
+            other.clickable
+            and other is not node
+            and _intersection_area(other.bounds, node.bounds)
+            > container_area * 0.01
+            for other in nodes
+        ):
+            continue
+        contains_vital = any(
+            other is not node
+            and _point_in_bounds(other.center, node.bounds)
+            and any(is_vital_label(label) for label in other.labels())
+            for other in nodes
+        )
+        if contains_vital:
+            candidates.append(node)
+    if not candidates:
+        return None
+    return min(
+        candidates,
+        key=lambda node: (node.bounds[2] - node.bounds[0])
+        * (node.bounds[3] - node.bounds[1]),
+    )
+
+
+def vitals_strip_signature(
+    nodes: Sequence[Node], bounds: tuple[int, int, int, int]
+) -> tuple[tuple[str, tuple[int, int, int, int]], ...]:
+    """Return a stable ordered content signature for nodes inside one strip."""
+    entries: list[tuple[str, tuple[int, int, int, int]]] = []
+    for node in nodes:
+        if not _point_in_bounds(node.center, bounds):
+            continue
+        for label in node.labels():
+            stripped = label.strip()
+            if stripped:
+                entries.append((stripped, node.bounds))
+    entries.sort(key=lambda item: (item[1][1], item[1][0], item[0], item[1]))
+    return tuple(entries)
 
 
 def _is_structural_label(label: str) -> bool:
@@ -707,15 +799,26 @@ def _build_profile(
 
 
 def extract_profile_from_snapshots(
-    snapshots: Sequence[Sequence[Node]], *, incomplete: bool = False
+    snapshots: Sequence[Sequence[Node]],
+    *,
+    incomplete: bool = False,
+    vitals_snapshots: Sequence[Sequence[Node]] = (),
 ) -> Profile:
-    """Extract a stitched profile from one or more ordered node snapshots."""
+    """Extract a stitched profile from one or more ordered node snapshots.
+
+    ``vitals_snapshots`` supplies extra dumps (for example horizontally
+    scrolled vitals-strip pages) that contribute only to vital extraction and
+    do not participate in vertical prompt stitching.
+    """
     ordered = [ordered_tokens(snapshot) for snapshot in snapshots]
     name = ""
     for tokens in ordered:
         name = name or _extract_name(tokens)
     vitals = _combine_vitals(
-        [_extract_vitals_from_nodes(snapshot, name=name) for snapshot in snapshots]
+        [
+            _extract_vitals_from_nodes(snapshot, name=name)
+            for snapshot in (*snapshots, *vitals_snapshots)
+        ]
     )
     stitched = stitch_snapshots(ordered)
     return _build_profile(
