@@ -2,13 +2,14 @@
 
 A small Python 3 command-line tool that drives Hinge Discover on an
 adb-connected Android phone. It scrolls through each profile, extracts text
-prompts, option prompts, photo prompts, and vitals, qualifies profiles by Italian
-text signals, ranks eligible prompts and generates a fresh Italian opener with a
-vision-capable model through the local OpenCode service for the selected prompt,
-sends one like with that model-generated opener comment targeting the selected
-prompt's own like control, and stops cleanly at the out-of-likes / subscription
-boundary or an unexpected screen. If Hinge shows a pre-send Rose upsell sheet,
-the tool taps only `Send Like anyway`.
+prompts, option prompts, photo prompts, and vitals, qualifies profiles by current
+Campania residence (the Naples area) using a bundled Campania gazetteer and
+model adjudication for ambiguous cues, ranks eligible prompts and generates a
+fresh Italian opener with a vision-capable model through the local OpenCode
+service for the selected prompt, sends one like with that model-generated opener
+comment targeting the selected prompt's own like control, and stops cleanly at
+the out-of-likes / subscription boundary or an unexpected screen. If Hinge shows
+a pre-send Rose upsell sheet, the tool taps only `Send Like anyway`.
 
 > **Risk warning:** automated activity violates Hinge's Terms of Service and
 > can lead to account restriction or loss. The tool sends real likes and
@@ -24,11 +25,14 @@ the tool taps only `Send Like anyway`.
   If more than one device is online, set `ANDROID_SERIAL=<serial>`.
 - `opencode` on `PATH` with a working local OpenCode service and an active
   OpenCode Go subscription for `opencode-go/deepseek-v4.1-flash` (text and
-  image input). Ranking and opener generation are invoked only for profiles
-  that pass Italian-signal qualification. No API key is stored in the
-  repository or read from config; the local OpenCode service uses the existing
-  OpenCode Go auth. `--inspect-profile` does not call the ranker or opener
-  writer and does not require OpenCode.
+  image input). Ambiguous profiles use the configured qualification model
+  through OpenCode for text-only Campania residence adjudication; qualified
+  profiles additionally use it for prompt ranking and opener generation.
+  Deterministically clear profiles require no qualification model call. No API
+  key is stored in the repository or read from config; the local OpenCode
+  service uses the existing OpenCode Go auth. `--inspect-profile` uses the same
+  location qualifier (including model adjudication for ambiguous profiles) and
+  does not call the ranker or opener writer.
 - For non-ASCII opener text (Italian accents such as `ù`), the phone must have
   ADBKeyboard installed and enabled (`com.android.adbkeyboard/.AdbIME`).
   Android's built-in `input text` only handles ASCII text; the tool switches
@@ -60,7 +64,12 @@ repository root.
 
 | Field | Meaning |
 | --- | --- |
-| `signals` | Object of signal groups (`italian_words`, `italy_references`, `italian_cities`, `flags`), each a list of strings. Matching is case- and accent-insensitive and whole-word for words/phrases; emoji/flag entries match directly as substrings. |
+| `qualification` | Required object configuring Campania residence qualification. Missing or invalid settings fail startup before any device interaction; legacy `signals` entries are ignored. |
+| `qualification.model` | Required non-empty OpenCode model identifier used for ambiguous-profile text adjudication (example: `opencode-go/deepseek-v4.1-flash`). |
+| `qualification.timeout_sec` | Required positive timeout in seconds for the qualification model call (example: `20.0`). |
+| `qualification.extra_places` | Optional list of non-empty strings extending the bundled Campania gazetteer/cue set as Campania places. |
+| `qualification.extra_institutions` | Optional list of non-empty strings extending Campania institution/employer cues. |
+| `qualification.extra_tie_only_cues` | Optional list of non-empty strings extending tie-only affinity cues (never qualifying on their own). |
 | `openers` | Non-empty list of non-empty proven opener examples used only as style inspiration for the model-generated opener. They are never sent directly as comments, and no placeholder or template substitution is performed. |
 | `max_likes` | Non-negative integer run cap; `--max N` overrides it. The run stops before processing another profile once this many likes are sent. |
 | `settle_delay_sec` | Pause after taps/typing before polling for the next screen (default `0.5`). |
@@ -68,21 +77,95 @@ repository root.
 | `poll_interval_sec` | Interval between UI dumps while waiting (default `0.5`). |
 | `limit_markers` | Case-insensitive substrings identifying the out-of-likes / subscription prompt (checked before every action). The observed prompt is the Hinge+ subscription paywall (`Set more preferences to see people your type`, `Send unlimited likes*`, and fine print containing `subscription`), which the default markers match. |
 | `artifacts_dir` | Directory where stop screenshots are written (default `artifacts`). |
-| `max_scrolls` | Non-negative integer cap on extraction scroll gestures (default `8`). Reaching the cap before stable content runs out marks extraction incomplete. |
+| `max_scrolls` | Non-negative integer cap on vertical extraction scroll gestures (default `8`). Reaching the cap before stable content runs out marks extraction incomplete. |
+| `max_horizontal_scrolls` | Non-negative integer cap on horizontal vitals-strip swipe gestures per extraction (default `16`). Reaching the cap before both strip edges stabilize marks extraction incomplete. |
 | `ranker_model` | Vision-capable OpenCode model identifier for prompt ranking (default `opencode-go/deepseek-v4.1-flash`). |
 | `ranker_timeout_sec` | Positive timeout in seconds for the OpenCode ranking invocation (default `60.0`). |
 
-Profile text extraction scrolls the whole Discover profile with safe vertical
-swipes and stitches overlapping snapshots into ordered cards: text prompts
+Shipped `config.json` qualification example:
+
+```json
+"qualification": {
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "timeout_sec": 20.0,
+  "extra_places": [],
+  "extra_institutions": [],
+  "extra_tie_only_cues": []
+}
+```
+
+### Campania residence qualification
+
+Qualification requires current residence in Campania (the Naples area) only.
+Italian words, Italy references, other Italian city names, and flags never
+qualify on their own.
+
+The bundled gazetteer (`hinge_auto/data/campania_places.json`) covers all 550
+Campania comuni across the five provinces (Avellino, Benevento, Caserta, Napoli,
+Salerno), curated frazioni and small villages (for example Somma Vesuviana,
+Sant'Anastasia, Pollena Trocchia), Naples quartieri/neighbourhoods (for example
+Vomero, Posillipo, Chiaia, Fuorigrotta), province and region names/aliases,
+Campania institutions and employers, and landmarks. Matching is case- and
+accent-insensitive, punctuation/apostrophe-insensitive, and whole-word/phrase
+with longest-first matching so place names do not match inside unrelated longer
+words. `Lives in` values are resolved as full localities, optionally stripping
+known country/province suffixes (`Napoli, Italia`, `Vomero, Napoli`, `Naples`).
+
+Deterministic verdict rules:
+
+- `Lives in` naming a Campania place, or explicit current-residence phrasing
+  (for example `I live in Naples`, `vivo a Napoli`, `abito al Vomero`) with a
+  Campania place and no conflicting outside residence, qualifies without a
+  model call.
+- `Lives in` naming a recognised outside place, no Campania residence cues, or
+  only tie-only cues does not qualify without a model call.
+- Tie-only cues — hometown/origin, team or cultural affinity (`SSC Napoli`,
+  `Napoli calcio`, `Maradona`), visit/travel intent, past residence, and past
+  study/graduation — never qualify on their own and are ambiguous only when
+  combined with indirect cues or conflicting residence information.
+- Ambiguous/indirect/conflicting cues (Campania institution, employer, landmark,
+  or neighbourhood mention without explicit residence; unknown `Lives in`
+  locality; mixed Campania/non-Campania residence cues) use text-only model
+  adjudication through the configured OpenCode model with the profile data
+  framed as untrusted data. The response must be strict JSON with exactly
+  `verdict` (`in_campania`, `not_campania`, or `unclear`), a non-empty
+  `evidence` list of non-empty strings, and a non-empty `reason`. `in_campania`
+  qualifies; `not_campania` and `unclear` skip normally. Unavailable service,
+  timeout, malformed JSON, extra/missing keys, invalid values, or empty fields
+  stop fail-closed with `qualification_failed` (non-clean exit, no like sent).
+
+Qualification is fail-closed: model failures produce `qualification_failed`
+without tapping, ranking, typing, or sending. Deterministically clear profiles
+never call the qualification model. Profile text for ambiguous profiles
+(including ones ultimately skipped) is sent to the configured OpenCode service;
+deterministically clear profiles are not sent for qualification.
+
+Profile text extraction first scrolls the current Discover profile back to the top
+with safe downward swipe gestures until the content stabilizes, so a profile
+left scrolled down by an earlier run or manual browsing is still read from the
+beginning (if the top cannot be confirmed, the run stops with
+`profile_top_failed` without ranking). It then scrolls the whole Discover
+profile with safe vertical swipes and stitches overlapping snapshots into
+ordered cards: text prompts
 with answers, option prompts (`Option:` lines), photo prompts (title plus
 attached photo card), and structured vitals. Video prompts, video cards, and
 volatile media labels (elapsed time, mute/play controls) are excluded from
 extracted data and profile text. Persistent Discover chrome (tabs, filters,
 navigation, action buttons such as `Like photo`, `Like photo prompt`,
 `Like video prompt`, `Skip <Name>`, save, undo, `More`) is also excluded.
-Scrolling stops after two consecutive scrolls that add no new stable content,
-so a trailing playing video whose elapsed-time label changes does not loop
-forever, or when `max_scrolls` is reached (reported as incomplete extraction).
+Scrolling stops after two consecutive vertical scrolls that add no new stable
+content, so a trailing playing video whose elapsed-time label changes does not
+loop forever, or when `max_scrolls` is reached (reported as incomplete
+extraction). When the Age-row vitals strip is visible and unobstructed by
+floating action buttons, extraction also sweeps that horizontally scrollable
+strip in both directions and merges every page's vitals (`Height`, `Location`,
+`Pets`, `Zodiac Sign`, `Drinking`, `Smoking`, `Marijuana`, and any other
+recognised fields). The strip is left at its left edge so vertical stitching
+stays consistent, horizontal pages never enter the vertical prompt-stitching
+snapshots, and a strip blocked by floating controls is retried on a later
+vertical snapshot. Horizontal exploration uses only swipes and stops at an
+edge after two matching signatures or when `max_horizontal_scrolls` is reached
+(reported as incomplete extraction).
 `{detail}` is the first short clause/sentence of the answer (capped at 80
 characters), `{topic}` is the prompt title, and `{name}` is the profile name.
 Those compatibility fields remain available on `Profile.fields()` for tests and
@@ -183,32 +266,40 @@ Like control that happens to be visible. If the card or its control cannot be
 located, the run stops with `like_target_not_found`. The generated opener is
 typed verbatim into the composer and sent with the like.
 
-Ranking and opener generation are fail-closed: if the OpenCode service is
-unavailable, times out, or returns an invalid result, the run stops with
+Qualification, ranking, and opener generation are fail-closed. If model
+adjudication of an ambiguous profile is unavailable, times out, or returns an
+invalid verdict, the run stops with `qualification_failed`, sends no like, and
+never guesses a fallback verdict; deterministic profiles need no qualification
+model call. If the OpenCode service is unavailable, times out, or returns an
+invalid result for ranking or opener generation, the run stops with
 `ranking_failed` or `opener_generation_failed` respectively, sends no like,
 and never falls back to an unranked prompt or a configured example/template.
 Screenshots are captured under a temporary system directory, removed after
 ranking (and after `--inspect-profile` exits), and never committed; the
-repository and config hold no API keys. Profile text, selected-prompt details,
-and photo-prompt screenshots are sent to the configured OpenCode Go model for
-ranking and opener generation, so avoid running on profiles you do not want
-processed by that service. Stop screenshots under `artifacts_dir` are gitignored
-and may contain personal profile data.
+repository and config hold no API keys. Profile text for ambiguous profiles
+(including profiles ultimately skipped) is sent to the configured qualification
+model; profile text, selected-prompt details, and photo-prompt screenshots are
+sent to the configured OpenCode Go model for ranking and opener generation, so
+avoid running on profiles you do not want processed by that service. Stop
+screenshots under `artifacts_dir` are gitignored and may contain personal
+profile data.
 
 ## Usage
 
 ```sh
 # Inspect the full profile read-only: prints every prompt (text, option,
-# photo with screenshot path), vitals, matched signals, and qualification.
-# Scroll gestures are used to read below the fold; no taps, keys, typed
-# input, or sends are issued.
+# photo with screenshot path), vitals, location qualification verdict, source,
+# cues/evidence, and reason. Uses the same qualifier as live runs, including
+# model adjudication for ambiguous profiles (deterministically clear profiles
+# make no OpenCode call). Scroll gestures are used to read below the fold; no
+# taps, keys, typed input, or sends are issued.
 python3 -m hinge_auto --inspect-profile --config config.json
 
-# Dry run: scroll the full profile read-only, report qualification and matched
-# signals, rank qualified profiles through OpenCode, generate the opener for
-# the selected prompt, and print it. Does not tap, type, press keys, or send;
-# only scroll gestures are allowed. Ranking or opener failures exit non-zero
-# with no fallback.
+# Dry run: scroll the full profile read-only, report location qualification
+# (verdict, source, cues/evidence, reason), rank qualified profiles through
+# OpenCode, generate the opener for the selected prompt, and print it. Does
+# not tap, type, press keys, or send; only scroll gestures are allowed.
+# Qualification, ranking, or opener failures exit non-zero with no fallback.
 python3 -m hinge_auto --dry-run --config config.json
 
 # Dry run with an explicit run cap override
@@ -223,15 +314,21 @@ python3 -m hinge_auto --config config.json --max 20
 
 Both read-only modes use the full-profile scroll extraction described above.
 `--inspect-profile` reports extraction completeness (a scroll cap hit prints
-`Extraction: incomplete` and itemizes the prompts/vitals found) and never
-calls the ranker or opener writer. `--dry-run` ranks only qualified profiles
-and prints the selected prompt plus the model-generated opener for that prompt;
-if ranking fails it prints `Stop reason: ranking_failed`, if opener generation
-fails it prints `Stop reason: opener_generation_failed`, and both exit non-zero
-with no fallback. Both modes stop without action input if a limit prompt,
-composer, or confirmation overlay appears during scrolling and report that
-overlay state. Temporary photo-prompt screenshots captured during extraction
-are removed after ranking (or when inspection exits).
+`Extraction: incomplete` and itemizes the prompts/vitals found), reports the
+location qualification verdict/source/cues/evidence/reason, may call the
+qualification model for ambiguous profiles, and never calls the ranker or
+opener writer. Deterministically clear profiles make no OpenCode call; if
+inspection qualification model adjudication fails it reports
+`Stop reason: qualification_failed` and exits non-zero without action input.
+`--dry-run` ranks only location-qualified profiles and prints the location
+qualification, selected prompt, and model-generated opener; if qualification
+adjudication fails it prints `Stop reason: qualification_failed`, if ranking
+fails it prints `Stop reason: ranking_failed`, if opener generation fails it
+prints `Stop reason: opener_generation_failed`, and all exit non-zero with no
+fallback. Both modes stop without action input if a limit prompt, composer, or
+confirmation overlay appears during scrolling and report that overlay state.
+Temporary photo-prompt screenshots captured during extraction are removed after
+ranking (or when inspection exits).
 
 Preflight runs before any action and exits non-zero without tapping if no
 single online device can be resolved, Hinge is not the foreground package, or
@@ -243,21 +340,23 @@ instead of reusing stale XML.
 At the end of every live run the tool prints a summary with profiles seen,
 qualified, skipped, likes sent, stop reason, and the screenshot path. Stop
 reasons include `limit_reached`, `max_likes_reached`, `unknown_screen`,
-`opener_generation_failed`, `ranking_failed`, `like_target_not_found`,
-`unconfirmed_send`, `skip_unconfirmed`, and `like_flow_failed`. Clean stops
-(`limit_reached`, `max_likes_reached`) exit `0`; unexpected or failed stops
-(including ranking failures, opener generation failures, and missing like
-targets) exit non-zero. Every live stop saves a PNG under `artifacts/` named
-`stop-<reason>-<timestamp>.png` (gitignored, and may contain personal profile
-data — do not commit it).
+`profile_top_failed`, `qualification_failed`, `opener_generation_failed`,
+`ranking_failed`, `like_target_not_found`, `unconfirmed_send`,
+`skip_unconfirmed`, and `like_flow_failed`. Clean stops (`limit_reached`,
+`max_likes_reached`) exit `0`; unexpected or failed stops (including
+qualification failures, ranking failures, opener generation failures, and
+missing like targets) exit non-zero. Every live stop saves a PNG under
+`artifacts/` named `stop-<reason>-<timestamp>.png` (gitignored, and may contain
+personal profile data — do not commit it).
 
 ## Supervised capture outcome and selector notes (2026-12-23)
 
 The supervised selector-finalization pass on the connected phone produced:
 
 - **Dry-run verification:** `--dry-run` reported `Qualified: yes` with
-  matched signals and a generated opener while issuing no device input. The
-  connected phone stayed on the same profile.
+  location qualification verdict/source/cues/evidence and a generated opener
+  while issuing no device input. The connected phone stayed on the same
+  profile.
 - **Supervised `--max 1` run:** sent exactly one like with the non-ASCII
   opener (`più?`), printed `Likes sent: 1` with stop reason
   `max_likes_reached`, and exited `0`. Gitignored screenshots and XML dumps
@@ -318,7 +417,8 @@ hinge_auto/
   ui.py        adb wrapper + uiautomator XML -> nodes, ASCII/Unicode input, screenshot, swipe
   states.py    screen classification, scroll-aware profile detection, card like targeting
   profile.py   ordered stable labels, stitching, card/vitals parsing, selected fields
-  signals.py   normalization + whole-word Italian-signal match
+  location.py  normalization, Campania gazetteer matching, cues, model verdict validation
+  data/campania_places.json  bundled Campania comuni/frazioni/neighbourhoods/cues
   openers.py   model opener prompt building and strict response validation
   ranker.py    strict JSON validation, OpenCode service client, photo attachments, opener writer
   runner.py    scroll extraction, loop, counts, dry runs, inspection, confirmation handling, config
