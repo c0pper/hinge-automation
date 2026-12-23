@@ -49,6 +49,32 @@ class ScrollDriver(FakeDriver):
         driver.nodes = list(self.snapshots[self.index])
 
 
+class DndObservingDriver(FakeDriver):
+    """FakeDriver that records the active zen mode during swipes and taps."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.zen_modes_at_swipe: list[int] = []
+        self.zen_modes_at_tap: list[int] = []
+
+    def swipe(self, start, end, duration_ms=300):
+        self.zen_modes_at_swipe.append(self.zen_mode)
+        super().swipe(start, end, duration_ms)
+
+    def tap(self, node):
+        self.zen_modes_at_tap.append(self.zen_mode)
+        super().tap(node)
+
+
+class RestoreFailDriver(FakeDriver):
+    """FakeDriver that fails when DND changes away from total silence."""
+
+    def set_zen_mode(self, mode: int) -> None:
+        if self.zen_mode == 2 and mode != 2:
+            raise ui.AdbError("restore denied")
+        super().set_zen_mode(mode)
+
+
 class CliTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -97,6 +123,28 @@ class CliTests(unittest.TestCase):
                 qualifier_factory=qualifier_factory,
             )
         return code, stdout.getvalue(), stderr.getvalue()
+
+    def live_limit_driver(self, driver_cls=FakeDriver):
+        non_qualifying = discover_nodes(
+            name="Alex",
+            topic="Weekend plans",
+            answer="I love hiking and coffee on weekends.",
+        )
+        driver = driver_cls(non_qualifying)
+
+        def on_tap(driver, node):
+            if states.has_label([node], states.SKIP_PATTERN):
+                driver.nodes = limit_nodes()
+
+        driver.on_tap = on_tap
+        return driver
+
+    def mode_requests(self):
+        return (
+            ("inspect", ["--inspect-profile", "--config", self.config_path]),
+            ("dry-run", ["--dry-run", "--config", self.config_path]),
+            ("live", ["--config", self.config_path]),
+        )
 
     def test_dry_run_prints_report_and_issues_zero_input(self):
         driver = FakeDriver(
@@ -735,6 +783,115 @@ class CliTests(unittest.TestCase):
         self.assertEqual(driver.input_calls, 0)
         self.assertEqual(driver.taps, [])
         self.assertEqual(driver.typed, [])
+
+    def test_all_modes_enable_dnd_before_scrolling_and_restore(self):
+        for label, argv in self.mode_requests():
+            with self.subTest(mode=label):
+                if label == "live":
+                    driver = self.live_limit_driver(DndObservingDriver)
+                else:
+                    driver = DndObservingDriver(discover_nodes())
+                code, out, err = self.call_main(
+                    argv,
+                    lambda d=driver: d,
+                    qualifier_factory=lambda config: location.ProfileQualifier(None),
+                )
+                self.assertEqual(code, 0, err)
+                self.assertEqual(driver.zen_mode_history, [0, 2, 0])
+                self.assertEqual(driver.zen_mode, 0)
+                self.assertTrue(driver.zen_modes_at_swipe, label)
+                self.assertTrue(
+                    all(mode == 2 for mode in driver.zen_modes_at_swipe)
+                )
+                if label == "live":
+                    self.assertTrue(driver.zen_modes_at_tap, label)
+                    self.assertTrue(
+                        all(mode == 2 for mode in driver.zen_modes_at_tap)
+                    )
+
+    def test_already_enabled_dnd_is_preserved(self):
+        driver = FakeDriver(discover_nodes(), zen_mode=2)
+        code, out, err = self.call_main(
+            ["--dry-run", "--config", self.config_path],
+            lambda: driver,
+            qualifier_factory=lambda config: location.ProfileQualifier(None),
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(driver.zen_mode, 2)
+        self.assertEqual(driver.zen_mode_history, [2])
+        self.assertEqual(driver.zen_mode_reads, 1)
+
+    def test_enable_dnd_false_issues_no_dnd_commands_in_any_mode(self):
+        self.config_path = self.write_config(enable_dnd=False)
+        for label, argv in self.mode_requests():
+            with self.subTest(mode=label):
+                if label == "live":
+                    driver = self.live_limit_driver()
+                else:
+                    driver = FakeDriver(discover_nodes())
+                code, out, err = self.call_main(
+                    argv,
+                    lambda d=driver: d,
+                    qualifier_factory=lambda config: location.ProfileQualifier(None),
+                )
+                self.assertEqual(code, 0, err)
+                self.assertEqual(driver.zen_mode_reads, 0)
+                self.assertEqual(driver.zen_mode_history, [0])
+
+    def test_dnd_setup_failure_aborts_before_scrolling_in_all_modes(self):
+        for failure in ("get", "set"):
+            for label, argv in self.mode_requests():
+                with self.subTest(failure=failure, mode=label):
+                    driver = FakeDriver(discover_nodes())
+                    if failure == "get":
+                        driver.fail_get_zen_mode = ui.AdbError("read denied")
+                    else:
+                        driver.fail_set_zen_mode = ui.AdbError("set denied")
+                    code, out, err = self.call_main(
+                        argv,
+                        lambda d=driver: d,
+                        qualifier_factory=lambda config: location.ProfileQualifier(
+                            None
+                        ),
+                    )
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("Do Not Disturb", err)
+                    self.assertEqual(driver.scroll_calls, 0)
+                    self.assertEqual(driver.input_calls, 0)
+                    self.assertEqual(driver.screenshots, [])
+                    self.assertEqual(driver.dump_calls, 1)
+
+    def test_restore_failure_reports_stderr_and_exits_nonzero_in_all_modes(self):
+        for label, argv in self.mode_requests():
+            with self.subTest(mode=label):
+                if label == "live":
+                    driver = self.live_limit_driver(RestoreFailDriver)
+                else:
+                    driver = RestoreFailDriver(discover_nodes())
+                code, out, err = self.call_main(
+                    argv,
+                    lambda d=driver: d,
+                    qualifier_factory=lambda config: location.ProfileQualifier(None),
+                )
+                self.assertNotEqual(code, 0)
+                self.assertIn("failed to restore phone Do Not Disturb state", err)
+                self.assertEqual(driver.zen_mode, 2)
+                self.assertEqual(driver.zen_mode_history, [0, 2])
+
+    def test_preflight_failure_leaves_dnd_untouched(self):
+        for nodes, foreground in (
+            (discover_nodes(), "com.android.settings"),
+            (unknown_nodes(), "co.hinge.app"),
+        ):
+            with self.subTest(foreground=foreground, nodes=len(nodes)):
+                driver = FakeDriver(nodes, foreground=foreground)
+                code, out, err = self.call_main(
+                    ["--config", self.config_path], lambda: driver
+                )
+                self.assertNotEqual(code, 0)
+                self.assertEqual(driver.zen_mode_reads, 0)
+                self.assertEqual(driver.zen_mode_history, [0])
+                self.assertEqual(driver.scroll_calls, 0)
 
 
 if __name__ == "__main__":

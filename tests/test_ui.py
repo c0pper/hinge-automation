@@ -331,6 +331,104 @@ class AdbDriverCommandTests(unittest.TestCase):
             driver.type_text("più")
         self.assertEqual(calls, [])
 
+    def test_get_zen_mode_parses_supported_values_and_treats_null_as_off(self):
+        for raw, expected in (
+            ("0\n", 0),
+            ("1\n", 1),
+            ("2\n", 2),
+            ("3\n", 3),
+            ("null\n", 0),
+            ("", 0),
+            ("  2  \n", 2),
+        ):
+            with self.subTest(raw=raw):
+                calls = []
+
+                def runner(args, **kwargs):
+                    calls.append(args)
+                    return completed(stdout=raw)
+
+                driver = ui.AdbDriver(
+                    "SER",
+                    adb_bin="/fake/adb",
+                    runner=runner,
+                    sleep=lambda _: None,
+                )
+                self.assertEqual(driver.get_zen_mode(), expected)
+                self.assertEqual(
+                    calls,
+                    [
+                        [
+                            "/fake/adb",
+                            "-s",
+                            "SER",
+                            "shell",
+                            "settings get global zen_mode",
+                        ]
+                    ],
+                )
+
+    def test_get_zen_mode_rejects_invalid_and_unsupported_values(self):
+        for raw in ("abc\n", "4\n", "-1\n", "2.5\n"):
+            with self.subTest(raw=raw):
+                driver = ui.AdbDriver(
+                    "SER",
+                    adb_bin="/fake/adb",
+                    runner=lambda args, _raw=raw, **kwargs: completed(stdout=_raw),
+                    sleep=lambda _: None,
+                )
+                with self.assertRaises(ui.AdbError):
+                    driver.get_zen_mode()
+
+    def test_set_zen_mode_maps_each_mode_to_set_dnd_argument(self):
+        calls = []
+
+        def runner(args, **kwargs):
+            calls.append(args)
+            return completed(stdout="")
+
+        driver = ui.AdbDriver(
+            "SER", adb_bin="/fake/adb", runner=runner, sleep=lambda _: None
+        )
+        for mode in (0, 1, 2, 3):
+            driver.set_zen_mode(mode)
+        self.assertEqual(
+            [call[-1] for call in calls],
+            [
+                "cmd notification set_dnd off",
+                "cmd notification set_dnd priority",
+                "cmd notification set_dnd none",
+                "cmd notification set_dnd alarms",
+            ],
+        )
+        self.assertTrue(all(call[:4] == ["/fake/adb", "-s", "SER", "shell"] for call in calls))
+
+    def test_set_zen_mode_rejects_unsupported_mode_without_running_command(self):
+        calls = []
+
+        def runner(args, **kwargs):  # pragma: no cover - must not be called
+            calls.append(args)
+            return completed(stdout="")
+
+        driver = ui.AdbDriver(
+            "SER", adb_bin="/fake/adb", runner=runner, sleep=lambda _: None
+        )
+        for mode in (4, -1, "2", None, True):
+            with self.subTest(mode=mode):
+                with self.assertRaises(ui.AdbError):
+                    driver.set_zen_mode(mode)  # type: ignore[arg-type]
+        self.assertEqual(calls, [])
+
+    def test_zen_mode_command_failures_raise_adb_error(self):
+        failing = lambda args, **kwargs: completed(stderr="cmd failed", code=1)
+        driver = ui.AdbDriver(
+            "SER", adb_bin="/fake/adb", runner=failing, sleep=lambda _: None
+        )
+        with self.assertRaises(ui.AdbError):
+            driver.get_zen_mode()
+        with self.assertRaises(ui.AdbError):
+            driver.set_zen_mode(2)
+
     def test_swipe_builds_shell_gesture_command(self):
         calls = []
 

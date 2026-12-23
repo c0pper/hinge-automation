@@ -27,6 +27,7 @@
     "Plutone si o Plutone no?"
   ],
   "max_likes": 8,
+  "enable_dnd": true,
   "settle_delay_sec": 0.5,
   "timeout_sec": 10.0,
   "poll_interval_sec": 0.5,

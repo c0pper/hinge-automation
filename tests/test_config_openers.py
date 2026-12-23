@@ -28,6 +28,29 @@ def base_config(openers):
     return data
 
 
+class ConfigDndTests(unittest.TestCase):
+    def test_enable_dnd_defaults_true_and_parses_booleans(self):
+        data = base_config(["Ma sei mio padre"])
+        self.assertTrue(runner.config_from_dict(data).enable_dnd)
+        data["enable_dnd"] = False
+        self.assertFalse(runner.config_from_dict(data).enable_dnd)
+        data["enable_dnd"] = True
+        self.assertTrue(runner.config_from_dict(data).enable_dnd)
+
+    def test_enable_dnd_rejects_non_booleans(self):
+        for bad in (None, 0, 1, "true", "", [], {}):
+            with self.subTest(bad=bad):
+                data = base_config(["Ma sei mio padre"])
+                data["enable_dnd"] = bad
+                with self.assertRaises(runner.ConfigError):
+                    runner.config_from_dict(data)
+
+    def test_shipped_config_enables_dnd(self):
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertIs(data["enable_dnd"], True)
+        self.assertTrue(runner.config_from_dict(data).enable_dnd)
+
+
 class ConfigOpenerTests(unittest.TestCase):
     def test_configured_openers_are_proven_inspiration_strings(self):
         examples = configured_openers()

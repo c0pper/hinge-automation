@@ -486,6 +486,7 @@ class FakeDriver:
         foreground: str = "co.hinge.app",
         on_tap=None,
         on_swipe=None,
+        zen_mode: int = 0,
     ) -> None:
         self.nodes = list(nodes)
         self.foreground = foreground
@@ -497,6 +498,11 @@ class FakeDriver:
         self.keys: list[str] = []
         self.screenshots: list[str] = []
         self.dump_calls = 0
+        self.zen_mode = zen_mode
+        self.zen_mode_history: list[int] = [zen_mode]
+        self.zen_mode_reads = 0
+        self.fail_get_zen_mode: Exception | None = None
+        self.fail_set_zen_mode: Exception | None = None
 
     def dump(self) -> list[Node]:
         self.dump_calls += 1
@@ -529,6 +535,18 @@ class FakeDriver:
     def screenshot(self, path) -> str:
         self.screenshots.append(str(path))
         return str(path)
+
+    def get_zen_mode(self) -> int:
+        self.zen_mode_reads += 1
+        if self.fail_get_zen_mode is not None:
+            raise self.fail_get_zen_mode
+        return self.zen_mode
+
+    def set_zen_mode(self, mode: int) -> None:
+        if self.fail_set_zen_mode is not None:
+            raise self.fail_set_zen_mode
+        self.zen_mode = mode
+        self.zen_mode_history.append(mode)
 
     @property
     def input_calls(self) -> int:

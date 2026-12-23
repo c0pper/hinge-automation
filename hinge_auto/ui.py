@@ -150,6 +150,29 @@ IME_SWITCH_DELAY_SEC = 0.8
 INPUT_FOCUS_DELAY_SEC = 0.4
 TEXT_COMMIT_DELAY_SEC = 0.3
 
+# Android interruption filter values reported by `settings get global
+# zen_mode` mapped to `cmd notification set_dnd` arguments.
+ZEN_MODE_DND_ARGS = {
+    0: "off",
+    1: "priority",
+    2: "none",
+    3: "alarms",
+}
+
+
+def parse_zen_mode(output: str) -> int:
+    """Parse `settings get global zen_mode` output into a supported mode."""
+    value = output.strip()
+    if value in ("", "null"):
+        return 0
+    try:
+        mode = int(value)
+    except ValueError as exc:
+        raise AdbError(f"invalid zen_mode value: {value!r}") from exc
+    if mode not in ZEN_MODE_DND_ARGS:
+        raise AdbError(f"unsupported zen_mode value: {mode}")
+    return mode
+
 
 def parse_foreground_package(dumpsys_output: str) -> str | None:
     """Extract the foreground package from dumpsys activity/window output."""
@@ -229,6 +252,15 @@ class AdbDriver:
             return package
         output = self.shell("dumpsys", "window", "windows")
         return parse_foreground_package(output) or ""
+
+    def get_zen_mode(self) -> int:
+        output = self.shell("settings", "get", "global", "zen_mode")
+        return parse_zen_mode(output)
+
+    def set_zen_mode(self, mode: int) -> None:
+        if isinstance(mode, bool) or mode not in ZEN_MODE_DND_ARGS:
+            raise AdbError(f"unsupported zen_mode value: {mode!r}")
+        self.shell("cmd", "notification", "set_dnd", ZEN_MODE_DND_ARGS[mode])
 
     def tap(self, node: Node) -> None:
         """Tap a node; matches the driver protocol consumed by the runner."""

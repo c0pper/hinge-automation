@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import sys
 import time
 from typing import Any, Callable
 
-from hinge_auto import runner, states, ui
+from hinge_auto import dnd, runner, states, ui
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -59,6 +60,12 @@ def _default_driver_factory() -> ui.AdbDriver:
     return ui.AdbDriver(ui.resolve_serial())
 
 
+def _dnd_session(driver: Any, config: runner.Config) -> Any:
+    if not config.enable_dnd:
+        return contextlib.nullcontext()
+    return dnd.DndGuard(driver)
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -102,16 +109,17 @@ def main(
             else runner.default_qualifier(config)
         )
         try:
-            report = runner.inspect_profile(
-                driver, config, nodes=nodes, qualifier=active_qualifier
-            )
-            try:
-                print(report.format())
-            finally:
-                report.cleanup()
+            with _dnd_session(driver, config):
+                report = runner.inspect_profile(
+                    driver, config, nodes=nodes, qualifier=active_qualifier
+                )
         except (ui.AdbError, OSError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
+        try:
+            print(report.format())
+        finally:
+            report.cleanup()
         return (
             0
             if report.screen_state == states.DISCOVER_PROFILE
@@ -130,13 +138,18 @@ def main(
             if qualifier_factory is not None
             else runner.default_qualifier(config)
         )
-        report = runner.dry_run(
-            driver,
-            config,
-            nodes=nodes,
-            ranker=active_ranker,
-            qualifier=active_qualifier,
-        )
+        try:
+            with _dnd_session(driver, config):
+                report = runner.dry_run(
+                    driver,
+                    config,
+                    nodes=nodes,
+                    ranker=active_ranker,
+                    qualifier=active_qualifier,
+                )
+        except (ui.AdbError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
         print(report.format())
         return 0 if report.stop_reason is None else 1
 
@@ -151,15 +164,16 @@ def main(
         else runner.default_qualifier(config)
     )
     try:
-        result = runner.run(
-            driver,
-            config,
-            max_likes=max_likes,
-            sleep=sleep or time.sleep,
-            clock=clock or time.monotonic,
-            ranker=active_ranker,
-            qualifier=active_qualifier,
-        )
+        with _dnd_session(driver, config):
+            result = runner.run(
+                driver,
+                config,
+                max_likes=max_likes,
+                sleep=sleep or time.sleep,
+                clock=clock or time.monotonic,
+                ranker=active_ranker,
+                qualifier=active_qualifier,
+            )
     except (ui.AdbError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

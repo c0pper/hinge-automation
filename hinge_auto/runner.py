@@ -82,6 +82,7 @@ class Config:
     max_horizontal_scrolls: int = DEFAULT_MAX_HORIZONTAL_SCROLLS
     ranker_model: str = DEFAULT_RANKER_MODEL
     ranker_timeout_sec: float = DEFAULT_RANKER_TIMEOUT_SEC
+    enable_dnd: bool = True
 
 
 def _require_positive_number(
@@ -200,6 +201,10 @@ def config_from_dict(data: Any) -> Config:
     if not isinstance(ranker_model, str) or not ranker_model.strip():
         raise ConfigError("config.ranker_model must be a non-empty string")
 
+    enable_dnd = data.get("enable_dnd", True)
+    if not isinstance(enable_dnd, bool):
+        raise ConfigError("config.enable_dnd must be a boolean")
+
     return Config(
         qualification=qualification,
         openers=list(openers_data),
@@ -215,6 +220,7 @@ def config_from_dict(data: Any) -> Config:
         ranker_timeout_sec=_require_positive_number(
             data, "ranker_timeout_sec", DEFAULT_RANKER_TIMEOUT_SEC
         ),
+        enable_dnd=enable_dnd,
     )
 
 

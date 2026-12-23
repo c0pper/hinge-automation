@@ -90,6 +90,7 @@ repository root.
 | `qualification.extra_tie_only_cues` | Optional list of non-empty strings extending tie-only affinity cues (never qualifying on their own). |
 | `openers` | Non-empty list of non-empty proven opener examples used only as style inspiration for the model-generated opener. They are never sent directly as comments, and no placeholder or template substitution is performed. |
 | `max_likes` | Non-negative integer run cap; `--max N` overrides it. The run stops before processing another profile once this many likes are sent. |
+| `enable_dnd` | Optional boolean (default `true`). When `true`, temporarily enables total-silence Do Not Disturb after preflight and restores the previous interruption filter when the mode exits; `false` issues no Do Not Disturb commands. |
 | `settle_delay_sec` | Pause after taps/typing before polling for the next screen (default `0.5`). |
 | `timeout_sec` | Maximum wait for an expected screen or profile change (default `10.0`). |
 | `poll_interval_sec` | Interval between UI dumps while waiting (default `0.5`). |
@@ -204,24 +205,18 @@ were not used as inspiration examples.
 | # | Chat | Prompt | Answer | My opener |
 | --- | --- | --- | --- | --- |
 | 1 | Lula | Apparently, my life's soundtrack is | pino daniele, enzo avitabile, beatles, rino gaetano, james senese, FABIO CONCATOtoquinho, lucio dalla, battiato, strokes ecc ecc | Ma sei mio padre |
-| 2 | Fede | (photo like) | — | Riconosco una JoJo pose quando la vedo |
-| 3 | Federica | Video prompt | — | Dove hai incontrato i BTS?? |
 | 4 | Mary | Don't hate me if I | Sono una trentenne campana. Cerco solo appassionati di anime/manga over 28 con cui andare alle fiere o commentare l'ultimo episodio di qualche anime. Cercasi amici per organizzare serate giochi da tavolo! | Guardi il diario della speziale? |
-| 5 | Sara | (photo like) | — | Hello?àHello?àgHello?à |
-| 6 | Teresa | You should *not* go out with me if | Non sei appassionato di musica rock e concerti | Teresa, per favore, se io fossi al tuo posto farei meglio a preservare questo nostro rimasuglio di un'intesa |
 | 7 | allison (allie) !! | (photo like) | — | Bel maglione bro |
-| 8 | Djibril | Il mio libro LGBTQIA+ preferito è | Chiamami col tuo nome (duh) | Duh, un classico! Chi non vorrebbe essere chiamato da qualcuno con cose tanto fascino? Hai mai pensato a chi vorresti dedicargli una serata in stile Elio? |
+| 8 | Djibril | Il mio libro LGBTQIA+ preferito è | Chiamami col tuo nome (duh) | Duh, un classico! Chi non vorrebbe essere chiamato da qualcuno con cosi tanto fascino? Hai mai pensato a chi vorresti dedicargli una serata in stile Elio? |
 | 9 | Martina | Una cosa inutile che ricordo è | Numeri particolari che mi piacciono, alcune date storiche e altri che non hanno alcun senso ad essere nel mio cervello ma ci sono | Quali numeri preferisci tra: 36, 5055 e 256? |
 | 10 | Laura | Mi vanterò di te con gli amici se | Hai un sorriso che riscalda il cuore | Il cuore lo riscalda, ma poi come la mettiamo con la bolletta del gas? |
-| 11 | Maria | I piccoli piaceri della vita | Adoro passare del tempo con me stessa, a casa o in giro. <br>Ho tre adorabili gattini a cui dedico molto tempo e amore, mi riempiono il cuore di gioia.<br>Adoro anche passare le giornate a leggere, cucinare o a chiacchierare ✌🏻 | Profondo e poi poco serio, come il mio amore per la pasta genovese e le passeggiate. Cosa dici, iniziamo il primo? Insieme potremmo passare dal fare discorsi profondi che spaziano da un argomento all'altro senza limiti a disc *(captured text truncated at 225 chars)* |
 | 12 | g | Insieme potremmo | andare a un concerto (anche a caso, di chiunque, l’importante è la musica) | Musica come scusa per stare vicini nello stesso spazio vibrazionale... sei più da palco lontano o prima fila col sudore del cantante addosso? |
-| 14 | Sara | Una cosa su cui non accetto compromessi | Il rispetto e il sentirsi migliore degli altri | Approvo pienamente. Anche io trovo che il rispetto sia la base di tutto. Qual è stata l'ultima volta che hai dovuto difendere il tuo concetto di rispetto? |
 | 17 | Martina | Cose da nerd: la mia preferita è | Giochi da tavolo e di ruolo<br>Dicono che non so perdere per questo vinco sempre 🙊 | Ecco perché mi piaci già, vedo che giochi sporco. Qual è stato il tuo colpo basso migliore? |
 | 18 | Molka | La mia domenica tipo | Giocare a pathfinder | Se potessi giocare a Pathfinder in qualsiasi luogo del mondo, dove sarebbe la tua ambientazione ideale? |
 | 19 | Giusi | My proudest moment | — | Che fortuna la laurea a palazzo di mesnil! Ciao ex collega di uni |
 | 20 | Buccia | Le cose che cerco | Di solito non le trovo | In genere sono o nell'armadio o nel frigorifero |
-| 21 | Maria Chiara | I go crazy for | Fumetti, Anime e Manga, Cosplay, Fiere, Movies (soprattutto Sci-Fi, Thriller, Horror), serie TV e Giochi! (Adesso in fissa con Baldur's Gate 3, FFXIV e Once Human. Adesso persa nel mondo di Elden Ring) | Ciao, guarda steins;gate. Ciao |
-| 23 | Diletta | A random fact I love is | L'ordine dei pianeti 🪐 | Plutone si o Plutone no? |
+| 21 | Maria Chiara | I go crazy for | Fumetti, Anime e Manga, Cosplay, Fiere, Movies (soprattutto Sci-Fi, Thriller, Horror), serie TV e Giochi! (Adesso in fissa con Baldur's Gate 3, FFXIV e Once Human. Adesso persa nel mondo di Elden Ring) | Ciao, cosa ne pensi di steins;gate. Ciao |
+| 23 | Diletta | A random fact I love is | L'ordine dei pianeti 🪐 | Plutone pianeta o Plutone non pianeta? |
 
 `config.json` uses the complete captured openers as inspiration examples only;
 the model writes a fresh, prompt-specific Italian opener in that voice for every
@@ -316,7 +311,8 @@ python3 -m hinge_auto --inspect-profile --config config.json
 # Dry run: scroll the full profile read-only, report location qualification
 # (verdict, source, cues/evidence, reason), rank qualified profiles through
 # OpenCode, generate the opener for the selected prompt, and print it. Does
-# not tap, type, press keys, or send; only scroll gestures are allowed.
+# not tap, type, press keys, or send; only scroll gestures are issued to Hinge
+# (Do Not Disturb is temporarily toggled when enable_dnd is true).
 # Qualification, ranking, or opener failures exit non-zero with no fallback.
 python3 -m hinge_auto --dry-run --config config.json
 
@@ -419,6 +415,37 @@ exit codes unchanged. The audit log and stop screenshots live in the
 gitignored `artifacts/` directory and contain plaintext personal profile data
 and generated openers — do not commit, share, or publish them.
 
+### Do Not Disturb during runs
+
+When `enable_dnd` is `true` (the default), the tool enables total-silence Do
+Not Disturb after preflight succeeds and before the first scroll or Hinge
+action in every device mode (live run, `--dry-run`, and `--inspect-profile`).
+It reads and saves the phone's current interruption filter from
+`adb shell settings get global zen_mode`, then switches to total silence
+(`none`) with `adb shell cmd notification set_dnd none`. When the mode exits,
+including normal stops, classified failures, model failures, and exceptions,
+the saved interruption filter is restored. If the phone was already in
+total-silence Do Not Disturb, it is left enabled and no restore command is
+issued. Preflight failures never touch Do Not Disturb.
+
+If the current filter cannot be read, reports an unsupported value, or Do Not
+Disturb cannot be enabled, the run stops with an error and non-zero exit
+before any scroll or Hinge action. If restoring the filter fails, the tool
+prints a restore error to stderr and exits non-zero; the phone may remain in
+Do Not Disturb. A hard-killed process, crash, or power loss cannot run restore
+code, so restore manually if needed:
+
+```sh
+# Normal (off) filter:
+adb -s <serial> shell cmd notification set_dnd off
+# Or restore priority/alarms if that was the prior filter:
+adb -s <serial> shell cmd notification set_dnd priority
+adb -s <serial> shell cmd notification set_dnd alarms
+```
+
+Set `"enable_dnd": false` in `config.json` to disable all Do Not Disturb reads
+and changes.
+
 ## Supervised capture outcome and selector notes (2026-12-23)
 
 The supervised selector-finalization pass on the connected phone produced:
@@ -492,6 +519,7 @@ hinge_auto/
   openers.py   model opener prompt building and strict response validation
   ranker.py    strict JSON validation, OpenCode service client, photo attachments, opener writer
   audit_log.py best-effort per-run JSONL audit log writer and record builders
+  dnd.py       temporary Do Not Disturb guard (save/enable/restore zen mode)
   runner.py    scroll extraction, loop, counts, dry runs, inspection, confirmation handling, config
   cli.py       python3 -m hinge_auto [--dry-run|--inspect-profile] [--max N] --config PATH
 config.json
