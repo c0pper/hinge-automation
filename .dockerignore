@@ -1,0 +1,12 @@
+# Build context exclusions: keep personal artifacts and local tooling out.
+.git
+.venv
+artifacts
+__pycache__
+*.py[cod]
+.agents
+openspec
+tests
+docker/emulator
+web/node_modules
+web/dist

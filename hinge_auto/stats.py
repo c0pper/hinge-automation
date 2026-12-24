@@ -1,0 +1,462 @@
+"""Read-only stats aggregation over live-run JSONL audit artifacts."""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Mapping
+
+_RUN_STEM_RE = re.compile(r"^run-(?P<ts>\d{8}-\d{6}-\d{6})$")
+_STOP_NAME_RE = re.compile(
+    r"^stop-(?P<reason>.+)-(?P<ts>\d{8}-\d{6}-\d{6})\.png$"
+)
+_TIMESTAMP_FORMAT = "%Y%m%d-%H%M%S-%f"
+
+
+def _parse_timestamp(text: Any) -> datetime | None:
+    if not isinstance(text, str):
+        return None
+    try:
+        return datetime.strptime(text, _TIMESTAMP_FORMAT)
+    except ValueError:
+        return None
+
+
+def _run_start_time(path: Path) -> datetime | None:
+    match = _RUN_STEM_RE.match(path.stem)
+    if match is None:
+        return None
+    return _parse_timestamp(match.group("ts"))
+
+
+def _stop_info(screenshot_path: Any) -> tuple[datetime | None, str | None]:
+    if not isinstance(screenshot_path, str) or not screenshot_path:
+        return None, None
+    match = _STOP_NAME_RE.match(Path(screenshot_path).name)
+    if match is None:
+        return None, None
+    return _parse_timestamp(match.group("ts")), match.group("reason")
+
+
+def _as_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_str(value: Any, default: str = "") -> str:
+    return value if isinstance(value, str) else default
+
+
+def _as_str_list(value: Any) -> list[str]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [item for item in value if isinstance(item, str)]
+
+
+def _normalize_qualification(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    return {
+        "source": _as_str(raw.get("source")),
+        "verdict": _as_str(raw.get("verdict")),
+        "cues": _as_str_list(raw.get("cues")),
+        "evidence": _as_str_list(raw.get("evidence")),
+        "reason": _as_str(raw.get("reason")),
+    }
+
+
+def _normalize_ranking(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    order: list[dict[str, Any]] = []
+    raw_order = raw.get("order")
+    if isinstance(raw_order, list):
+        for item in raw_order:
+            if not isinstance(item, dict):
+                continue
+            entry: dict[str, Any] = {
+                "id": _as_str(item.get("id")),
+                "kind": _as_str(item.get("kind")),
+                "topic": _as_str(item.get("topic")),
+            }
+            answer = item.get("answer")
+            if isinstance(answer, str):
+                entry["answer"] = answer
+            options = _as_str_list(item.get("options"))
+            if options:
+                entry["options"] = options
+            photo_description = item.get("photo_description")
+            if isinstance(photo_description, str):
+                entry["photo_description"] = photo_description
+            order.append(entry)
+    return {"order": order, "reason": _as_str(raw.get("reason"))}
+
+
+def _normalize_selected_prompt(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    answer = raw.get("answer")
+    photo_description = raw.get("photo_description")
+    return {
+        "kind": _as_str(raw.get("kind")),
+        "topic": _as_str(raw.get("topic")),
+        "answer": answer if isinstance(answer, str) else None,
+        "options": _as_str_list(raw.get("options")),
+        "photo_description": (
+            photo_description if isinstance(photo_description, str) else None
+        ),
+    }
+
+
+def _normalize_profile(record: Mapping[str, Any]) -> dict[str, Any]:
+    raw_vitals = record.get("vitals")
+    vitals: list[dict[str, str]] = []
+    if isinstance(raw_vitals, list):
+        for vital in raw_vitals:
+            if not isinstance(vital, dict):
+                continue
+            vitals.append(
+                {
+                    "label": _as_str(vital.get("label")),
+                    "value": _as_str(vital.get("value")),
+                }
+            )
+    raw_extraction = record.get("extraction")
+    extraction = raw_extraction if isinstance(raw_extraction, dict) else {}
+    opener = record.get("opener")
+    qualification = _normalize_qualification(record.get("qualification"))
+    ranking = _normalize_ranking(record.get("ranking"))
+    selected_prompt = _normalize_selected_prompt(record.get("selected_prompt"))
+    if ranking is not None and selected_prompt is not None:
+        for entry in ranking["order"]:
+            if (
+                entry.get("kind") != selected_prompt.get("kind")
+                or entry.get("topic") != selected_prompt.get("topic")
+            ):
+                continue
+            if (
+                "answer" not in entry
+                and selected_prompt.get("answer") is not None
+            ):
+                entry["answer"] = selected_prompt["answer"]
+            if not entry.get("options") and selected_prompt.get("options"):
+                entry["options"] = list(selected_prompt["options"])
+            if (
+                "photo_description" not in entry
+                and selected_prompt.get("photo_description") is not None
+            ):
+                entry["photo_description"] = selected_prompt[
+                    "photo_description"
+                ]
+    return {
+        "sequence": _as_int(record.get("sequence")),
+        "profile_name": _as_str(record.get("profile_name")),
+        "vitals": vitals,
+        "extraction": {
+            "complete": bool(extraction.get("complete", False)),
+            "scrolls": _as_int(extraction.get("scrolls")),
+        },
+        "qualification": qualification,
+        "ranking": ranking,
+        "selected_prompt": selected_prompt,
+        "opener": opener if isinstance(opener, str) else None,
+        "status": _as_str(record.get("status")) or "unknown",
+    }
+
+
+def _normalize_run_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "profiles_seen": _as_int(record.get("profiles_seen")),
+        "qualified": _as_int(record.get("qualified")),
+        "skipped": _as_int(record.get("skipped")),
+        "likes_sent": _as_int(record.get("likes_sent")),
+        "stop_reason": (
+            record.get("stop_reason")
+            if isinstance(record.get("stop_reason"), str)
+            else None
+        ),
+        "screenshot_path": (
+            record.get("screenshot_path")
+            if isinstance(record.get("screenshot_path"), str)
+            else None
+        ),
+        "log_path": (
+            record.get("log_path")
+            if isinstance(record.get("log_path"), str)
+            else None
+        ),
+    }
+
+
+def _parse_file(path: Path) -> dict[str, Any] | None:
+    profiles: list[dict[str, Any]] = []
+    run_record: dict[str, Any] | None = None
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except (json.JSONDecodeError, ValueError):
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                kind = record.get("record")
+                if kind == "profile":
+                    profiles.append(_normalize_profile(record))
+                elif kind == "run":
+                    run_record = _normalize_run_record(record)
+    except OSError:
+        return None
+    return {"profiles": profiles, "run_record": run_record}
+
+
+def _profile_counts(profiles: list[dict[str, Any]]) -> dict[str, int]:
+    qualified = sum(
+        1
+        for profile in profiles
+        if (profile.get("qualification") or {}).get("verdict") == "in_campania"
+    )
+    skipped = sum(1 for profile in profiles if profile.get("status") == "skipped")
+    likes_sent = sum(1 for profile in profiles if profile.get("status") == "sent")
+    return {
+        "profiles_seen": len(profiles),
+        "qualified": qualified,
+        "skipped": skipped,
+        "likes_sent": likes_sent,
+    }
+
+
+def _build_run(
+    path: Path,
+    parsed: Mapping[str, Any],
+    *,
+    now: datetime,
+) -> dict[str, Any]:
+    profiles = sorted(
+        (dict(profile) for profile in parsed.get("profiles", [])),
+        key=lambda profile: profile.get("sequence", 0),
+    )
+    run_record = parsed.get("run_record")
+    start = _run_start_time(path)
+    screenshot_path = run_record.get("screenshot_path") if run_record else None
+    stop, fallback_reason = _stop_info(screenshot_path)
+
+    if run_record is not None:
+        state = "completed"
+        stop_reason = run_record.get("stop_reason") or fallback_reason
+        summary = {
+            "profiles_seen": run_record.get("profiles_seen", 0),
+            "qualified": run_record.get("qualified", 0),
+            "skipped": run_record.get("skipped", 0),
+            "likes_sent": run_record.get("likes_sent", 0),
+        }
+        if start is not None and stop is not None:
+            duration = max(0.0, (stop - start).total_seconds())
+        else:
+            duration = None
+    else:
+        state = "in_progress"
+        stop_reason = None
+        summary = None
+        duration = (
+            max(0.0, (now - start).total_seconds()) if start is not None else None
+        )
+
+    counts = _profile_counts(profiles)
+    summary_mismatch = summary is not None and summary != counts
+    return {
+        "run_id": path.stem,
+        "log_file": path.name,
+        "start_time": start.isoformat() if start is not None else None,
+        "stop_time": stop.isoformat() if stop is not None else None,
+        "duration_seconds": duration,
+        "state": state,
+        "stop_reason": stop_reason,
+        "summary": summary,
+        "screenshot_path": screenshot_path,
+        "log_path": run_record.get("log_path") if run_record else None,
+        "profile_counts": counts,
+        "summary_mismatch": summary_mismatch,
+        "profiles": profiles,
+    }
+
+
+def summarize_run(run: Mapping[str, Any]) -> dict[str, Any]:
+    """Return run metadata without per-profile records."""
+    return {key: value for key, value in run.items() if key != "profiles"}
+
+
+def redact_run(run: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of a run with profile names masked and openers removed."""
+    redacted = dict(run)
+    profiles: list[dict[str, Any]] = []
+    for profile in run.get("profiles", []):
+        cleaned = dict(profile)
+        sequence = cleaned.get("sequence")
+        cleaned["profile_name"] = (
+            f"Profile {sequence}" if sequence else "Profile"
+        )
+        cleaned["opener"] = None
+        profiles.append(cleaned)
+    redacted["profiles"] = profiles
+    return redacted
+
+
+class StatsScanner:
+    """Scan audit logs with a process-local mtime/size parse cache."""
+
+    def __init__(self, artifacts_dir: str | Path) -> None:
+        self.artifacts_dir = Path(artifacts_dir)
+        self._cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+        self._lock = threading.Lock()
+
+    def scan(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
+        current_now = now if now is not None else datetime.now()
+        with self._lock:
+            if not self.artifacts_dir.is_dir():
+                self._cache.clear()
+                return []
+
+            paths = sorted(
+                path
+                for path in self.artifacts_dir.glob("run-*.jsonl")
+                if path.is_file()
+            )
+            active_paths: set[str] = set()
+            runs: list[dict[str, Any]] = []
+            for path in paths:
+                key = str(path)
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                fingerprint = (stat.st_mtime_ns, stat.st_size)
+                cached = self._cache.get(key)
+                if cached is not None and cached[0] == fingerprint:
+                    parsed = cached[1]
+                else:
+                    parsed = _parse_file(path)
+                    if parsed is None:
+                        self._cache.pop(key, None)
+                        continue
+                    self._cache[key] = (fingerprint, parsed)
+                active_paths.add(key)
+                runs.append(_build_run(path, parsed, now=current_now))
+            for stale in set(self._cache) - active_paths:
+                self._cache.pop(stale, None)
+
+        runs.sort(
+            key=lambda run: (run.get("start_time") or "", run.get("run_id") or ""),
+            reverse=True,
+        )
+        return runs
+
+    def list_runs(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
+        return [summarize_run(run) for run in self.scan(now=now)]
+
+    def get_run(
+        self, run_id: str, *, now: datetime | None = None
+    ) -> dict[str, Any] | None:
+        for run in self.scan(now=now):
+            if run["run_id"] == run_id:
+                return run
+        return None
+
+    def get_stats(self, *, now: datetime | None = None) -> dict[str, Any]:
+        current_now = now if now is not None else datetime.now()
+        runs = self.scan(now=current_now)
+
+        completed = sum(1 for run in runs if run["state"] == "completed")
+        in_progress = sum(1 for run in runs if run["state"] == "in_progress")
+        all_profiles = [
+            profile for run in runs for profile in run.get("profiles", [])
+        ]
+        counts = _profile_counts(all_profiles)
+
+        summary_totals = {
+            "profiles_seen": sum(
+                (run.get("summary") or {}).get("profiles_seen", 0) for run in runs
+            ),
+            "qualified": sum(
+                (run.get("summary") or {}).get("qualified", 0) for run in runs
+            ),
+            "skipped": sum(
+                (run.get("summary") or {}).get("skipped", 0) for run in runs
+            ),
+            "likes_sent": sum(
+                (run.get("summary") or {}).get("likes_sent", 0) for run in runs
+            ),
+        }
+
+        statuses: Counter[str] = Counter()
+        verdicts: Counter[str] = Counter()
+        prompt_kinds: Counter[str] = Counter()
+        stop_reasons: Counter[str] = Counter()
+        for run in runs:
+            if run.get("stop_reason"):
+                stop_reasons[run["stop_reason"]] += 1
+        for profile in all_profiles:
+            statuses[profile.get("status") or "unknown"] += 1
+            qualification = profile.get("qualification")
+            verdict = (
+                qualification.get("verdict")
+                if isinstance(qualification, dict)
+                else None
+            )
+            verdicts[verdict or "not_reached"] += 1
+            selected = profile.get("selected_prompt")
+            kind = selected.get("kind") if isinstance(selected, dict) else None
+            prompt_kinds[kind or "none"] += 1
+
+        scrolls = [
+            profile.get("extraction", {}).get("scrolls", 0)
+            for profile in all_profiles
+        ]
+        complete = sum(
+            1
+            for profile in all_profiles
+            if profile.get("extraction", {}).get("complete")
+        )
+        total_profiles = len(all_profiles)
+
+        extraction = {
+            "complete": complete,
+            "incomplete": total_profiles - complete,
+            "complete_rate": complete / total_profiles if total_profiles else None,
+            "average_scrolls": sum(scrolls) / len(scrolls) if scrolls else None,
+        }
+        return {
+            "generated_at": current_now.isoformat(timespec="seconds"),
+            "totals": {
+                "runs": len(runs),
+                "completed_runs": completed,
+                "in_progress_runs": in_progress,
+                **counts,
+                "summary_profiles_seen": summary_totals["profiles_seen"],
+                "summary_qualified": summary_totals["qualified"],
+                "summary_skipped": summary_totals["skipped"],
+                "summary_likes_sent": summary_totals["likes_sent"],
+            },
+            "extraction": extraction,
+            "breakdowns": {
+                "run_states": {"completed": completed, "in_progress": in_progress},
+                "stop_reasons": dict(sorted(stop_reasons.items())),
+                "profile_statuses": dict(sorted(statuses.items())),
+                "qualification_verdicts": dict(sorted(verdicts.items())),
+                "prompt_kinds": dict(sorted(prompt_kinds.items())),
+            },
+            "runs": [summarize_run(run) for run in runs],
+        }

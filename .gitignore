@@ -1,3 +1,6 @@
 __pycache__/
 *.py[cod]
 artifacts/
+.venv/
+web/node_modules/
+web/dist/
