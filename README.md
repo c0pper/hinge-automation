@@ -132,19 +132,46 @@ summary, flagging any mismatch instead of hiding it.
 API endpoints (local JSON; interactive docs at `/docs`):
 
 - `GET /api/health`
-- `GET /api/stats` — totals, extraction stats, breakdowns, run summaries
+- `GET /api/stats` — totals, extraction stats, profile-vitals analytics,
+  breakdowns, run summaries
 - `GET /api/runs` — run index
 - `GET /api/runs/{run_id}` — run detail and profile records
 - `GET /` and non-API paths — built React SPA from `web/dist`
 
+The Overview includes a **Profile Vitals** section aggregated read-only from
+the `vitals` already recorded in profile audit records: age and height
+histograms with summaries, gender, sexuality, relationship type, dating
+intentions, lifestyle, religion, ethnicity, languages, pets, zodiac, and top
+job values/keywords. Buckets track `seen`, `qualified`, and `sent` counts, so
+the All / Qualified / Sent scope selector updates distributions and funnel
+rates locally without an extra request. The section also shows vital coverage
+and data-quality diagnostics (raw/unmapped labels, invalid values,
+completeness, per-run coverage), co-occurrence grids, per-run drift, and
+low-sample indicators. Multi-select vitals such as dating intentions and
+languages are counted per option; percentages use profiles with that vital
+present, while coverage reports the share of all profiles.
+
+When `sender` context is configured in the dashboard's config file
+(`HINGE_CONFIG`, default `config.json`), the vitals response also includes
+age-gap, shared-language, and intent-overlap comparisons using only
+`sender.age`, `sender.languages`, and `sender.looking_for`; other sender fields
+are never exposed. A missing or invalid config is ignored and those cards show
+an unavailable state without failing `/api/stats`.
+
 Add `?redact=true` to run/stats API requests (or use the **Redact names &
 openers** toggle in the UI) to replace profile names with `Profile <sequence>`
-and remove opener text while keeping counts and other stats intact.
+and remove opener text while keeping counts and other stats intact. For
+`/api/stats`, redaction also omits sensitive vital dimensions (sexuality,
+ethnicity, religion, politics) and hides vital buckets with fewer than three
+profiles, reporting which dimensions and bucket counts were suppressed while
+keeping coverage diagnostics available.
 
-Privacy: logs contain plaintext names, profile details, and generated openers.
-Keep the service bound to `127.0.0.1`, do not expose it publicly, and do not
-commit or share `artifacts/` or generated build/stat files. The dashboard makes
-no external network requests.
+Privacy: logs contain plaintext names, profile details (including sensitive
+vitals), and generated openers. Aggregated vitals are still personal data;
+keep the service bound to `127.0.0.1`, avoid sharing unredacted screenshots or
+API output, do not expose it publicly, and do not commit or share `artifacts/`
+or generated build/stat files. The dashboard makes no external network
+requests.
 
 Run the web tests with the extra installed (`uv run python -m unittest
 discover -s tests`); without the `web` extra the FastAPI tests are skipped and
