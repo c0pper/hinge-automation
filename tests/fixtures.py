@@ -91,7 +91,7 @@ def scroll_snapshot(
     content: Iterable[Node] = (),
     *,
     name: str = "Sofia",
-    like_labels: Iterable[str | tuple[str, int]] = ("Like photo",),
+    like_labels: Iterable[str | tuple[str, int]] = ("Like prompt",),
     include_skip: bool = True,
     include_save: bool = True,
     include_chrome: bool = True,
@@ -248,7 +248,7 @@ def discover_nodes(
     topic: str = "Il mio posto preferito",
     answer: str = "Sono una persona curiosa e amo cucinare la domenica sera.",
     *,
-    like_label: str = "Like photo",
+    like_label: str = "Like prompt",
     combined_prompt: bool = False,
     extra: Iterable[Node] = (),
 ) -> list[Node]:
@@ -559,6 +559,8 @@ class FakeDriver:
         self.swipes: list[tuple[tuple[int, int], tuple[int, int], int]] = []
         self.typed: list[str] = []
         self.keys: list[str] = []
+        self.hidden_keyboards = 0
+        self.on_hide_keyboard = None
         self.screenshots: list[str] = []
         self.dump_calls = 0
         self.zen_mode = zen_mode
@@ -594,6 +596,12 @@ class FakeDriver:
 
     def keyevent(self, code: str | int) -> None:
         self.keys.append(str(code))
+
+    def hide_soft_keyboard(self) -> bool:
+        self.hidden_keyboards += 1
+        if self.on_hide_keyboard is not None:
+            return self.on_hide_keyboard(self)
+        return False
 
     def screenshot(self, path) -> str:
         self.screenshots.append(str(path))

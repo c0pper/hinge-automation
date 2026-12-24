@@ -130,14 +130,23 @@ class ProfileAuditRecord:
             candidate = by_id.get(candidate_id)
             if candidate is None:
                 order.append({"id": candidate_id, "kind": "", "topic": ""})
-            else:
-                order.append(
-                    {
-                        "id": candidate.id,
-                        "kind": candidate.kind,
-                        "topic": candidate.topic,
-                    }
-                )
+                continue
+            entry: dict[str, Any] = {
+                "id": candidate.id,
+                "kind": candidate.kind,
+                "topic": candidate.topic,
+            }
+            if candidate.answer:
+                entry["answer"] = candidate.answer
+            if candidate.options:
+                entry["options"] = list(candidate.options)
+            if (
+                candidate.id == result.selected_id
+                and candidate.kind == "photo"
+                and result.photo_description
+            ):
+                entry["photo_description"] = result.photo_description
+            order.append(entry)
         self.ranking = {"order": order, "reason": result.reason}
 
     def set_selected_prompt(

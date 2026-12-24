@@ -1,0 +1,676 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest import mock
+
+from hinge_auto import openers, profile as profile_mod, ranker, result_cache
+from tests.fixtures import (
+    FakeRanker,
+    opener_examples,
+    option_prompt_nodes,
+    photo_prompt_nodes,
+    scroll_snapshot,
+    sender_persona,
+    text_prompt_nodes,
+    vitals_nodes,
+)
+
+
+def sample_profile(photo_path: str = "/tmp/photo-1.png") -> profile_mod.Profile:
+    nodes = scroll_snapshot(
+        [
+            *vitals_nodes([("Age", "28"), ("Job", "Engineer")], y=600),
+            *text_prompt_nodes(
+                "Il mio posto preferito",
+                "Sono curiosa e amo viaggiare.",
+                y=800,
+            ),
+            *option_prompt_nodes(
+                "Due verità",
+                ["Ho vissuto a Roma", "So suonare il piano"],
+                y=1000,
+            ),
+            *photo_prompt_nodes("La mia foto preferita", name="Sofia", y=1300),
+        ],
+        name="Sofia",
+    )
+    extracted = profile_mod.extract_profile(nodes)
+    prompts = tuple(
+        replace(
+            prompt,
+            screenshot_path=photo_path if prompt.kind == "photo" else "",
+        )
+        for prompt in extracted.prompts
+    )
+    return replace(extracted, prompts=prompts)
+
+
+class CacheKeyTests(unittest.TestCase):
+    def setUp(self):
+        self.profile = sample_profile()
+        self.ranking_ids = [
+            candidate.id
+            for candidate in ranker.build_candidates(self.profile)
+        ]
+
+    def test_identical_profile_content_has_same_keys(self):
+        copy_profile = sample_profile(photo_path="/tmp/other-photo.png")
+        self.assertEqual(
+            result_cache.ranking_key(self.profile, "model-a"),
+            result_cache.ranking_key(copy_profile, "model-a"),
+        )
+        self.assertEqual(
+            result_cache.opener_key(
+                self.profile,
+                self.profile.prompts[0],
+                model="model-a",
+                sender=sender_persona(),
+                inspiration=opener_examples(),
+            ),
+            result_cache.opener_key(
+                copy_profile,
+                copy_profile.prompts[0],
+                model="model-a",
+                sender=sender_persona(),
+                inspiration=opener_examples(),
+            ),
+        )
+
+    def test_screenshot_paths_are_not_in_keys_or_fingerprint(self):
+        key_without_mapping = result_cache.ranking_key(
+            self.profile, "model-a"
+        )
+        key_with_mapping = result_cache.ranking_key(
+            self.profile,
+            "model-a",
+            screenshots={"La mia foto preferita": "/tmp/other.png"},
+        )
+        self.assertEqual(key_without_mapping, key_with_mapping)
+        fingerprint_json = json.dumps(
+            result_cache.canonical_profile_fingerprint(self.profile)
+        )
+        self.assertNotIn("/tmp/", fingerprint_json)
+
+    def test_profile_content_changes_ranking_key(self):
+        base_key = result_cache.ranking_key(self.profile, "model-a")
+        first_prompt = self.profile.prompts[0]
+        second_prompt = self.profile.prompts[1]
+        variants = {
+            "name": replace(self.profile, name="Giulia"),
+            "vital value": replace(
+                self.profile,
+                vitals=(self.profile.vitals[0], replace(self.profile.vitals[1], value="Doctor")),
+            ),
+            "vital label": replace(
+                self.profile,
+                vitals=(self.profile.vitals[0], replace(self.profile.vitals[1], label="Work")),
+            ),
+            "topic": replace(
+                self.profile,
+                prompts=(
+                    replace(first_prompt, topic="Altro argomento"),
+                    *self.profile.prompts[1:],
+                ),
+            ),
+            "answer": replace(
+                self.profile,
+                prompts=(
+                    replace(first_prompt, answer="Risposta diversa."),
+                    *self.profile.prompts[1:],
+                ),
+            ),
+            "options": replace(
+                self.profile,
+                prompts=(
+                    first_prompt,
+                    replace(second_prompt, options=("Ho vissuto a Roma", "Altro")),
+                    *self.profile.prompts[2:],
+                ),
+            ),
+            "order": replace(
+                self.profile,
+                prompts=(
+                    second_prompt,
+                    first_prompt,
+                    *self.profile.prompts[2:],
+                ),
+            ),
+        }
+        for label, variant in variants.items():
+            with self.subTest(label=label):
+                self.assertNotEqual(
+                    result_cache.ranking_key(variant, "model-a"), base_key
+                )
+
+    def test_model_and_version_changes_ranking_key(self):
+        base_key = result_cache.ranking_key(self.profile, "model-a")
+        self.assertNotEqual(
+            result_cache.ranking_key(self.profile, "model-b"), base_key
+        )
+        with mock.patch.object(result_cache, "CACHE_SCHEMA_VERSION", 2):
+            self.assertNotEqual(
+                result_cache.ranking_key(self.profile, "model-a"), base_key
+            )
+        with mock.patch.object(result_cache, "PROMPT_TEMPLATE_VERSION", "v2"):
+            self.assertNotEqual(
+                result_cache.ranking_key(self.profile, "model-a"), base_key
+            )
+
+    def test_opener_configuration_changes_key(self):
+        prompt = self.profile.prompts[0]
+        base = result_cache.opener_key(
+            self.profile,
+            prompt,
+            model="model-a",
+            photo_description="Descrizione",
+            ranking_reason="Motivo",
+            sender=sender_persona(),
+            inspiration=opener_examples(),
+        )
+        variants = {
+            "model": lambda: result_cache.opener_key(
+                self.profile,
+                prompt,
+                model="model-b",
+                photo_description="Descrizione",
+                ranking_reason="Motivo",
+                sender=sender_persona(),
+                inspiration=opener_examples(),
+            ),
+            "photo description": lambda: result_cache.opener_key(
+                self.profile,
+                prompt,
+                model="model-a",
+                photo_description="Altra descrizione",
+                ranking_reason="Motivo",
+                sender=sender_persona(),
+                inspiration=opener_examples(),
+            ),
+            "ranking reason": lambda: result_cache.opener_key(
+                self.profile,
+                prompt,
+                model="model-a",
+                photo_description="Descrizione",
+                ranking_reason="Altro motivo",
+                sender=sender_persona(),
+                inspiration=opener_examples(),
+            ),
+            "sender persona": lambda: result_cache.opener_key(
+                self.profile,
+                prompt,
+                model="model-a",
+                photo_description="Descrizione",
+                ranking_reason="Motivo",
+                sender=sender_persona(age=34),
+                inspiration=opener_examples(),
+            ),
+            "inspiration": lambda: result_cache.opener_key(
+                self.profile,
+                prompt,
+                model="model-a",
+                photo_description="Descrizione",
+                ranking_reason="Motivo",
+                sender=sender_persona(),
+                inspiration=opener_examples()[:1],
+            ),
+            "selected prompt": lambda: result_cache.opener_key(
+                self.profile,
+                replace(prompt, topic="Altro"),
+                model="model-a",
+                photo_description="Descrizione",
+                ranking_reason="Motivo",
+                sender=sender_persona(),
+                inspiration=opener_examples(),
+            ),
+        }
+        for label, build_variant in variants.items():
+            with self.subTest(label=label):
+                self.assertNotEqual(build_variant(), base)
+
+
+class ModelResultCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.artifacts = Path(self.tmp.name) / "artifacts"
+        self.warnings: list[str] = []
+        self.cache = result_cache.ModelResultCache(
+            self.artifacts, warn=self.warnings.append
+        )
+        self.profile = sample_profile()
+        self.candidates = ranker.build_candidates(self.profile)
+        self.ids = [candidate.id for candidate in self.candidates]
+        self.ranking_key = result_cache.ranking_key(
+            self.profile, "model-a"
+        )
+        self.opener_key = result_cache.opener_key(
+            self.profile,
+            self.profile.prompts[2],
+            model="model-a",
+            photo_description="Una spiaggia al tramonto.",
+            sender=sender_persona(),
+            inspiration=opener_examples(),
+            ranking_reason="Photo looks fun.",
+        )
+
+    def _ranking_result(self):
+        return ranker.RankingResult(
+            selected_id="p2",
+            order=("p2", "p1", "p3"),
+            reason="Fun and easy to answer.",
+            photo_description="Una foto al mare.",
+        )
+
+    def test_ranking_round_trip_and_payload(self):
+        result = self._ranking_result()
+        self.assertTrue(self.cache.store_ranking(self.ranking_key, result))
+        loaded = self.cache.load_ranking(self.ranking_key, self.ids)
+        self.assertEqual(loaded, result)
+        path = (
+            self.artifacts
+            / "model-cache"
+            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
+            / "ranking"
+            / f"{self.ranking_key}.json"
+        )
+        raw = path.read_text(encoding="utf-8")
+        payload = json.loads(raw)
+        self.assertEqual(
+            payload,
+            {
+                "order": ["p2", "p1", "p3"],
+                "selected": "p2",
+                "reason": "Fun and easy to answer.",
+                "photo_description": "Una foto al mare.",
+            },
+        )
+        self.assertNotIn("/tmp/", raw)
+        self.assertEqual(self.warnings, [])
+
+    def test_opener_round_trip_and_delete(self):
+        self.assertTrue(
+            self.cache.store_opener(self.opener_key, "Che bel tramonto!")
+        )
+        self.assertEqual(
+            self.cache.load_opener(self.opener_key), "Che bel tramonto!"
+        )
+        path = (
+            self.artifacts
+            / "model-cache"
+            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
+            / "opener"
+            / f"{self.opener_key}.json"
+        )
+        self.assertEqual(
+            json.loads(path.read_text(encoding="utf-8")),
+            {"opener": "Che bel tramonto!"},
+        )
+        self.assertTrue(self.cache.delete_opener(self.opener_key))
+        self.assertIsNone(self.cache.load_opener(self.opener_key))
+        self.assertFalse(self.cache.delete_opener(self.opener_key))
+        self.assertTrue(
+            self.cache.store_ranking(self.ranking_key, self._ranking_result())
+        )
+        self.assertTrue(self.cache.delete_ranking(self.ranking_key))
+        self.assertIsNone(
+            self.cache.load_ranking(self.ranking_key, self.ids)
+        )
+
+    def test_invalid_cached_ranking_is_a_miss(self):
+        self.cache.store_ranking(self.ranking_key, self._ranking_result())
+        self.assertIsNone(
+            self.cache.load_ranking(self.ranking_key, ["p1", "p2"])
+        )
+        path = (
+            self.artifacts
+            / "model-cache"
+            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
+            / "ranking"
+            / f"{self.ranking_key}.json"
+        )
+        path.write_text(
+            json.dumps(
+                {
+                    "order": ["p1", "p1", "p2", "p3"],
+                    "selected": "p1",
+                    "reason": "Duplicate.",
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.assertIsNone(
+            self.cache.load_ranking(self.ranking_key, self.ids)
+        )
+        path.write_text(
+            json.dumps(
+                {
+                    "order": ["p1", "p2", "p3"],
+                    "selected": "p2",
+                    "reason": "Ambiguous.",
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.assertIsNone(
+            self.cache.load_ranking(self.ranking_key, self.ids)
+        )
+        self.assertLessEqual(len(self.warnings), 1)
+
+    def test_invalid_cached_opener_is_a_miss(self):
+        path = (
+            self.artifacts
+            / "model-cache"
+            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
+            / "opener"
+            / f"{self.opener_key}.json"
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for payload in (
+            {"opener": ""},
+            {"opener": "Ciao {name}"},
+            {"opener": "a" * 256},
+            {"opener": "Ciao", "extra": "x"},
+        ):
+            with self.subTest(payload=payload):
+                path.write_text(
+                    json.dumps(payload), encoding="utf-8"
+                )
+                self.assertIsNone(self.cache.load_opener(self.opener_key))
+        self.assertLessEqual(len(self.warnings), 1)
+
+    def test_corrupt_and_unreadable_cache_entries_are_misses(self):
+        path = (
+            self.artifacts
+            / "model-cache"
+            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
+            / "ranking"
+            / f"{self.ranking_key}.json"
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{not json", encoding="utf-8")
+        self.assertIsNone(
+            self.cache.load_ranking(self.ranking_key, self.ids)
+        )
+        path.unlink()
+        path.mkdir()
+        self.assertIsNone(
+            self.cache.load_ranking(self.ranking_key, self.ids)
+        )
+        opener_path = (
+            self.artifacts
+            / "model-cache"
+            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
+            / "opener"
+            / f"{self.opener_key}.json"
+        )
+        opener_path.parent.mkdir(parents=True, exist_ok=True)
+        opener_path.write_text("not json", encoding="utf-8")
+        self.assertIsNone(self.cache.load_opener(self.opener_key))
+        self.assertLessEqual(len(self.warnings), 1)
+
+    def test_unwritable_cache_is_best_effort_and_warns_once(self):
+        blocked = Path(self.tmp.name) / "blocked"
+        blocked.write_text("not a directory", encoding="utf-8")
+        warnings: list[str] = []
+        cache = result_cache.ModelResultCache(
+            blocked, warn=warnings.append
+        )
+        self.assertFalse(
+            cache.store_ranking(self.ranking_key, self._ranking_result())
+        )
+        self.assertFalse(cache.store_opener(self.opener_key, "Ciao!"))
+        self.assertFalse(cache.delete_ranking(self.ranking_key))
+        self.assertFalse(cache.delete_opener(self.opener_key))
+        self.assertIsNone(cache.load_opener(self.opener_key))
+        self.assertEqual(len(warnings), 1)
+
+    def test_failed_replace_preserves_existing_entry(self):
+        self.assertTrue(
+            self.cache.store_opener(self.opener_key, "Prima versione")
+        )
+        with mock.patch.object(
+            result_cache.os, "replace", side_effect=OSError("replace failed")
+        ):
+            self.assertFalse(
+                self.cache.store_opener(self.opener_key, "Seconda versione")
+            )
+        self.assertEqual(
+            self.cache.load_opener(self.opener_key), "Prima versione"
+        )
+        opener_dir = (
+            self.artifacts
+            / "model-cache"
+            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
+            / "opener"
+        )
+        self.assertEqual(list(opener_dir.glob(".*.tmp")), [])
+        self.assertEqual(len(self.warnings), 1)
+
+
+class NoCallClient:
+    def complete(self, *args, **kwargs):  # pragma: no cover - must not be called
+        raise AssertionError("model client must not be called")
+
+
+class CachedRankerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.artifacts = Path(self.tmp.name) / "artifacts"
+        self.warnings: list[str] = []
+        self.cache = result_cache.ModelResultCache(
+            self.artifacts, warn=self.warnings.append
+        )
+        self.profile = sample_profile()
+        self.sender = sender_persona()
+        self.inspiration = opener_examples()
+
+    def _wrapped(self, inner):
+        return result_cache.CachedRanker(
+            inner, self.cache, model="opencode-go/test-model"
+        )
+
+    def test_second_rank_and_opener_calls_use_cache(self):
+        inner = FakeRanker(selected_id="p2", opener="Opener in cache")
+        wrapped = self._wrapped(inner)
+        first = wrapped.rank(self.profile)
+        second = wrapped.rank(self.profile)
+        self.assertEqual(first, second)
+        self.assertEqual(len(inner.calls), 1)
+        opener_first = wrapped.write_opener(
+            self.profile,
+            self.profile.prompts[1],
+            inspiration=self.inspiration,
+            sender=self.sender,
+            ranking_reason="Test reason.",
+        )
+        opener_second = wrapped.write_opener(
+            self.profile,
+            self.profile.prompts[1],
+            inspiration=self.inspiration,
+            sender=self.sender,
+            ranking_reason="Test reason.",
+        )
+        self.assertEqual(opener_first, "Opener in cache")
+        self.assertEqual(opener_second, opener_first)
+        self.assertEqual(len(inner.opener_calls), 1)
+
+    def test_selected_prompt_default_uses_profile_selected_prompt(self):
+        inner = FakeRanker(opener="Ciao!")
+        wrapped = self._wrapped(inner)
+        selected_profile = self.profile.with_selected_prompt(
+            self.profile.prompts[1]
+        )
+        first = wrapped.write_opener(
+            selected_profile, sender=self.sender
+        )
+        second = wrapped.write_opener(
+            selected_profile, sender=self.sender
+        )
+        self.assertEqual(first, "Ciao!")
+        self.assertEqual(second, first)
+        self.assertEqual(len(inner.opener_calls), 1)
+
+    def test_model_exceptions_are_not_cached(self):
+        rank_failure = ranker.RankerUnavailable("ranking down")
+        inner = FakeRanker(error=rank_failure)
+        wrapped = self._wrapped(inner)
+        with self.assertRaises(ranker.RankerUnavailable):
+            wrapped.rank(self.profile)
+        self.assertFalse(self.artifacts.exists())
+        inner.error = None
+        wrapped.rank(self.profile)
+        self.assertEqual(len(inner.calls), 2)
+        before_openers = list(
+            (self.artifacts / "model-cache" / "v1" / "opener").glob("*.json")
+        )
+        self.assertEqual(before_openers, [])
+        inner.opener_error = ranker.RankerUnavailable("opener down")
+        with self.assertRaises(ranker.RankerUnavailable):
+            wrapped.write_opener(
+                self.profile,
+                self.profile.prompts[0],
+                sender=self.sender,
+            )
+        self.assertEqual(
+            list(
+                (self.artifacts / "model-cache" / "v1" / "opener").glob(
+                    "*.json"
+                )
+            ),
+            [],
+        )
+
+    def test_empty_candidates_and_missing_prompt_errors_pass_through(self):
+        empty_profile = profile_mod.Profile(name="Sofia")
+        inner = FakeRanker()
+        wrapped = self._wrapped(inner)
+        with self.assertRaises(ranker.InvalidRankingResult):
+            wrapped.rank(empty_profile)
+        self.assertEqual(len(inner.calls), 1)
+        profile_ranker = ranker.ProfileRanker(NoCallClient())
+        wrapped_profile = self._wrapped(profile_ranker)
+        with self.assertRaises(ranker.InvalidRankingResult):
+            wrapped_profile.write_opener(
+                self.profile, sender=self.sender
+            )
+
+    def test_partial_ranking_survives_opener_failure(self):
+        inner = FakeRanker(
+            selected_id="p2",
+            opener_error=ranker.RankerUnavailable("opener down"),
+        )
+        wrapped = self._wrapped(inner)
+        ranked = wrapped.rank(self.profile)
+        self.assertEqual(ranked.selected_id, "p2")
+        with self.assertRaises(ranker.RankerUnavailable):
+            wrapped.write_opener(
+                self.profile,
+                self.profile.prompts[1],
+                inspiration=self.inspiration,
+                sender=self.sender,
+                ranking_reason="Test reason.",
+            )
+        ranking_files = list(
+            (self.artifacts / "model-cache" / "v1" / "ranking").glob(
+                "*.json"
+            )
+        )
+        opener_files = list(
+            (self.artifacts / "model-cache" / "v1" / "opener").glob("*.json")
+        )
+        self.assertEqual(len(ranking_files), 1)
+        self.assertEqual(opener_files, [])
+        inner.opener_error = None
+        again = wrapped.rank(self.profile)
+        self.assertEqual(again, ranked)
+        self.assertEqual(len(inner.calls), 1)
+        opener = wrapped.write_opener(
+            self.profile,
+            self.profile.prompts[1],
+            inspiration=self.inspiration,
+            sender=self.sender,
+            ranking_reason="Test reason.",
+        )
+        self.assertEqual(
+            opener, "Opener generato per Sofia: Due verità"
+        )
+        self.assertEqual(len(inner.opener_calls), 2)
+
+    def test_forget_removes_ranking_and_opener_entries(self):
+        inner = FakeRanker(selected_id="p2", opener="Ciao!")
+        wrapped = self._wrapped(inner)
+        wrapped.rank(self.profile)
+        wrapped.write_opener(
+            self.profile,
+            self.profile.prompts[1],
+            inspiration=self.inspiration,
+            sender=self.sender,
+            ranking_reason="Test reason.",
+        )
+        wrapped.forget(
+            self.profile,
+            self.profile.prompts[1],
+            inspiration=self.inspiration,
+            sender=self.sender,
+            ranking_reason="Test reason.",
+        )
+        ranking_files = list(
+            (self.artifacts / "model-cache" / "v1" / "ranking").glob(
+                "*.json"
+            )
+        )
+        opener_files = list(
+            (self.artifacts / "model-cache" / "v1" / "opener").glob("*.json")
+        )
+        self.assertEqual(ranking_files, [])
+        self.assertEqual(opener_files, [])
+        wrapped.rank(self.profile)
+        wrapped.write_opener(
+            self.profile,
+            self.profile.prompts[1],
+            inspiration=self.inspiration,
+            sender=self.sender,
+            ranking_reason="Test reason.",
+        )
+        self.assertEqual(len(inner.calls), 2)
+        self.assertEqual(len(inner.opener_calls), 2)
+
+    def test_invalid_cached_result_is_regenerated(self):
+        inner = FakeRanker(opener="Valid opener")
+        wrapped = self._wrapped(inner)
+        wrapped.write_opener(
+            self.profile,
+            self.profile.prompts[0],
+            sender=self.sender,
+        )
+        opener_dir = self.artifacts / "model-cache" / "v1" / "opener"
+        files = list(opener_dir.glob("*.json"))
+        self.assertEqual(len(files), 1)
+        files[0].write_text(
+            json.dumps({"opener": "Bad {placeholder}"}), encoding="utf-8"
+        )
+        opener = wrapped.write_opener(
+            self.profile,
+            self.profile.prompts[0],
+            sender=self.sender,
+        )
+        self.assertEqual(opener, "Valid opener")
+        self.assertEqual(len(inner.opener_calls), 2)
+
+    def test_forget_without_selected_prompt_still_removes_ranking(self):
+        inner = FakeRanker(selected_id="p2")
+        wrapped = self._wrapped(inner)
+        wrapped.rank(self.profile)
+        wrapped.forget(self.profile, None, sender=self.sender)
+        ranking_files = list(
+            (self.artifacts / "model-cache" / "v1" / "ranking").glob(
+                "*.json"
+            )
+        )
+        self.assertEqual(ranking_files, [])
+

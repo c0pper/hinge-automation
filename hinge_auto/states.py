@@ -13,9 +13,14 @@ import re
 from typing import Iterable, Sequence
 
 from hinge_auto.profile import (
+    COMBINED_PROMPT_PATTERN,
     LIKE_PATTERNS,
+    PHOTO_CARD_PATTERN,
+    PHOTO_PROMPT_PATTERN,
+    PROMPT_PATTERN,
     SAVE_PATTERN,
     SKIP_PATTERN,
+    VIDEO_PROMPT_PATTERN,
     Profile,
     Prompt,
     extract_profile,
@@ -93,11 +98,23 @@ def is_limit_screen(nodes: Sequence[Node], limit_markers: Sequence[str] = ()) ->
     return False
 
 
-def _node_y(node: Node) -> int:
+def _bounds_valid(node: Node) -> bool:
     x1, y1, x2, y2 = node.bounds
-    if x2 > x1 or y2 > y1:
-        return y1
+    return x2 > x1 or y2 > y1
+
+
+def _node_top(node: Node) -> int:
+    if _bounds_valid(node):
+        return node.bounds[1]
     return node.center[1]
+
+
+def _node_contains(container: Node, candidate: Node) -> bool:
+    if not _bounds_valid(container):
+        return False
+    x1, y1, x2, y2 = container.bounds
+    cx, cy = candidate.center
+    return x1 <= cx <= x2 and y1 <= cy <= y2
 
 
 def find_card_anchor(
@@ -122,10 +139,89 @@ def find_card_anchor(
     return None
 
 
+BOTTOM_NAV_LABELS = frozenset(
+    {"discover", "standouts", "likes you", "matches", "profile hub"}
+)
+TOP_CHROME_MARKERS = ("dating preferences", "filter options")
+SAFE_TAP_MARGIN = 20
+
+
+def _bottom_nav_top(nodes: Sequence[Node]) -> int | None:
+    tops = [
+        node.bounds[1]
+        for node in nodes
+        if node.bounds[3] > node.bounds[1]
+        and any(
+            value.strip().casefold() in BOTTOM_NAV_LABELS
+            for value in node.labels()
+        )
+    ]
+    return min(tops) if tops else None
+
+
+def is_safe_tap_target(node: Node, nodes: Sequence[Node]) -> bool:
+    """Return False when persistent top chrome or bottom nav covers a control."""
+    y = node.center[1]
+    top_limit = 0
+    for other in nodes:
+        x1, y1, x2, y2 = other.bounds
+        if x2 <= x1 or y2 <= y1:
+            continue
+        for value in other.labels():
+            folded = value.strip().casefold()
+            if folded in TOP_CHROME_MARKERS or folded.startswith(
+                "signals filter"
+            ):
+                top_limit = max(top_limit, y2)
+                break
+    if y <= top_limit + SAFE_TAP_MARGIN:
+        return False
+    nav_top = _bottom_nav_top(nodes)
+    if nav_top is not None and y >= nav_top - SAFE_TAP_MARGIN:
+        return False
+    return True
+
+
+def _prompt_heading_label(label: str) -> bool:
+    stripped = label.strip()
+    return bool(
+        COMBINED_PROMPT_PATTERN.match(stripped)
+        or PROMPT_PATTERN.match(stripped)
+        or PHOTO_PROMPT_PATTERN.match(stripped)
+        or VIDEO_PROMPT_PATTERN.match(stripped)
+    )
+
+
+def _is_photo_card_node(node: Node) -> bool:
+    return any(
+        PHOTO_CARD_PATTERN.match(value.strip()) for value in node.labels()
+    )
+
+
+def _save_pick(candidates: Sequence[Node]) -> Node:
+    return min(
+        candidates,
+        key=lambda node: (
+            node.center[1],
+            node.center[0],
+        ),
+    )
+
+
 def find_card_like_control(
     nodes: Sequence[Node], prompt: Prompt
 ) -> Node | None:
-    """Find the Like control belonging to the prompt card nearest to its anchor."""
+    """Find the Like control belonging to the chosen prompt card.
+
+    Card geometry matters: a prompt card's anchor text may span the whole card
+    and enclose its own Like control, while the previous card's Like control
+    sits above the anchor. Selecting the globally nearest Like control by
+    top-edge distance therefore picked the card above when both were visible.
+    Prefer controls contained by the anchor card (or its photo card), then
+    only controls below the anchor and before any later card heading, and
+    never fall back to a control for a different prompt kind (for example a
+    text prompt must not tap `Like photo prompt`).
+    """
     anchor_node = find_card_anchor(nodes, prompt)
     if anchor_node is None:
         return None
@@ -140,13 +236,13 @@ def find_card_like_control(
     if not like_nodes:
         return None
     if prompt.kind == "photo":
-        preferred = [
+        candidates = [
             node
             for node in like_nodes
             if any("photo" in value.casefold() for value in node.labels())
         ]
     else:
-        preferred = [
+        candidates = [
             node
             for node in like_nodes
             if all(
@@ -155,16 +251,71 @@ def find_card_like_control(
                 for value in node.labels()
             )
         ]
-    candidates = preferred or like_nodes
-    anchor_y = _node_y(anchor_node)
-    return min(
-        candidates,
-        key=lambda node: (
-            abs(_node_y(node) - anchor_y),
-            _node_y(node),
-            node.center[0],
-        ),
-    )
+    if not candidates:
+        return None
+
+    selected: Node | None = None
+    contained = [
+        node for node in candidates if _node_contains(anchor_node, node)
+    ]
+    if contained:
+        selected = _save_pick(contained)
+    elif prompt.kind == "photo":
+        anchor_top = _node_top(anchor_node)
+        photo_cards = sorted(
+            (
+                node
+                for node in nodes
+                if _is_photo_card_node(node)
+                and _node_top(node) >= anchor_top
+                and node is not anchor_node
+            ),
+            key=lambda node: (_node_top(node), node.center[0]),
+        )
+        for card in photo_cards:
+            inside = [
+                node for node in candidates if _node_contains(card, node)
+            ]
+            if inside:
+                selected = _save_pick(inside)
+                break
+
+    if selected is None:
+        anchor_top = _node_top(anchor_node)
+        anchor_label = anchor_node.label.strip()
+        below: list[Node] = []
+        for node in candidates:
+            if node.center[1] < anchor_top:
+                continue
+            blocked = False
+            for other in nodes:
+                if other is anchor_node or other.center[1] >= node.center[1]:
+                    continue
+                if _node_top(other) <= anchor_top:
+                    continue
+                if any(
+                    value.strip() == anchor_label
+                    for value in other.labels()
+                ):
+                    continue
+                if any(_prompt_heading_label(v) for v in other.labels()):
+                    blocked = True
+                    break
+            if not blocked:
+                below.append(node)
+        if below:
+            selected = min(
+                below,
+                key=lambda node: (
+                    node.center[1] - anchor_top,
+                    _node_top(node),
+                    node.center[0],
+                ),
+            )
+
+    if selected is None or not is_safe_tap_target(selected, nodes):
+        return None
+    return selected
 
 
 def classify_screen(
@@ -178,7 +329,9 @@ def classify_screen(
     """
     if is_limit_screen(nodes, limit_markers):
         return LIMIT_PROMPT
-    if has_label(nodes, COMPOSER_INPUT_PATTERNS) and has_label(nodes, SEND_PATTERNS):
+    # `Send like`/`Send Like` is unique to the composer; recognize it even
+    # when the comment field label is clipped or not exposed by the dump.
+    if has_label(nodes, SEND_PATTERNS):
         return LIKE_COMPOSER
     if has_label(nodes, SEND_CONFIRMATION_PATTERNS):
         return SEND_CONFIRMATION

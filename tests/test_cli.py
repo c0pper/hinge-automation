@@ -7,18 +7,28 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from hinge_auto import cli, location, ranker as ranker_mod, runner, states, ui
+from hinge_auto import (
+    cli,
+    location,
+    ranker as ranker_mod,
+    result_cache,
+    runner,
+    states,
+    ui,
+)
 from tests.fixtures import (
     FakeDriver,
     FakeQualificationClient,
     FakeQualifier,
     FakeRanker,
+    composer_nodes,
     discover_nodes,
     limit_nodes,
     opener_examples_payload,
     option_prompt_nodes,
     photo_prompt_nodes,
     scroll_snapshot,
+    send_confirmation_nodes,
     sender_persona_payload,
     text_prompt_nodes,
     unknown_nodes,
@@ -75,6 +85,25 @@ class RestoreFailDriver(FakeDriver):
         if self.zen_mode == 2 and mode != 2:
             raise ui.AdbError("restore denied")
         super().set_zen_mode(mode)
+
+
+class CliComposerFlowDriver(FakeDriver):
+    """FakeDriver that walks like -> composer -> confirmation -> next profile."""
+
+    def __init__(self, first_nodes, next_profile_nodes) -> None:
+        super().__init__(first_nodes)
+        self.next_profile_nodes = list(next_profile_nodes)
+        self.on_tap = self._handle_tap
+
+    def _handle_tap(self, driver, node) -> None:
+        if states.has_label([node], states.LIKE_PATTERNS):
+            driver.nodes = composer_nodes()
+        elif states.has_label([node], states.COMPOSER_INPUT_PATTERNS):
+            driver.nodes = composer_nodes(with_message=True)
+        elif states.has_label([node], states.SEND_PATTERNS):
+            driver.nodes = send_confirmation_nodes()
+        elif states.has_label([node], states.CONFIRM_SEND_PATTERNS):
+            driver.nodes = list(self.next_profile_nodes)
 
 
 class CliTests(unittest.TestCase):
@@ -172,6 +201,15 @@ class CliTests(unittest.TestCase):
             "Opener: Opener generato per Sofia: Il mio posto preferito", out
         )
         self.assertNotIn("Opener: Ma sei mio padre", out)
+        self.assertIn("Mode: dry run", err)
+        self.assertIn("Dry run: extracting current profile", err)
+        self.assertIn("Profile: Sofia", err)
+        self.assertIn("qualified | source=deterministic | verdict=in_campania", err)
+        self.assertIn("Profile Sofia: selected", err)
+        self.assertIn("reason=", err)
+        self.assertIn("Profile Sofia: opener", err)
+        self.assertIn("Dry run finished", err)
+        self.assertIn("Do Not Disturb", err)
         self.assertEqual(driver.input_calls, 0)
         self.assertEqual(driver.screenshots, [])
         self.assertEqual(
@@ -264,6 +302,18 @@ class CliTests(unittest.TestCase):
         self.assertIn("Stop reason: limit_reached", out)
         self.assertIn("Screenshot:", out)
         self.assertNotIn("Screenshot: (none)", out)
+        self.assertRegex(err, r"\[\d\d:\d\d:\d\d \+\s*\d+\.\d+s\] Mode: live run")
+        self.assertIn("Preflight OK", err)
+        self.assertIn("Live run started", err)
+        self.assertIn("Profile #1 Alex", err)
+        self.assertIn("not qualified", err)
+        self.assertIn("source=deterministic", err)
+        self.assertIn("verdict=not_campania", err)
+        self.assertIn("skip confirmed", err)
+        self.assertIn("Stop condition: limit_reached", err)
+        self.assertIn("Run finished", err)
+        self.assertIn("actions: dumps=", err)
+        self.assertIn("Do Not Disturb", err)
         self.assertEqual(len(driver.screenshots), 1)
         log_line = next(
             line for line in out.splitlines() if line.startswith("Log: ")
@@ -283,6 +333,46 @@ class CliTests(unittest.TestCase):
         )
         self.assertEqual(records[-1]["log_path"], str(log_path))
         self.assertEqual(records[-1]["stop_reason"], "limit_reached")
+
+    def test_debug_flag_saves_extra_screenshots_nodes_and_events(self):
+        driver = self.live_limit_driver(driver_cls=WritingFakeDriver)
+        code, out, err = self.call_main(
+            ["--debug", "--config", self.config_path],
+            lambda: driver,
+            qualifier_factory=lambda config: location.ProfileQualifier(None),
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("Debug: saving screenshots and UI snapshots", err)
+
+        debug_root = Path(self.tmp.name) / "artifacts" / "debug"
+        debug_dirs = [path for path in debug_root.iterdir() if path.is_dir()]
+        self.assertEqual(len(debug_dirs), 1)
+        events_path = debug_dirs[0] / "events.jsonl"
+        self.assertTrue(events_path.exists())
+        events = [
+            json.loads(line)
+            for line in events_path.read_text(encoding="utf-8").splitlines()
+        ]
+        names = [event["event"] for event in events]
+        self.assertIn("preflight", names)
+        self.assertTrue(any(name.startswith("before-tap-skip") for name in names))
+        self.assertTrue(any(name.startswith("after-tap") for name in names))
+
+        captured = [event for event in events if event.get("screenshot")]
+        self.assertGreaterEqual(len(captured), 3)
+        for event in captured:
+            self.assertTrue(Path(event["screenshot"]).exists(), event)
+        before = next(
+            event
+            for event in captured
+            if event["event"].startswith("before-tap-skip")
+        )
+        self.assertTrue(Path(before["nodes_file"]).exists())
+        dumped = json.loads(
+            Path(before["nodes_file"]).read_text(encoding="utf-8")
+        )
+        self.assertTrue(any(node["desc"] == "Skip Alex" for node in dumped))
+        self.assertEqual(before["metadata"]["tap"]["desc"], "Skip Alex")
 
     def test_dry_run_scrolls_to_read_below_fold_profile(self):
         first = scroll_snapshot(
@@ -415,6 +505,11 @@ class CliTests(unittest.TestCase):
             qualifier_factory=lambda config: location.ProfileQualifier(None),
         )
         self.assertEqual(code, 0, err)
+        self.assertIn("Mode: profile inspection", err)
+        self.assertIn("Inspect: extracting current profile", err)
+        self.assertIn("Profile: Sofia", err)
+        self.assertIn("qualified | source=deterministic", err)
+        self.assertIn("Inspect finished", err)
         for expected in (
             "Profile inspection (read-only)",
             "Profile: Sofia",
@@ -908,6 +1003,73 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(driver.zen_mode_reads, 0)
                 self.assertEqual(driver.zen_mode_history, [0])
                 self.assertEqual(driver.scroll_calls, 0)
+
+    def test_dry_run_then_live_cli_reuses_cached_results(self):
+        self.config_path = self.write_config(max_likes=1)
+        artifacts = Path(self.tmp.name) / "artifacts"
+        inner = FakeRanker(
+            opener_error=ranker_mod.RankerUnavailable("opener down")
+        )
+        wrapped = result_cache.CachedRanker(
+            inner,
+            result_cache.ModelResultCache(artifacts),
+            model="opencode-go/deepseek-v4.1-flash",
+        )
+        dry_driver = FakeDriver(discover_nodes())
+        code, out, err = self.call_main(
+            ["--dry-run", "--config", self.config_path],
+            lambda: dry_driver,
+            lambda config: wrapped,
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("Stop reason: opener_generation_failed", out)
+        self.assertEqual(len(inner.calls), 1)
+        self.assertEqual(len(inner.opener_calls), 1)
+        self.assertEqual(list(artifacts.glob("run-*.jsonl")), [])
+
+        inner.opener_error = None
+        next_profile = discover_nodes(
+            name="Giulia",
+            topic="La mia domenica",
+            answer="Sono Giulia e amo la cucina.",
+        )
+        live_driver = CliComposerFlowDriver(discover_nodes(), next_profile)
+        code, out, err = self.call_main(
+            ["--config", self.config_path],
+            lambda: live_driver,
+            lambda config: wrapped,
+        )
+        self.assertEqual(code, 0, err)
+        opener = "Opener generato per Sofia: Il mio posto preferito"
+        self.assertIn("Likes sent: 1", out)
+        self.assertIn("Stop reason: max_likes_reached", out)
+        self.assertIn(opener, err)
+        self.assertEqual(live_driver.typed, [opener])
+        self.assertEqual(len(inner.calls), 1)
+        self.assertEqual(len(inner.opener_calls), 2)
+        log_line = next(
+            line for line in out.splitlines() if line.startswith("Log: ")
+        )
+        log_path = Path(log_line.split("Log: ", 1)[1].strip())
+        records = [
+            json.loads(line)
+            for line in log_path.read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual(
+            [record["record"] for record in records], ["profile", "run"]
+        )
+        profile_record = records[0]
+        self.assertEqual(profile_record["status"], "sent")
+        self.assertEqual(profile_record["opener"], opener)
+        self.assertEqual(
+            profile_record["selected_prompt"]["topic"],
+            "Il mio posto preferito",
+        )
+        self.assertEqual(
+            profile_record["ranking"]["order"][0]["topic"],
+            "Il mio posto preferito",
+        )
+        self.assertEqual(profile_record["ranking"]["reason"], "Test ranker selection.")
 
 
 if __name__ == "__main__":

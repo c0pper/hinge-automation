@@ -71,6 +71,136 @@ class ClassifyScreenTests(unittest.TestCase):
         only_like = [n for n in discover_nodes() if "Skip " not in n.desc]
         self.assertEqual(states.classify_screen(only_like), states.UNKNOWN_SCREEN)
 
+    def test_like_control_under_bottom_nav_is_not_tappable(self):
+        from hinge_auto.profile import Prompt
+        from tests.fixtures import text_prompt_nodes
+
+        nodes = scroll_snapshot(
+            text_prompt_nodes("First", "Sono primo.", y=1900),
+            name="Sofia",
+            like_labels=[("Like photo", 1200), ("Like prompt", 2220)],
+        )
+        prompt = Prompt(kind="text", topic="First", answer="Sono primo.")
+        # The nearest matching prompt control is covered by the bottom nav;
+        # another card's Like photo must not be substituted for it.
+        self.assertIsNone(states.find_card_like_control(nodes, prompt))
+        nav_node = next(
+            n for n in nodes if n.desc == "Profile Hub"
+        )
+        self.assertFalse(states.is_safe_tap_target(nav_node, nodes))
+
+    def test_chosen_prompt_taps_own_like_not_visible_card_above(self):
+        from hinge_auto.profile import Prompt
+
+        def card(desc, *, x1=60, y1=0, x2=1020, y2=0, c=None):
+            if c is None:
+                c = ((x1 + x2) // 2, (y1 + y2) // 2)
+            return Node(
+                desc=desc,
+                center=c,
+                bounds=(x1, y1, x2, y2),
+                clickable=x2 - x1 <= 200,
+            )
+
+        nodes = [
+            card("Prompt: Previous", y1=1000, y2=1500),
+            card("Like prompt", x1=846, y1=1356, x2=990, y2=1500),
+            card(
+                "Prompt: Chosen Answer: something",
+                y1=1682,
+                y2=2184,
+            ),
+            card("Like prompt", x1=846, y1=2027, x2=990, y2=2171),
+            card("Discover", x1=0, y1=2184, x2=216, y2=2268),
+        ]
+        prompt = Prompt(
+            kind="text",
+            topic="Chosen",
+            answer="something",
+            anchor="Prompt: Chosen Answer: something",
+        )
+        selected = states.find_card_like_control(nodes, prompt)
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected.center, (918, 2099))
+
+    def test_text_prompt_never_falls_back_to_photo_like_control(self):
+        from hinge_auto.profile import Prompt
+        from tests.fixtures import text_prompt_nodes
+
+        nodes = scroll_snapshot(
+            text_prompt_nodes("Chosen", "Answer.", y=650),
+            name="Sofia",
+            like_labels=[("Like photo prompt", 750)],
+        )
+        prompt = Prompt(
+            kind="text",
+            topic="Chosen",
+            answer="Answer.",
+            anchor="Prompt: Chosen",
+        )
+        self.assertIsNone(states.find_card_like_control(nodes, prompt))
+
+    def test_like_control_after_next_prompt_heading_is_not_tapped(self):
+        from hinge_auto.profile import Prompt
+        from tests.fixtures import text_prompt_nodes
+
+        nodes = scroll_snapshot(
+            [
+                *text_prompt_nodes("Chosen", "Answer.", y=650),
+                *text_prompt_nodes("Next", "Other answer.", y=900),
+            ],
+            name="Sofia",
+            like_labels=[("Like prompt", 950)],
+        )
+        prompt = Prompt(
+            kind="text",
+            topic="Chosen",
+            answer="Answer.",
+            anchor="Prompt: Chosen",
+        )
+        self.assertIsNone(states.find_card_like_control(nodes, prompt))
+
+    def test_photo_prompt_uses_its_photo_card_like_control(self):
+        from hinge_auto.profile import Prompt
+
+        nodes = [
+            Node(
+                desc="Photo prompt: Sunday",
+                center=(448, 584),
+                bounds=(132, 555, 765, 614),
+            ),
+            Node(
+                desc="Sofia's photo",
+                center=(540, 1142),
+                bounds=(60, 662, 1020, 1622),
+            ),
+            Node(
+                desc="Like photo prompt",
+                center=(918, 1520),
+                bounds=(846, 1448, 990, 1592),
+                clickable=True,
+            ),
+            Node(
+                desc="Prompt: Next",
+                center=(540, 1800),
+                bounds=(60, 1682, 1020, 2184),
+            ),
+            Node(
+                desc="Like prompt",
+                center=(918, 2099),
+                bounds=(846, 2027, 990, 2171),
+                clickable=True,
+            ),
+        ]
+        prompt = Prompt(
+            kind="photo",
+            topic="Sunday",
+            anchor="Photo prompt: Sunday",
+        )
+        selected = states.find_card_like_control(nodes, prompt)
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected.center, (918, 1520))
+
     def test_captured_composer_fixture_is_recognized(self):
         self.assertEqual(
             states.classify_screen(composer_nodes()), states.LIKE_COMPOSER
@@ -104,12 +234,12 @@ class ClassifyScreenTests(unittest.TestCase):
     def test_send_confirmation_requires_captured_labels(self):
         self.assertEqual(
             states.classify_screen([composer_nodes(send_label="Send Like")[2]]),
-            states.UNKNOWN_SCREEN,
+            states.LIKE_COMPOSER,
         )
 
-    def test_unmatched_composer_like_screen_is_unknown(self):
+    def test_composer_send_control_without_input_label_is_still_composer(self):
         nodes = [n for n in composer_nodes() if n.desc != "Edit comment"]
-        self.assertEqual(states.classify_screen(nodes), states.UNKNOWN_SCREEN)
+        self.assertEqual(states.classify_screen(nodes), states.LIKE_COMPOSER)
 
     def test_vitals_only_mid_scroll_screen_is_discover_profile(self):
         nodes = scroll_snapshot(

@@ -283,6 +283,19 @@ class TopResetTests(unittest.TestCase):
         bottom = scroll_snapshot([], name="Sofia", include_name=False)
         return [top, middle, bottom]
 
+    def test_quick_top_reset_constants_are_fast_safe_downward_swipes(self):
+        start = runner.SCROLL_TOP_QUICK_START
+        end = runner.SCROLL_TOP_QUICK_END
+        self.assertLess(
+            runner.SCROLL_TOP_QUICK_DURATION_MS, runner.SCROLL_DURATION_MS
+        )
+        self.assertGreater(runner.SCROLL_TOP_QUICK_DURATION_MS, 0)
+        self.assertEqual(start[0], end[0])
+        self.assertEqual(start[0], runner.SCROLL_START[0])
+        self.assertGreaterEqual(start[1], 700)
+        self.assertLessEqual(end[1], 1700)
+        self.assertGreaterEqual(end[1] - start[1], 900)
+
     def test_scroll_to_top_reaches_stable_top_from_bottom(self):
         snapshots = self.snapshots()
         driver = SequenceDriver(snapshots, start_index=2)
@@ -297,6 +310,60 @@ class TopResetTests(unittest.TestCase):
         self.assertEqual(driver.scroll_calls, 3)
         self.assertTrue(
             all(start[1] < end[1] for start, end, _ in driver.swipes)
+        )
+        self.assertTrue(
+            all(
+                duration_ms == runner.SCROLL_TOP_QUICK_DURATION_MS
+                for _, _, duration_ms in driver.swipes
+            )
+        )
+        self.assertEqual(driver.input_calls, 0)
+
+    def test_quick_fling_top_reset_uses_fewer_gestures_and_dumps(self):
+        class QuickFlingDriver(SequenceDriver):
+            def _swipe(self, driver, start, end, duration_ms):
+                if start[1] > end[1]:
+                    self.index = min(self.index + 1, len(self.snapshots) - 1)
+                elif duration_ms == runner.SCROLL_TOP_QUICK_DURATION_MS:
+                    self.index = max(self.index - 2, 0)
+                else:
+                    self.index = max(self.index - 1, 0)
+                self.nodes = list(self.snapshots[self.index])
+
+        snapshots = self.snapshots()
+        quick_driver = QuickFlingDriver(snapshots, start_index=2)
+        quick_result = runner.scroll_to_top(
+            quick_driver,
+            make_config(settle_delay_sec=0.0),
+            nodes=snapshots[2],
+        )
+        incremental_driver = SequenceDriver(snapshots, start_index=2)
+        incremental_result = runner.scroll_to_top(
+            incremental_driver,
+            make_config(settle_delay_sec=0.0),
+            nodes=snapshots[2],
+        )
+
+        self.assertTrue(quick_result.reached_top)
+        self.assertEqual(quick_result.nodes, snapshots[0])
+        self.assertEqual(quick_result.scrolls, 2)
+        self.assertEqual(quick_driver.dump_calls, 2)
+        self.assertLess(quick_result.scrolls, incremental_result.scrolls)
+        self.assertLess(quick_driver.dump_calls, incremental_driver.dump_calls)
+        self.assertEqual(quick_driver.input_calls, 0)
+
+    def test_scroll_to_top_confirms_when_already_at_top(self):
+        snapshots = self.snapshots()
+        driver = SequenceDriver(snapshots, start_index=0)
+        result = runner.scroll_to_top(
+            driver, make_config(settle_delay_sec=0.0)
+        )
+        self.assertTrue(result.reached_top)
+        self.assertEqual(result.nodes, snapshots[0])
+        self.assertEqual(result.scrolls, 1)
+        self.assertEqual(driver.scroll_calls, 1)
+        self.assertEqual(
+            driver.swipes[0][2], runner.SCROLL_TOP_QUICK_DURATION_MS
         )
         self.assertEqual(driver.input_calls, 0)
 
@@ -332,6 +399,9 @@ class TopResetTests(unittest.TestCase):
         self.assertFalse(result.complete)
         self.assertEqual(result.scrolls, 1)
         self.assertEqual(driver.scroll_calls, 1)
+        self.assertEqual(
+            driver.swipes[0][2], runner.SCROLL_TOP_QUICK_DURATION_MS
+        )
         self.assertEqual(driver.input_calls, 0)
 
     def test_top_reset_that_never_stabilizes_reports_failure(self):
@@ -363,6 +433,10 @@ class TopResetTests(unittest.TestCase):
         )
         self.assertFalse(result.top_reached)
         self.assertFalse(result.complete)
+        self.assertEqual(
+            {duration_ms for _, _, duration_ms in driver.swipes},
+            {runner.SCROLL_TOP_QUICK_DURATION_MS},
+        )
         self.assertEqual(driver.input_calls, 0)
 
 

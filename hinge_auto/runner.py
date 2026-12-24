@@ -9,14 +9,16 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from hinge_auto import (
     audit_log,
     location as location_mod,
     openers as openers_mod,
     profile as profile_mod,
+    progress as progress_mod,
     ranker as ranker_mod,
+    result_cache,
     states,
     ui,
 )
@@ -29,6 +31,12 @@ SCROLL_END = (540, 700)
 SCROLL_DURATION_MS = 300
 SCROLL_TOP_START = (540, 700)
 SCROLL_TOP_END = (540, 1700)
+# Fast fling-style top reset in the same central-safe zone; the short swipe
+# duration gives each gesture more travel so fewer dump/classify cycles are
+# needed to reach and confirm the top.
+SCROLL_TOP_QUICK_START = SCROLL_TOP_START
+SCROLL_TOP_QUICK_END = SCROLL_TOP_END
+SCROLL_TOP_QUICK_DURATION_MS = 100
 HORIZONTAL_SCROLL_DURATION_MS = 300
 DEFAULT_MAX_HORIZONTAL_SCROLLS = 16
 
@@ -282,6 +290,37 @@ def _stable_signature(nodes: Sequence[ui.Node]) -> list[str]:
     return [token.label for token in profile_mod.extract_stable_tokens(nodes)]
 
 
+def _quick_scroll_to_top_steps(
+    driver: Any,
+    config: Config,
+    *,
+    start_nodes: Sequence[ui.Node],
+    max_attempts: int,
+    sleep: Callable[[float], None],
+) -> Iterator[tuple[list[ui.Node], str, bool]]:
+    """Yield nodes, screen state, and top-stability after each quick swipe."""
+    previous = _stable_signature(start_nodes)
+    for _ in range(max_attempts):
+        driver.swipe(
+            SCROLL_TOP_QUICK_START,
+            SCROLL_TOP_QUICK_END,
+            SCROLL_TOP_QUICK_DURATION_MS,
+        )
+        if config.settle_delay_sec > 0:
+            sleep(config.settle_delay_sec)
+        next_nodes = list(driver.dump())
+        next_state = states.classify_screen(next_nodes, config.limit_markers)
+        if next_state != states.DISCOVER_PROFILE:
+            yield next_nodes, next_state, False
+            return
+        next_signature = _stable_signature(next_nodes)
+        stable = next_signature == previous
+        yield next_nodes, next_state, stable
+        if stable:
+            return
+        previous = next_signature
+
+
 def scroll_to_top(
     driver: Any,
     config: Config,
@@ -289,29 +328,27 @@ def scroll_to_top(
     nodes: Sequence[ui.Node] | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> ScrollTopResult:
-    """Scroll down-gesture to the profile top until content stabilizes."""
+    """Quick-swipe to the profile top until content stabilizes."""
     current = list(nodes) if nodes is not None else list(driver.dump())
     state = states.classify_screen(current, config.limit_markers)
     if state != states.DISCOVER_PROFILE:
         return ScrollTopResult(current, state, 0, False)
 
     max_attempts = max(config.max_scrolls, 12)
-    previous = _stable_signature(current)
     scrolls = 0
-    for _ in range(max_attempts):
-        driver.swipe(SCROLL_TOP_START, SCROLL_TOP_END, SCROLL_DURATION_MS)
+    for next_nodes, next_state, stable in _quick_scroll_to_top_steps(
+        driver,
+        config,
+        start_nodes=current,
+        max_attempts=max_attempts,
+        sleep=sleep,
+    ):
         scrolls += 1
-        if config.settle_delay_sec > 0:
-            sleep(config.settle_delay_sec)
-        next_nodes = list(driver.dump())
-        next_state = states.classify_screen(next_nodes, config.limit_markers)
         if next_state != states.DISCOVER_PROFILE:
             return ScrollTopResult(next_nodes, next_state, scrolls, False)
-        next_signature = _stable_signature(next_nodes)
-        if next_signature == previous:
-            return ScrollTopResult(next_nodes, next_state, scrolls, True)
         current = next_nodes
-        previous = next_signature
+        if stable:
+            return ScrollTopResult(next_nodes, next_state, scrolls, True)
     return ScrollTopResult(current, state, scrolls, False)
 
 
@@ -629,10 +666,13 @@ def default_qualifier(config: Config) -> location_mod.ProfileQualifier:
 
 def default_ranker(config: Config) -> Any:
     """Create the production ranker backed by the local OpenCode service."""
-    return ranker_mod.ProfileRanker(
-        ranker_mod.OpenCodeClient(),
-        model=config.ranker_model,
-        timeout_sec=config.ranker_timeout_sec,
+    return result_cache.CachedRanker(
+        ranker_mod.ProfileRanker(
+            ranker_mod.OpenCodeClient(),
+            model=config.ranker_model,
+            timeout_sec=config.ranker_timeout_sec,
+        ),
+        result_cache.ModelResultCache(config.artifacts_dir),
     )
 
 
@@ -700,6 +740,31 @@ def _format_location_lines(report: Any) -> list[str]:
         f"Location evidence: {evidence}",
         f"Location reason: {report.reason or '(none)'}",
     ]
+
+
+def _format_selected_prompt(
+    prompt: profile_mod.Prompt, photo_description: str = ""
+) -> str:
+    base = f"[{prompt.kind}] {prompt.topic}"
+    if prompt.kind == "photo":
+        if photo_description:
+            base += f" | photo: {photo_description}"
+    elif prompt.kind == "option" and prompt.options:
+        base += f" | options: {'; '.join(prompt.options)}"
+    elif prompt.answer:
+        base += f" | answer: {prompt.answer}"
+    return base
+
+
+def _format_qualification_log(
+    result: location_mod.QualificationResult,
+) -> str:
+    cues = "; ".join(result.cue_texts) or "(none)"
+    evidence = "; ".join(result.evidence) or "(none)"
+    return (
+        f"source={result.source} | verdict={result.verdict} | cues={cues} "
+        f"| evidence={evidence} | reason={result.reason}"
+    )
 
 
 @dataclass
@@ -847,23 +912,38 @@ def dry_run(
     nodes: Sequence[ui.Node] | None = None,
     ranker: Any | None = None,
     qualifier: Any | None = None,
+    progress: progress_mod.ProgressLog | None = None,
 ) -> DryRunReport:
     """Extract the full profile read-only, rank qualified profiles, and report."""
     active_ranker = ranker if ranker is not None else default_ranker(config)
     active_qualifier = (
         qualifier if qualifier is not None else default_qualifier(config)
     )
+    run_started = time.monotonic()
+    if progress is not None:
+        progress.log("Dry run: extracting current profile (read-only, scroll only)…")
     extraction = extract_full_profile(
         driver, config, nodes=nodes, capture_photos=True, ensure_top=True
     )
+    extract_elapsed = time.monotonic() - run_started
     try:
         if extraction.screen_state != states.DISCOVER_PROFILE:
+            if progress is not None:
+                progress.log(
+                    f"Dry run: extraction stopped on screen={extraction.screen_state} "
+                    f"| scrolls={extraction.scrolls} ({extract_elapsed:.2f}s)"
+                )
             return DryRunReport(
                 screen_state=extraction.screen_state,
                 complete=extraction.complete,
                 scrolls=extraction.scrolls,
             )
         if not extraction.top_reached:
+            if progress is not None:
+                progress.log(
+                    f"Dry run: profile top not confirmed | scrolls={extraction.scrolls} "
+                    f"({extract_elapsed:.2f}s)"
+                )
             return DryRunReport(
                 screen_state=extraction.screen_state,
                 complete=False,
@@ -871,9 +951,31 @@ def dry_run(
                 stop_reason=STOP_PROFILE_TOP_FAILED,
             )
         profile = extraction.profile
+        profile_label = profile.name or "(unnamed)"
+        if progress is not None:
+            progress.log(
+                f"Profile: {profile_label} | extraction="
+                f"{'complete' if extraction.complete else 'incomplete'} "
+                f"| scrolls={extraction.scrolls} | prompts={len(profile.prompts)} "
+                f"| vitals: {progress_mod.format_vitals(profile.vitals)} "
+                f"({extract_elapsed:.2f}s)"
+            )
+            progress.log(
+                f"Profile prompts: {progress_mod.format_prompts(profile.prompts)}"
+            )
+        q_started = time.monotonic()
+        if progress is not None:
+            progress.log(
+                f"Profile {profile_label}: checking Campania residence qualification…"
+            )
         try:
             qualification = active_qualifier.qualify(profile)
         except Exception:
+            if progress is not None:
+                progress.log(
+                    f"Profile {profile_label}: qualification failed "
+                    f"({time.monotonic() - q_started:.2f}s)"
+                )
             return DryRunReport(
                 profile_name=profile.name,
                 qualified=False,
@@ -884,6 +986,13 @@ def dry_run(
                 complete=extraction.complete,
                 scrolls=extraction.scrolls,
                 stop_reason=STOP_QUALIFICATION_FAILED,
+            )
+        if progress is not None:
+            progress.log(
+                f"Profile {profile_label}: "
+                f"{'qualified' if qualification.qualified else 'not qualified'} | "
+                f"{_format_qualification_log(qualification)} "
+                f"({time.monotonic() - q_started:.2f}s)"
             )
         fields = _qualification_fields(qualification)
         if not qualification.qualified:
@@ -896,6 +1005,12 @@ def dry_run(
                 complete=extraction.complete,
                 scrolls=extraction.scrolls,
             )
+        r_started = time.monotonic()
+        if progress is not None:
+            progress.log(
+                f"Profile {profile_label}: ranking prompts with "
+                f"{config.ranker_model}…"
+            )
         try:
             ranked = rank_profile_selection(
                 profile,
@@ -904,6 +1019,11 @@ def dry_run(
                 extraction.photo_screenshots,
             )
         except ranker_mod.RankingError:
+            if progress is not None:
+                progress.log(
+                    f"Profile {profile_label}: ranking failed "
+                    f"({time.monotonic() - r_started:.2f}s)"
+                )
             return DryRunReport(
                 profile_name=profile.name,
                 qualified=True,
@@ -919,9 +1039,28 @@ def dry_run(
                 profile_name=profile.name,
                 qualified=False,
                 **fields,
+                opener=None,
                 screen_state=extraction.screen_state,
                 complete=extraction.complete,
                 scrolls=extraction.scrolls,
+            )
+        photo_description = (
+            ranked.result.photo_description
+            if ranked.prompt.kind == "photo"
+            else ""
+        )
+        if progress is not None:
+            progress.log(
+                f"Profile {profile_label}: selected "
+                f"{_format_selected_prompt(ranked.prompt, photo_description)} | "
+                f"reason={ranked.result.reason} "
+                f"({time.monotonic() - r_started:.2f}s)"
+            )
+        o_started = time.monotonic()
+        if progress is not None:
+            progress.log(
+                f"Profile {profile_label}: generating opener with "
+                f"{config.ranker_model}…"
             )
         try:
             selected_opener = active_ranker.write_opener(
@@ -942,6 +1081,11 @@ def dry_run(
                 ),
             )
         except Exception:
+            if progress is not None:
+                progress.log(
+                    f"Profile {profile_label}: opener generation failed "
+                    f"({time.monotonic() - o_started:.2f}s)"
+                )
             return DryRunReport(
                 profile_name=profile.name,
                 qualified=True,
@@ -953,6 +1097,14 @@ def dry_run(
                 stop_reason=STOP_OPENER_GENERATION_FAILED,
                 selected_prompt_kind=ranked.prompt.kind,
                 selected_prompt_topic=ranked.prompt.topic,
+            )
+        if progress is not None:
+            progress.log(
+                f"Profile {profile_label}: opener "
+                f"({time.monotonic() - o_started:.2f}s): {selected_opener}"
+            )
+            progress.log(
+                f"Dry run finished in {time.monotonic() - run_started:.2f}s"
             )
         return DryRunReport(
             profile_name=profile.name,
@@ -975,12 +1127,22 @@ def inspect_profile(
     *,
     nodes: Sequence[ui.Node] | None = None,
     qualifier: Any | None = None,
+    progress: progress_mod.ProgressLog | None = None,
 ) -> InspectReport:
     """Read-only scroll extraction with prompt/vitals/screenshot reporting."""
+    run_started = time.monotonic()
+    if progress is not None:
+        progress.log("Inspect: extracting current profile (read-only, scroll only)…")
     extraction = extract_full_profile(
         driver, config, nodes=nodes, capture_photos=True, ensure_top=True
     )
+    extract_elapsed = time.monotonic() - run_started
     if extraction.screen_state != states.DISCOVER_PROFILE:
+        if progress is not None:
+            progress.log(
+                f"Inspect: extraction stopped on screen={extraction.screen_state} "
+                f"| scrolls={extraction.scrolls} ({extract_elapsed:.2f}s)"
+            )
         return InspectReport(
             screen_state=extraction.screen_state,
             complete=extraction.complete,
@@ -988,6 +1150,11 @@ def inspect_profile(
             capture_dir=extraction.capture_dir,
         )
     if not extraction.top_reached:
+        if progress is not None:
+            progress.log(
+                f"Inspect: profile top not confirmed | scrolls={extraction.scrolls} "
+                f"({extract_elapsed:.2f}s)"
+            )
         return InspectReport(
             screen_state=extraction.screen_state,
             complete=False,
@@ -996,12 +1163,34 @@ def inspect_profile(
             stop_reason=STOP_PROFILE_TOP_FAILED,
         )
     profile = extraction.profile
+    profile_label = profile.name or "(unnamed)"
+    if progress is not None:
+        progress.log(
+            f"Profile: {profile_label} | extraction="
+            f"{'complete' if extraction.complete else 'incomplete'} "
+            f"| scrolls={extraction.scrolls} | prompts={len(profile.prompts)} "
+            f"| vitals: {progress_mod.format_vitals(profile.vitals)} "
+            f"({extract_elapsed:.2f}s)"
+        )
+        progress.log(
+            f"Profile prompts: {progress_mod.format_prompts(profile.prompts)}"
+        )
     active_qualifier = (
         qualifier if qualifier is not None else default_qualifier(config)
     )
+    q_started = time.monotonic()
+    if progress is not None:
+        progress.log(
+            f"Profile {profile_label}: checking Campania residence qualification…"
+        )
     try:
         qualification = active_qualifier.qualify(profile)
     except Exception:
+        if progress is not None:
+            progress.log(
+                f"Profile {profile_label}: qualification failed "
+                f"({time.monotonic() - q_started:.2f}s)"
+            )
         return InspectReport(
             screen_state=extraction.screen_state,
             profile_name=profile.name,
@@ -1014,6 +1203,16 @@ def inspect_profile(
             scrolls=extraction.scrolls,
             capture_dir=extraction.capture_dir,
             stop_reason=STOP_QUALIFICATION_FAILED,
+        )
+    if progress is not None:
+        progress.log(
+            f"Profile {profile_label}: "
+            f"{'qualified' if qualification.qualified else 'not qualified'} | "
+            f"{_format_qualification_log(qualification)} "
+            f"({time.monotonic() - q_started:.2f}s)"
+        )
+        progress.log(
+            f"Inspect finished in {time.monotonic() - run_started:.2f}s"
         )
     return InspectReport(
         screen_state=extraction.screen_state,
@@ -1067,8 +1266,13 @@ class Runner:
         ranker: Any | None = None,
         qualifier: Any | None = None,
         audit_writer: audit_log.AuditWriter | None = None,
+        progress: progress_mod.ProgressLog | None = None,
     ) -> None:
-        self.driver = driver
+        self._progress = progress
+        self._driver_stats = (
+            progress_mod.CountingDriver(driver) if progress is not None else None
+        )
+        self.driver = self._driver_stats if self._driver_stats is not None else driver
         self.config = config
         self.max_likes = config.max_likes if max_likes is None else max_likes
         if self.max_likes < 0:
@@ -1084,6 +1288,18 @@ class Runner:
             if audit_writer is not None
             else audit_log.AuditLogWriter(config.artifacts_dir)
         )
+
+    def _log(self, message: str) -> None:
+        if self._progress is not None:
+            self._progress.log(message)
+
+    def _elapsed(self, started: float) -> float:
+        return self._clock() - started
+
+    def _driver_counts(self) -> str:
+        if self._driver_stats is None:
+            return ""
+        return self._driver_stats.format_counts()
 
     def _settle(self) -> None:
         if self.config.settle_delay_sec > 0:
@@ -1115,9 +1331,15 @@ class Runner:
         profile_record: audit_log.ProfileAuditRecord | None = None,
     ) -> RunResult:
         result.stop_reason = reason
+        self._log(
+            f"Stop condition: {reason} | profiles_seen={result.profiles_seen} "
+            f"qualified={result.qualified} skipped={result.skipped} "
+            f"likes_sent={result.likes_sent}"
+        )
         path = self._screenshot_path(reason)
         self.driver.screenshot(path)
         result.screenshot_path = str(path)
+        self._log(f"Saved stop screenshot: {path}")
         self._write_profile(profile_record, reason)
         self._audit_write(
             audit_log.build_run_record(
@@ -1197,27 +1419,25 @@ class Runner:
                 for token in profile_mod.extract_stable_tokens(nodes)
             ]
 
-        previous = signature(current)
-        # Scroll back to the top of the profile first.
-        for _ in range(self.config.max_scrolls):
-            state = states.classify_screen(current, self.config.limit_markers)
-            if state != states.DISCOVER_PROFILE:
-                return None, current, state
-            self.driver.swipe(
-                SCROLL_TOP_START, SCROLL_TOP_END, SCROLL_DURATION_MS
-            )
-            self._settle()
-            current = list(self.driver.dump())
-            state = states.classify_screen(current, self.config.limit_markers)
-            if state != states.DISCOVER_PROFILE:
-                return None, current, state
+        # Scroll back to the top of the profile first with quick swipes.
+        state = states.classify_screen(current, self.config.limit_markers)
+        if state != states.DISCOVER_PROFILE:
+            return None, current, state
+        for next_nodes, next_state, stable in _quick_scroll_to_top_steps(
+            self.driver,
+            self.config,
+            start_nodes=current,
+            max_attempts=self.config.max_scrolls,
+            sleep=self._sleep,
+        ):
+            current = next_nodes
+            if next_state != states.DISCOVER_PROFILE:
+                return None, current, next_state
             control = states.find_card_like_control(current, prompt)
             if control is not None:
                 return control, current, states.DISCOVER_PROFILE
-            next_signature = signature(current)
-            if next_signature == previous:
+            if stable:
                 break
-            previous = next_signature
 
         # Then scan downward until the selected card and its control appear.
         empty_scrolls = 0
@@ -1246,8 +1466,28 @@ class Runner:
         return None, current, states.DISCOVER_PROFILE
 
     def run(self) -> RunResult:
+        started = self._clock()
+        self._log(
+            f"Live run started | max_likes={self.max_likes} "
+            f"| qualifier={self.config.qualification.model} "
+            f"| ranker={self.config.ranker_model}"
+        )
         try:
-            return self._run()
+            result = self._run()
+        except Exception:
+            self._log(f"Run aborted after {self._elapsed(started):.2f}s")
+            raise
+        else:
+            counts = self._driver_counts()
+            suffix = f" | actions: {counts}" if counts else ""
+            self._log(
+                f"Run finished in {self._elapsed(started):.2f}s | "
+                f"profiles_seen={result.profiles_seen} "
+                f"qualified={result.qualified} skipped={result.skipped} "
+                f"likes_sent={result.likes_sent} "
+                f"stop_reason={result.stop_reason}{suffix}"
+            )
+            return result
         finally:
             try:
                 self.audit_writer.close()
@@ -1271,6 +1511,12 @@ class Runner:
             if state != states.DISCOVER_PROFILE:
                 return self._stop(result, STOP_UNKNOWN_SCREEN)
 
+            profile_number = result.profiles_seen + 1
+            self._log(
+                f"Profile #{profile_number}: extracting full profile "
+                "(scroll-to-top + scroll scan)…"
+            )
+            extraction_started = self._clock()
             extraction = extract_full_profile(
                 driver=self.driver,
                 config=self.config,
@@ -1279,8 +1525,15 @@ class Runner:
                 ensure_top=True,
                 sleep=self._sleep,
             )
+            extraction_elapsed = self._elapsed(extraction_started)
             try:
                 if extraction.screen_state != states.DISCOVER_PROFILE:
+                    self._log(
+                        f"Profile #{profile_number}: extraction stopped on "
+                        f"screen={extraction.screen_state} | "
+                        f"scrolls={extraction.scrolls} "
+                        f"({extraction_elapsed:.2f}s)"
+                    )
                     profile_record = audit_log.build_profile_record(
                         sequence=result.profiles_seen + 1,
                         profile=extraction.profile,
@@ -1295,6 +1548,11 @@ class Runner:
                         result, STOP_UNKNOWN_SCREEN, profile_record
                     )
                 if not extraction.top_reached:
+                    self._log(
+                        f"Profile #{profile_number}: top not confirmed | "
+                        f"scrolls={extraction.scrolls} "
+                        f"({extraction_elapsed:.2f}s)"
+                    )
                     profile_record = audit_log.build_profile_record(
                         sequence=result.profiles_seen + 1,
                         profile=extraction.profile,
@@ -1307,6 +1565,19 @@ class Runner:
 
                 result.profiles_seen += 1
                 profile = extraction.profile
+                profile_label = profile.name or "(unnamed)"
+                self._log(
+                    f"Profile #{profile_number} {profile_label}: extraction="
+                    f"{'complete' if extraction.complete else 'incomplete'} "
+                    f"| scrolls={extraction.scrolls} "
+                    f"| prompts={len(profile.prompts)} "
+                    f"| vitals: {progress_mod.format_vitals(profile.vitals)} "
+                    f"({extraction_elapsed:.2f}s)"
+                )
+                self._log(
+                    f"Profile #{profile_number} prompts: "
+                    f"{progress_mod.format_prompts(profile.prompts)}"
+                )
                 profile_record = audit_log.build_profile_record(
                     sequence=result.profiles_seen,
                     profile=profile,
@@ -1315,12 +1586,28 @@ class Runner:
                 )
                 top_nodes = extraction.start_nodes or list(nodes)
                 top_profile = states.extract_profile(top_nodes)
+                qualification_started = self._clock()
+                self._log(
+                    f"Profile #{profile_number} {profile_label}: checking "
+                    "Campania residence qualification…"
+                )
                 try:
                     qualification = self.qualifier.qualify(profile)
                 except Exception:
+                    self._log(
+                        f"Profile #{profile_number} {profile_label}: "
+                        f"qualification failed "
+                        f"({self._elapsed(qualification_started):.2f}s)"
+                    )
                     return self._stop(
                         result, STOP_QUALIFICATION_FAILED, profile_record
                     )
+                self._log(
+                    f"Profile #{profile_number} {profile_label}: "
+                    f"{'qualified' if qualification.qualified else 'not qualified'} "
+                    f"| {_format_qualification_log(qualification)} "
+                    f"({self._elapsed(qualification_started):.2f}s)"
+                )
                 profile_record.set_qualification(qualification)
 
                 if not qualification.qualified:
@@ -1336,6 +1623,11 @@ class Runner:
                         return self._stop(
                             result, STOP_UNKNOWN_SCREEN, profile_record
                         )
+                    skip_started = self._clock()
+                    self._log(
+                        f"Profile #{profile_number} {profile_label}: skipping "
+                        "(not qualified)…"
+                    )
                     before_key = top_profile.identity()
                     self.driver.tap(skip_node)
                     self._settle()
@@ -1343,17 +1635,31 @@ class Runner:
                         before_key
                     )
                     if outcome == "timeout":
+                        self._log(
+                            f"Profile #{profile_number} {profile_label}: skip not "
+                            f"confirmed (state={last_state}) "
+                            f"({self._elapsed(skip_started):.2f}s)"
+                        )
                         reason = (
                             STOP_UNKNOWN_SCREEN
                             if last_state == states.UNKNOWN_SCREEN
                             else STOP_SKIP_UNCONFIRMED
                         )
                         return self._stop(result, reason, profile_record)
+                    self._log(
+                        f"Profile #{profile_number} {profile_label}: skip confirmed "
+                        f"({self._elapsed(skip_started):.2f}s)"
+                    )
                     self._write_profile(profile_record, "skipped")
                     pending_nodes = next_nodes
                     continue
 
                 result.qualified += 1
+                ranking_started = self._clock()
+                self._log(
+                    f"Profile #{profile_number} {profile_label}: ranking prompts "
+                    f"with {self.config.ranker_model}…"
+                )
                 try:
                     ranked = rank_profile_selection(
                         profile,
@@ -1362,21 +1668,53 @@ class Runner:
                         extraction.photo_screenshots,
                     )
                 except ranker_mod.RankingError:
+                    self._log(
+                        f"Profile #{profile_number} {profile_label}: ranking failed "
+                        f"({self._elapsed(ranking_started):.2f}s)"
+                    )
                     return self._stop(
                         result, STOP_RANKING_FAILED, profile_record
                     )
                 if ranked is None:
+                    self._log(
+                        f"Profile #{profile_number} {profile_label}: ranking "
+                        f"returned no selection "
+                        f"({self._elapsed(ranking_started):.2f}s)"
+                    )
                     return self._stop(
                         result, STOP_RANKING_FAILED, profile_record
                     )
                 selected_profile = ranked.profile
                 chosen_prompt = ranked.prompt
-                profile_record.set_ranking(
-                    ranked.result,
-                    ranker_mod.build_candidates(
-                        profile, extraction.photo_screenshots
-                    ),
+                photo_description = (
+                    ranked.result.photo_description
+                    if chosen_prompt.kind == "photo"
+                    else ""
                 )
+                candidates = ranker_mod.build_candidates(
+                    profile, extraction.photo_screenshots
+                )
+                candidate_by_id = {candidate.id: candidate for candidate in candidates}
+                order_text = " > ".join(
+                    (
+                        f"{cid}:[{candidate_by_id[cid].kind}] "
+                        f"{candidate_by_id[cid].topic}"
+                        if cid in candidate_by_id
+                        else cid
+                    )
+                    for cid in ranked.result.order
+                )
+                self._log(
+                    f"Profile #{profile_number} {profile_label}: selected "
+                    f"{_format_selected_prompt(chosen_prompt, photo_description)} "
+                    f"| reason={ranked.result.reason} "
+                    f"({self._elapsed(ranking_started):.2f}s)"
+                )
+                if order_text:
+                    self._log(
+                        f"Profile #{profile_number} ranking order: {order_text}"
+                    )
+                profile_record.set_ranking(ranked.result, candidates)
                 profile_record.set_selected_prompt(
                     chosen_prompt,
                     (
@@ -1384,6 +1722,11 @@ class Runner:
                         if chosen_prompt.kind == "photo"
                         else ""
                     ),
+                )
+                opener_started = self._clock()
+                self._log(
+                    f"Profile #{profile_number} {profile_label}: generating opener "
+                    f"with {self.config.ranker_model}…"
                 )
                 try:
                     opener_text = self.ranker.write_opener(
@@ -1404,15 +1747,34 @@ class Runner:
                         ),
                     )
                 except Exception:
+                    self._log(
+                        f"Profile #{profile_number} {profile_label}: opener "
+                        f"generation failed "
+                        f"({self._elapsed(opener_started):.2f}s)"
+                    )
                     return self._stop(
                         result, STOP_OPENER_GENERATION_FAILED, profile_record
                     )
+                self._log(
+                    f"Profile #{profile_number} {profile_label}: opener "
+                    f"({self._elapsed(opener_started):.2f}s): {opener_text}"
+                )
                 profile_record.opener = opener_text
 
+                like_flow_started = self._clock()
+                self._log(
+                    f"Profile #{profile_number} {profile_label}: opening like for "
+                    f"{chosen_prompt.like_label}…"
+                )
                 like_node, _, target_state = self._locate_like_target(
                     chosen_prompt, extraction.nodes
                 )
                 if like_node is None:
+                    self._log(
+                        f"Profile #{profile_number} {profile_label}: like target "
+                        f"not found (state={target_state}) "
+                        f"({self._elapsed(like_flow_started):.2f}s)"
+                    )
                     if target_state == states.LIMIT_PROMPT:
                         return self._stop(
                             result, STOP_LIMIT_REACHED, profile_record
@@ -1423,6 +1785,7 @@ class Runner:
                 self.driver.tap(like_node)
                 self._settle()
 
+                composer_started = self._clock()
                 composer_state, composer_nodes = self._wait_for_screen(
                     {states.LIKE_COMPOSER}
                 )
@@ -1431,24 +1794,50 @@ class Runner:
                         result, STOP_LIMIT_REACHED, profile_record
                     )
                 if composer_state != states.LIKE_COMPOSER:
+                    self._log(
+                        f"Profile #{profile_number} {profile_label}: composer did "
+                        f"not open (state={composer_state}) "
+                        f"({self._elapsed(composer_started):.2f}s)"
+                    )
                     reason = (
                         STOP_UNKNOWN_SCREEN
                         if composer_state == states.UNKNOWN_SCREEN
                         else STOP_LIKE_FLOW_FAILED
                     )
                     return self._stop(result, reason, profile_record)
+                self._log(
+                    f"Profile #{profile_number} {profile_label}: composer opened "
+                    f"({self._elapsed(composer_started):.2f}s)"
+                )
 
                 input_node = states.find_label(
                     composer_nodes, states.COMPOSER_INPUT_PATTERNS
                 )
                 if input_node is None:
+                    self._log(
+                        f"Profile #{profile_number} {profile_label}: composer "
+                        "input field not found"
+                    )
                     return self._stop(
                         result, STOP_LIKE_FLOW_FAILED, profile_record
                     )
                 self.driver.tap(input_node)
                 self._settle()
+                self._log(
+                    f"Profile #{profile_number} {profile_label}: typing opener "
+                    f"({len(opener_text)} chars)…"
+                )
                 self.driver.type_text(opener_text)
                 self._settle()
+                hide_keyboard = getattr(
+                    self.driver, "hide_soft_keyboard", None
+                )
+                if callable(hide_keyboard) and hide_keyboard():
+                    self._log(
+                        f"Profile #{profile_number} {profile_label}: "
+                        "dismissed soft keyboard before Send"
+                    )
+                    self._settle()
 
                 after_type_nodes = self.driver.dump()
                 after_type_state = states.classify_screen(
@@ -1463,21 +1852,37 @@ class Runner:
                         result, STOP_UNKNOWN_SCREEN, profile_record
                     )
                 if after_type_state != states.LIKE_COMPOSER:
+                    self._log(
+                        f"Profile #{profile_number} {profile_label}: composer "
+                        f"changed after typing (state={after_type_state})"
+                    )
                     return self._stop(
                         result, STOP_LIKE_FLOW_FAILED, profile_record
                     )
 
                 send_node = states.find_label(after_type_nodes, states.SEND_PATTERNS)
                 if send_node is None:
+                    self._log(
+                        f"Profile #{profile_number} {profile_label}: send control "
+                        "not found after typing"
+                    )
                     return self._stop(
                         result, STOP_LIKE_FLOW_FAILED, profile_record
                     )
 
+                send_started = self._clock()
+                self._log(
+                    f"Profile #{profile_number} {profile_label}: submitting like…"
+                )
                 before_key = top_profile.identity()
                 self.driver.tap(send_node)
                 self._settle()
                 outcome, _, post_nodes = self._wait_for_send_result(before_key)
                 if outcome == "confirmation":
+                    self._log(
+                        f"Profile #{profile_number} {profile_label}: send "
+                        "confirmation upsell shown; confirming Send Like anyway…"
+                    )
                     confirm_node = states.find_label(
                         post_nodes, states.CONFIRM_SEND_PATTERNS
                     )
@@ -1499,12 +1904,37 @@ class Runner:
                         result, STOP_LIMIT_REACHED, profile_record
                     )
                 if outcome != "new_profile":
+                    self._log(
+                        f"Profile #{profile_number} {profile_label}: send not "
+                        f"confirmed (outcome={outcome}) "
+                        f"({self._elapsed(send_started):.2f}s)"
+                    )
                     return self._stop(
                         result, STOP_UNCONFIRMED_SEND, profile_record
                     )
 
                 result.likes_sent += 1
+                self._log(
+                    f"Profile #{profile_number} {profile_label}: like sent and "
+                    f"new profile confirmed "
+                    f"(send {self._elapsed(send_started):.2f}s, total flow "
+                    f"{self._elapsed(like_flow_started):.2f}s)"
+                )
                 self._write_profile(profile_record, "sent")
+                forget = getattr(self.ranker, "forget", None)
+                if callable(forget):
+                    try:
+                        forget(
+                            selected_profile,
+                            chosen_prompt,
+                            screenshots=extraction.photo_screenshots,
+                            photo_description=photo_description,
+                            inspiration=self.config.openers,
+                            sender=self.config.sender,
+                            ranking_reason=ranked.result.reason,
+                        )
+                    except Exception:
+                        pass
                 pending_nodes = post_nodes
             finally:
                 cleanup_photo_captures(extraction.capture_dir)
@@ -1520,6 +1950,7 @@ def run(
     ranker: Any | None = None,
     qualifier: Any | None = None,
     audit_writer: audit_log.AuditWriter | None = None,
+    progress: progress_mod.ProgressLog | None = None,
 ) -> RunResult:
     return Runner(
         driver,
@@ -1530,4 +1961,5 @@ def run(
         ranker=ranker,
         qualifier=qualifier,
         audit_writer=audit_writer,
+        progress=progress,
     ).run()

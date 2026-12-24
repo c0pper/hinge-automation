@@ -9,7 +9,7 @@ from pathlib import Path
 
 from hinge_auto import location
 from hinge_auto import ranker as ranker_mod
-from hinge_auto import runner, states
+from hinge_auto import result_cache, runner, states
 from tests.fixtures import (
     FakeAuditWriter,
     FakeDriver,
@@ -177,6 +177,7 @@ class RunnerTests(unittest.TestCase):
             ["Opener generato per Sofia: Il mio posto preferito"],
         )
         self.assertEqual(len(driver.taps), 4)
+        self.assertEqual(driver.hidden_keyboards, 1)
         self.assertEqual(len(driver.screenshots), 1)
         self.assertIn("stop-max_likes_reached", result.screenshot_path)
         self.assertEqual(len(fake.opener_calls), 1)
@@ -454,6 +455,34 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(driver.taps[0].center, (900, 1250))
         self.assertNotEqual(driver.taps[0].center[1], 750)
 
+    def test_skips_like_control_under_bottom_nav_and_scrolls_it_safe(self):
+        top = scroll_snapshot(
+            [*text_prompt_nodes("First", "Sono primo.", y=1900)],
+            name="Sofia",
+            like_labels=[("Like prompt", 2220)],
+        )
+        bottom = scroll_snapshot(
+            [*text_prompt_nodes("First", "Sono primo.", y=1350)],
+            name="Sofia",
+            like_labels=[("Like prompt", 1550)],
+        )
+        next_profile = discover_nodes(
+            name="Giulia",
+            topic="La mia domenica",
+            answer="Sono Giulia e cucino.",
+        )
+        driver = ScrollFlowDriver(top, bottom, next_profile)
+        config = make_config(
+            max_likes=1, openers=(opener_example("Ma sei mio padre"),)
+        )
+        fake = FakeRanker(selected_id="p1")
+        result, _ = self.run_with_clock(driver, config, ranker=fake)
+        self.assertEqual(result.stop_reason, runner.STOP_MAX_LIKES_REACHED)
+        self.assertEqual(result.likes_sent, 1)
+        self.assertEqual(driver.taps[0].desc, "Like prompt")
+        self.assertEqual(driver.taps[0].center, (900, 1550))
+        self.assertLess(driver.taps[0].center[1], 2180)
+
     def test_scrolls_to_locate_selected_card_control_at_top(self):
         top = scroll_snapshot(
             [*text_prompt_nodes("First", "Sono primo.", y=650)],
@@ -478,8 +507,15 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result.likes_sent, 1)
         self.assertEqual(driver.typed, ["Opener generato per Sofia: First"])
         self.assertEqual(driver.taps[0].center, (900, 780))
+        top_reset_swipes = [
+            swipe for swipe in driver.swipes if swipe[0][1] < swipe[1][1]
+        ]
+        self.assertTrue(top_reset_swipes)
         self.assertTrue(
-            any(start[1] < end[1] for start, end, _ in driver.swipes)
+            all(
+                duration_ms == runner.SCROLL_TOP_QUICK_DURATION_MS
+                for _, _, duration_ms in top_reset_swipes
+            )
         )
 
     def test_missing_like_control_fails_closed_like_target_not_found(self):
@@ -759,6 +795,10 @@ class RunnerTests(unittest.TestCase):
                         "id": "p1",
                         "kind": "text",
                         "topic": "Il mio posto preferito",
+                        "answer": (
+                            "Sono una persona curiosa e amo cucinare la "
+                            "domenica sera."
+                        ),
                     }
                 ],
                 "reason": "Test ranker selection.",
@@ -1070,6 +1110,271 @@ class RunnerTests(unittest.TestCase):
             "Screenshot: artifacts/stop.png",
         ):
             self.assertIn(expected, summary)
+
+
+class CachedRunIntegrationTests(unittest.TestCase):
+    def run_with_clock(self, driver, config, **kwargs):
+        clock = FakeClock()
+        kwargs.setdefault("ranker", FakeRanker())
+        kwargs.setdefault("qualifier", FakeQualifier())
+        if kwargs.get("audit_writer") is None:
+            kwargs["audit_writer"] = FakeAuditWriter()
+        result = runner.run(
+            driver, config, sleep=clock.sleep, clock=clock, **kwargs
+        )
+        return result, clock
+
+    def cached_ranker(self, inner, config):
+        return result_cache.CachedRanker(
+            inner,
+            result_cache.ModelResultCache(config.artifacts_dir),
+            model=config.ranker_model,
+        )
+
+    def cache_files(self, artifacts_dir: str) -> tuple[list[Path], list[Path]]:
+        root = Path(artifacts_dir) / "model-cache" / "v1"
+        return (
+            list((root / "ranking").glob("*.json")),
+            list((root / "opener").glob("*.json")),
+        )
+
+    def test_default_ranker_uses_artifacts_dir_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            artifacts = Path(tmp) / "artifacts"
+            config = make_config(
+                artifacts_dir=str(artifacts),
+                ranker_model="opencode-go/test-model",
+            )
+            wrapped = runner.default_ranker(config)
+            self.assertIsInstance(wrapped, result_cache.CachedRanker)
+            self.assertIsInstance(wrapped.inner, ranker_mod.ProfileRanker)
+            self.assertEqual(wrapped.model, "opencode-go/test-model")
+            self.assertEqual(
+                wrapped.cache.root,
+                artifacts
+                / "model-cache"
+                / f"v{result_cache.CACHE_SCHEMA_VERSION}",
+            )
+
+    def test_dry_run_then_live_run_reuses_cached_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = make_config(
+                max_likes=1, artifacts_dir=str(Path(tmp) / "artifacts")
+            )
+            inner = FakeRanker()
+            wrapped = self.cached_ranker(inner, config)
+            report = runner.dry_run(
+                FakeDriver(discover_nodes()),
+                config,
+                ranker=wrapped,
+                qualifier=FakeQualifier(),
+            )
+            opener = "Opener generato per Sofia: Il mio posto preferito"
+            self.assertEqual(report.opener, opener)
+            self.assertEqual(len(inner.calls), 1)
+            self.assertEqual(len(inner.opener_calls), 1)
+            next_profile = discover_nodes(
+                name="Giulia",
+                topic="La mia domenica",
+                answer="Sono Giulia e amo la cucina.",
+            )
+            driver = ComposerFlowDriver(discover_nodes(), next_profile)
+            result, _ = self.run_with_clock(driver, config, ranker=wrapped)
+            self.assertEqual(result.stop_reason, runner.STOP_MAX_LIKES_REACHED)
+            self.assertEqual(result.likes_sent, 1)
+            self.assertEqual(driver.typed, [opener])
+            self.assertEqual(len(inner.calls), 1)
+            self.assertEqual(len(inner.opener_calls), 1)
+
+    def test_rerun_after_opener_failure_reuses_cached_ranking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            artifacts = str(Path(tmp) / "artifacts")
+            config = make_config(max_likes=1, artifacts_dir=artifacts)
+            inner = FakeRanker(
+                opener_error=ranker_mod.RankerUnavailable("opener down")
+            )
+            wrapped = self.cached_ranker(inner, config)
+            first_writer = FakeAuditWriter()
+            first, _ = self.run_with_clock(
+                FakeDriver(discover_nodes()),
+                config,
+                ranker=wrapped,
+                audit_writer=first_writer,
+            )
+            self.assertEqual(
+                first.stop_reason, runner.STOP_OPENER_GENERATION_FAILED
+            )
+            self.assertEqual(first.likes_sent, 0)
+            self.assertEqual(len(inner.calls), 1)
+            self.assertEqual(len(inner.opener_calls), 1)
+            first_record = first_writer.records[0]
+            self.assertEqual(
+                first_record["status"], runner.STOP_OPENER_GENERATION_FAILED
+            )
+            self.assertIsNotNone(first_record["ranking"])
+            self.assertIsNotNone(first_record["selected_prompt"])
+            self.assertIsNone(first_record["opener"])
+            ranking_files, opener_files = self.cache_files(artifacts)
+            self.assertEqual(len(ranking_files), 1)
+            self.assertEqual(opener_files, [])
+
+            inner.opener_error = None
+            next_profile = discover_nodes(
+                name="Giulia",
+                topic="La mia domenica",
+                answer="Sono Giulia e amo la cucina.",
+            )
+            writer = FakeAuditWriter()
+            driver = ComposerFlowDriver(discover_nodes(), next_profile)
+            second, _ = self.run_with_clock(
+                driver, config, ranker=wrapped, audit_writer=writer
+            )
+            opener = "Opener generato per Sofia: Il mio posto preferito"
+            self.assertEqual(second.stop_reason, runner.STOP_MAX_LIKES_REACHED)
+            self.assertEqual(second.likes_sent, 1)
+            self.assertEqual(len(inner.calls), 1)
+            self.assertEqual(len(inner.opener_calls), 2)
+            self.assertEqual(driver.typed, [opener])
+            profile_record = writer.records[0]
+            self.assertEqual(profile_record["status"], "sent")
+            self.assertEqual(profile_record["ranking"], first_record["ranking"])
+            self.assertEqual(
+                profile_record["selected_prompt"],
+                first_record["selected_prompt"],
+            )
+            self.assertEqual(profile_record["opener"], opener)
+
+    def test_rerun_after_ranking_failure_calls_model_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            artifacts = str(Path(tmp) / "artifacts")
+            config = make_config(max_likes=1, artifacts_dir=artifacts)
+            inner = FakeRanker(
+                error=ranker_mod.RankerUnavailable("ranking down")
+            )
+            wrapped = self.cached_ranker(inner, config)
+            first_writer = FakeAuditWriter()
+            first, _ = self.run_with_clock(
+                FakeDriver(discover_nodes()),
+                config,
+                ranker=wrapped,
+                audit_writer=first_writer,
+            )
+            self.assertEqual(first.stop_reason, runner.STOP_RANKING_FAILED)
+            self.assertEqual(len(inner.calls), 1)
+            self.assertEqual(inner.opener_calls, [])
+            first_record = first_writer.records[0]
+            self.assertEqual(first_record["status"], runner.STOP_RANKING_FAILED)
+            self.assertIsNone(first_record["ranking"])
+            self.assertIsNone(first_record["selected_prompt"])
+            self.assertIsNone(first_record["opener"])
+            self.assertFalse(
+                (Path(artifacts) / "model-cache").exists()
+            )
+
+            inner.error = None
+            next_profile = discover_nodes(
+                name="Giulia",
+                topic="La mia domenica",
+                answer="Sono Giulia e amo la cucina.",
+            )
+            writer = FakeAuditWriter()
+            driver = ComposerFlowDriver(discover_nodes(), next_profile)
+            second, _ = self.run_with_clock(
+                driver, config, ranker=wrapped, audit_writer=writer
+            )
+            self.assertEqual(second.stop_reason, runner.STOP_MAX_LIKES_REACHED)
+            self.assertEqual(len(inner.calls), 2)
+            self.assertEqual(len(inner.opener_calls), 1)
+            self.assertEqual(
+                driver.typed,
+                ["Opener generato per Sofia: Il mio posto preferito"],
+            )
+            profile_record = writer.records[0]
+            self.assertEqual(profile_record["status"], "sent")
+            self.assertIsNotNone(profile_record["ranking"])
+            self.assertIsNotNone(profile_record["selected_prompt"])
+            self.assertEqual(
+                profile_record["opener"],
+                "Opener generato per Sofia: Il mio posto preferito",
+            )
+
+    def test_unconfirmed_send_keeps_cache_and_confirmed_send_clears_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            artifacts = str(Path(tmp) / "artifacts")
+            config = make_config(max_likes=1, artifacts_dir=artifacts)
+            inner = FakeRanker(opener="Primo opener")
+            wrapped = self.cached_ranker(inner, config)
+
+            first_writer = FakeAuditWriter()
+            first_driver = ComposerFlowDriver(
+                discover_nodes(), discover_nodes()
+            )
+            first, _ = self.run_with_clock(
+                first_driver,
+                config,
+                ranker=wrapped,
+                audit_writer=first_writer,
+            )
+            self.assertEqual(
+                first.stop_reason, runner.STOP_UNCONFIRMED_SEND
+            )
+            self.assertEqual(first.likes_sent, 0)
+            self.assertEqual(first_driver.typed, ["Primo opener"])
+            self.assertEqual(len(inner.calls), 1)
+            self.assertEqual(len(inner.opener_calls), 1)
+            first_record = first_writer.records[0]
+            self.assertEqual(first_record["status"], runner.STOP_UNCONFIRMED_SEND)
+            self.assertIsNotNone(first_record["ranking"])
+            self.assertIsNotNone(first_record["selected_prompt"])
+            self.assertEqual(first_record["opener"], "Primo opener")
+            ranking_files, opener_files = self.cache_files(artifacts)
+            self.assertEqual(len(ranking_files), 1)
+            self.assertEqual(len(opener_files), 1)
+
+            next_profile = discover_nodes(
+                name="Giulia",
+                topic="La mia domenica",
+                answer="Sono Giulia e amo la cucina.",
+            )
+            writer = FakeAuditWriter()
+            driver = ComposerFlowDriver(discover_nodes(), next_profile)
+            second, _ = self.run_with_clock(
+                driver, config, ranker=wrapped, audit_writer=writer
+            )
+            self.assertEqual(second.stop_reason, runner.STOP_MAX_LIKES_REACHED)
+            self.assertEqual(second.likes_sent, 1)
+            self.assertEqual(driver.typed, ["Primo opener"])
+            self.assertEqual(len(inner.calls), 1)
+            self.assertEqual(len(inner.opener_calls), 1)
+            profile_record = writer.records[0]
+            self.assertEqual(profile_record["status"], "sent")
+            self.assertEqual(profile_record["ranking"], first_record["ranking"])
+            self.assertEqual(
+                profile_record["selected_prompt"],
+                first_record["selected_prompt"],
+            )
+            self.assertEqual(profile_record["opener"], "Primo opener")
+            ranking_files, opener_files = self.cache_files(artifacts)
+            self.assertEqual(ranking_files, [])
+            self.assertEqual(opener_files, [])
+
+            inner.opener = "Nuovo opener"
+            next_profile2 = discover_nodes(
+                name="Elena",
+                topic="Viaggi",
+                answer="Sono Elena e amo viaggiare.",
+            )
+            writer2 = FakeAuditWriter()
+            driver2 = ComposerFlowDriver(discover_nodes(), next_profile2)
+            third, _ = self.run_with_clock(
+                driver2, config, ranker=wrapped, audit_writer=writer2
+            )
+            self.assertEqual(third.stop_reason, runner.STOP_MAX_LIKES_REACHED)
+            self.assertEqual(third.likes_sent, 1)
+            self.assertEqual(driver2.typed, ["Nuovo opener"])
+            self.assertEqual(len(inner.calls), 2)
+            self.assertEqual(len(inner.opener_calls), 2)
+            self.assertEqual(writer2.records[0]["opener"], "Nuovo opener")
 
 
 if __name__ == "__main__":

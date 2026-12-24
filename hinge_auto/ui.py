@@ -142,13 +142,18 @@ def resolve_serial(
 
 PACKAGE_RE = re.compile(r"([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)/")
 
-# Installed on the target phone; used only for non-ASCII text because Android's
-# `input text` maps ASCII key events and crashes on accented characters.
+# Installed on the target phone. All text is sent through ADBKeyboard; after
+# restoring the previous IME the runner explicitly hides any soft keyboard
+# before locating and tapping controls below the composer.
 ADB_KEYBOARD_IME = "com.android.adbkeyboard/.AdbIME"
 ADB_INPUT_B64_ACTION = "ADB_INPUT_B64"
 IME_SWITCH_DELAY_SEC = 0.8
+IME_SWITCH_TIMEOUT_SEC = 3.0
+IME_SWITCH_POLL_SEC = 0.2
 INPUT_FOCUS_DELAY_SEC = 0.4
 TEXT_COMMIT_DELAY_SEC = 0.3
+KEYBOARD_HIDE_TIMEOUT_SEC = 1.5
+KEYBOARD_HIDE_POLL_SEC = 0.2
 
 # Android interruption filter values reported by `settings get global
 # zen_mode` mapped to `cmd notification set_dnd` arguments.
@@ -172,6 +177,14 @@ def parse_zen_mode(output: str) -> int:
     if mode not in ZEN_MODE_DND_ARGS:
         raise AdbError(f"unsupported zen_mode value: {mode}")
     return mode
+
+
+def parse_input_shown(dumpsys_input_method_output: str) -> bool:
+    """Return whether `dumpsys input_method` reports the soft keyboard shown."""
+    for line in dumpsys_input_method_output.splitlines():
+        if "mInputShown=" in line:
+            return "mInputShown=true" in line
+    return False
 
 
 def parse_foreground_package(dumpsys_output: str) -> str | None:
@@ -243,7 +256,18 @@ class AdbDriver:
             detail = output.strip() or "no output"
             raise AdbError(f"uiautomator dump failed: {detail}")
         xml = self.exec_out("cat", "/sdcard/ui.xml")
-        return parse_dump(xml if isinstance(xml, str) else xml.decode("utf-8", errors="replace"))
+        nodes = parse_dump(
+            xml if isinstance(xml, str) else xml.decode("utf-8", errors="replace")
+        )
+        # A tap from a previous screen must not be used to re-focus a field on
+        # a later screen (for example the guided login flow types without
+        # tapping its already-focused input field).
+        if self._last_tap is not None and self._last_tap.label:
+            if not any(
+                self._last_tap.label in node.labels() for node in nodes
+            ):
+                self._last_tap = None
+        return nodes
 
     def foreground_package(self) -> str:
         output = self.shell("dumpsys", "activity", "activities")
@@ -305,22 +329,14 @@ class AdbDriver:
 
     def type_text(self, text: str) -> None:
         normalized = text.replace("\n", " ")
-        if normalized.isascii():
-            # `input text` uses %s for spaces; shell quoting is handled by shell().
-            encoded = normalized.replace(" ", "%s")
-            self.shell("input", "text", encoded)
-            return
-        self._type_unicode(normalized)
+        self._type_via_adb_keyboard(normalized)
 
-    def _type_unicode(self, text: str) -> None:
-        if self._last_tap is None:
-            raise AdbError(
-                "cannot focus input field for Unicode text input: no tapped node"
-            )
+    def _type_via_adb_keyboard(self, text: str) -> None:
+        last_tap = self._last_tap
         previous = self._current_ime()
         if not previous:
             raise AdbError(
-                "cannot determine current IME for Unicode text input; "
+                "cannot determine current IME for text input; "
                 f"requires {ADB_KEYBOARD_IME}"
             )
         switched = previous != ADB_KEYBOARD_IME
@@ -328,12 +344,15 @@ class AdbDriver:
             if switched:
                 self.shell("ime", "enable", ADB_KEYBOARD_IME)
                 self.shell("ime", "set", ADB_KEYBOARD_IME)
+                self._wait_for_ime(ADB_KEYBOARD_IME)
                 self._sleep(IME_SWITCH_DELAY_SEC)
-                # Switching IME drops the input connection and can move the
-                # field as the keyboard hides; dump again and tap its current
-                # position so ADBKeyboard binds to it before broadcasting.
-                self._refocus_last_tap()
-                self._sleep(INPUT_FOCUS_DELAY_SEC)
+                # Switching IME can drop the input connection and move the
+                # field as the soft keyboard hides. Tap the last field again at
+                # its current position before broadcasting when one was tapped
+                # on this screen; auto-focused login fields need no refocus.
+                if last_tap is not None and last_tap.label:
+                    self._refocus_tap(last_tap)
+                    self._sleep(INPUT_FOCUS_DELAY_SEC)
             payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
             self.shell(
                 "am", "broadcast", "-a", ADB_INPUT_B64_ACTION, "--es", "msg", payload
@@ -342,21 +361,47 @@ class AdbDriver:
         finally:
             if switched:
                 self.shell("ime", "set", previous)
+                self._wait_for_ime(previous)
 
-    def _refocus_last_tap(self) -> None:
-        if self._last_tap is None or not self._last_tap.label:
-            raise AdbError("cannot refocus input field without a labelled tap")
-        label = self._last_tap.label
+    def _refocus_tap(self, last_tap: Node) -> None:
+        label = last_tap.label
         for node in self.dump():
             if label in node.labels():
                 self.tap_node(node)
                 return
         raise AdbError(f"input field not found after IME switch: {label!r}")
 
+    def _wait_for_ime(self, expected: str) -> None:
+        attempts = max(1, int(round(IME_SWITCH_TIMEOUT_SEC / IME_SWITCH_POLL_SEC)))
+        current = ""
+        for attempt in range(attempts):
+            current = self._current_ime()
+            if current == expected:
+                return
+            if attempt + 1 < attempts:
+                self._sleep(IME_SWITCH_POLL_SEC)
+        raise AdbError(
+            f"IME switch failed: expected {expected!r}, got {current or 'unknown'!r}"
+        )
+
     def _current_ime(self) -> str:
         output = self.shell("settings", "get", "secure", "default_input_method")
         value = output.strip()
         return "" if value in ("", "null") else value
+
+    def hide_soft_keyboard(self) -> bool:
+        """Hide the IME if shown, without risking a navigation Back press."""
+        if not parse_input_shown(self.shell("dumpsys", "input_method")):
+            return False
+        self.keyevent("4")
+        attempts = max(
+            1, int(round(KEYBOARD_HIDE_TIMEOUT_SEC / KEYBOARD_HIDE_POLL_SEC))
+        )
+        for attempt in range(attempts):
+            self._sleep(KEYBOARD_HIDE_POLL_SEC)
+            if not parse_input_shown(self.shell("dumpsys", "input_method")):
+                return True
+        return False
 
     def keyevent(self, code: str | int) -> None:
         self.shell("input", "keyevent", str(code))

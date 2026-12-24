@@ -8,7 +8,7 @@ import sys
 import time
 from typing import Any, Callable
 
-from hinge_auto import dnd, runner, states, ui
+from hinge_auto import debug_trace, dnd, progress as progress_mod, runner, states, ui
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -41,6 +41,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--debug",
+        action="store_true",
+        help=(
+            "save extra diagnostic screenshots, UI node snapshots, "
+            "and an event log under artifacts_dir/debug/<timestamp>/"
+        ),
+    )
+    parser.add_argument(
         "--max",
         type=int,
         default=None,
@@ -60,10 +68,31 @@ def _default_driver_factory() -> ui.AdbDriver:
     return ui.AdbDriver(ui.resolve_serial())
 
 
-def _dnd_session(driver: Any, config: runner.Config) -> Any:
+@contextlib.contextmanager
+def _dnd_session(
+    driver: Any,
+    config: runner.Config,
+    progress: progress_mod.ProgressLog | None = None,
+):
     if not config.enable_dnd:
-        return contextlib.nullcontext()
-    return dnd.DndGuard(driver)
+        yield
+        return
+    guard = dnd.DndGuard(driver)
+    if progress is not None:
+        progress.log("Do Not Disturb: checking and enabling total silence…")
+    guard.enable()
+    if progress is not None:
+        progress.log(
+            "Do Not Disturb: total silence active"
+            if guard.changed
+            else "Do Not Disturb: total silence already active"
+        )
+    try:
+        yield
+    finally:
+        if progress is not None:
+            progress.log("Do Not Disturb: restoring previous filter…")
+        guard.restore()
 
 
 def main(
@@ -82,6 +111,7 @@ def main(
         code = exc.code
         return code if isinstance(code, int) else 2
 
+    progress = progress_mod.ProgressLog()
     if args.max is not None and args.max < 0:
         print("error: --max must be >= 0", file=sys.stderr)
         return 2
@@ -93,25 +123,54 @@ def main(
         return 2
 
     max_likes = args.max if args.max is not None else config.max_likes
+    progress.log(
+        f"Config: {args.config} | max_likes={max_likes} "
+        f"| timeout={config.timeout_sec}s | artifacts={config.artifacts_dir}"
+    )
 
     factory = driver_factory or _default_driver_factory
+    debug_recorder = (
+        debug_trace.DebugRecorder(config.artifacts_dir) if args.debug else None
+    )
+    if debug_recorder is not None:
+        progress.log(
+            "Debug: saving screenshots and UI snapshots to "
+            f"{debug_recorder.directory}"
+        )
+    progress.log("Preflight: checking device and Hinge Discover…")
+    preflight_started = time.monotonic()
     try:
         driver = factory()
+        if debug_recorder is not None:
+            driver = debug_trace.DebugDriver(
+                driver,
+                debug_recorder,
+                limit_markers=config.limit_markers,
+            )
         nodes = runner.preflight(driver, config)
+        if debug_recorder is not None:
+            driver.capture("preflight", nodes=nodes)
     except (ui.DeviceError, ui.AdbError, runner.PreflightError, OSError) as exc:
+        progress.log(f"Preflight failed ({time.monotonic() - preflight_started:.2f}s)")
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    progress.log(f"Preflight OK ({time.monotonic() - preflight_started:.2f}s)")
 
     if args.inspect_profile:
+        progress.log("Mode: profile inspection (read-only)")
         active_qualifier = (
             qualifier_factory(config)
             if qualifier_factory is not None
             else runner.default_qualifier(config)
         )
         try:
-            with _dnd_session(driver, config):
+            with _dnd_session(driver, config, progress):
                 report = runner.inspect_profile(
-                    driver, config, nodes=nodes, qualifier=active_qualifier
+                    driver,
+                    config,
+                    nodes=nodes,
+                    qualifier=active_qualifier,
+                    progress=progress,
                 )
         except (ui.AdbError, OSError) as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -128,6 +187,7 @@ def main(
         )
 
     if args.dry_run:
+        progress.log("Mode: dry run (read-only)")
         active_ranker = (
             ranker_factory(config)
             if ranker_factory is not None
@@ -139,13 +199,14 @@ def main(
             else runner.default_qualifier(config)
         )
         try:
-            with _dnd_session(driver, config):
+            with _dnd_session(driver, config, progress):
                 report = runner.dry_run(
                     driver,
                     config,
                     nodes=nodes,
                     ranker=active_ranker,
                     qualifier=active_qualifier,
+                    progress=progress,
                 )
         except (ui.AdbError, OSError) as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -153,6 +214,7 @@ def main(
         print(report.format())
         return 0 if report.stop_reason is None else 1
 
+    progress.log("Mode: live run")
     active_ranker = (
         ranker_factory(config)
         if ranker_factory is not None
@@ -164,7 +226,7 @@ def main(
         else runner.default_qualifier(config)
     )
     try:
-        with _dnd_session(driver, config):
+        with _dnd_session(driver, config, progress):
             result = runner.run(
                 driver,
                 config,
@@ -173,6 +235,7 @@ def main(
                 clock=clock or time.monotonic,
                 ranker=active_ranker,
                 qualifier=active_qualifier,
+                progress=progress,
             )
     except (ui.AdbError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)

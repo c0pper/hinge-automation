@@ -185,11 +185,13 @@ class ProfileAuditRecordTests(unittest.TestCase):
                             "id": "p1",
                             "kind": "text",
                             "topic": "Il mio posto preferito",
+                            "answer": "Sono curiosa.",
                         },
                         {
                             "id": "p2",
                             "kind": "option",
                             "topic": "Due verità",
+                            "options": ["Amo la cucina", "Ho un gatto"],
                         },
                     ],
                     "reason": "Best conversation starter.",
@@ -297,6 +299,10 @@ class ProfileAuditRecordTests(unittest.TestCase):
                 "topic": "La mia foto",
                 "photo_description": "Una spiaggia al tramonto.",
             },
+        )
+        self.assertEqual(
+            data["ranking"]["order"][0]["photo_description"],
+            "Una spiaggia al tramonto.",
         )
         serialized = json.dumps(data, ensure_ascii=False)
         self.assertNotIn("photo-prompt-1.png", serialized)

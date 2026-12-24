@@ -137,12 +137,29 @@ class ForegroundParsingTests(unittest.TestCase):
         self.assertIsNone(ui.parse_foreground_package("nothing here\n"))
 
 
+class InputShownParsingTests(unittest.TestCase):
+    def test_parse_input_shown_reads_m_input_shown_flag(self):
+        self.assertTrue(
+            ui.parse_input_shown(
+                "  mShowRequested=false mInputShown=true\n"
+                "  mIsInputViewShown=true\n"
+            )
+        )
+        self.assertFalse(
+            ui.parse_input_shown(
+                "  mShowRequested=false mInputShown=false\n"
+                "  mIsInputViewShown=true\n"
+            )
+        )
+        self.assertFalse(ui.parse_input_shown(""))
+
+
 class AdbDriverCommandTests(unittest.TestCase):
-    def test_tap_node_and_type_text_build_safe_commands(self):
+    def test_tap_node_and_tap_build_safe_commands(self):
         calls = []
 
         def runner(args, **kwargs):
-            calls.append((args, kwargs))
+            calls.append(args)
             return completed(stdout="")
 
         driver = ui.AdbDriver(
@@ -150,24 +167,111 @@ class AdbDriverCommandTests(unittest.TestCase):
         )
         driver.tap_node(ui.Node(center=(12, 34)))
         driver.tap(ui.Node(center=(56, 78)))
-        driver.type_text("Ciao Marco l'italiano")
 
         self.assertEqual(
-            calls[0][0],
+            calls[0],
             ["/fake/adb", "-s", "SER", "shell", "input tap 12 34"],
         )
         self.assertEqual(
-            calls[1][0],
+            calls[1],
             ["/fake/adb", "-s", "SER", "shell", "input tap 56 78"],
         )
+
+    def test_hide_soft_keyboard_presses_back_only_when_shown(self):
+        calls = []
+        sleeps = []
+        shown = [False]
+
+        def runner(args, **kwargs):
+            command = args[-1]
+            calls.append(command)
+            if command == "dumpsys input_method":
+                return completed(
+                    stdout=f"  mInputShown={'true' if shown[0] else 'false'}\n"
+                )
+            if command == "input keyevent 4":
+                shown[0] = False
+                return completed(stdout="")
+            return completed(stdout="")
+
+        driver = ui.AdbDriver(
+            "SER", adb_bin="/fake/adb", runner=runner, sleep=sleeps.append
+        )
+        self.assertFalse(driver.hide_soft_keyboard())
+        self.assertEqual(calls, ["dumpsys input_method"])
+
+        calls.clear()
+        shown[0] = True
+        self.assertTrue(driver.hide_soft_keyboard())
         self.assertEqual(
-            calls[2][0],
+            calls,
             [
-                "/fake/adb",
-                "-s",
-                "SER",
-                "shell",
-                "input text 'Ciao%sMarco%sl'\"'\"'italiano'",
+                "dumpsys input_method",
+                "input keyevent 4",
+                "dumpsys input_method",
+            ],
+        )
+        self.assertEqual(sleeps, [ui.KEYBOARD_HIDE_POLL_SEC])
+
+    def test_ascii_type_text_uses_adb_keyboard_and_restores_ime(self):
+        calls = []
+        sleeps = []
+        previous_ime = "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME"
+        current_ime = [previous_ime]
+        xml = (
+            '<hierarchy><node text="" content-desc="Edit comment" '
+            'bounds="[108,1377][972,1580]" /></hierarchy>'
+        )
+
+        def runner(args, **kwargs):
+            command = args[-1]
+            calls.append(command)
+            if command == "settings get secure default_input_method":
+                return completed(stdout=current_ime[0] + "\n")
+            if command == f"ime set {ui.ADB_KEYBOARD_IME}":
+                current_ime[0] = ui.ADB_KEYBOARD_IME
+                return completed(stdout="")
+            if command == f"ime set {previous_ime}":
+                current_ime[0] = previous_ime
+                return completed(stdout="")
+            if command.startswith("uiautomator dump"):
+                return completed(stdout="UI hierchary dumped to: /sdcard/ui.xml\n")
+            if command == "/sdcard/ui.xml":
+                return completed(stdout=xml)
+            return completed(stdout="")
+
+        driver = ui.AdbDriver(
+            "SER", adb_bin="/fake/adb", runner=runner, sleep=sleeps.append
+        )
+        driver.tap(ui.Node(desc="Edit comment", center=(540, 1278)))
+        driver.type_text("Ciao Marco l'italiano\nCome va?")
+
+        payload = base64.b64encode(
+            "Ciao Marco l'italiano Come va?".encode("utf-8")
+        ).decode("ascii")
+        self.assertEqual(
+            calls,
+            [
+                "input tap 540 1278",
+                "settings get secure default_input_method",
+                f"ime enable {ui.ADB_KEYBOARD_IME}",
+                f"ime set {ui.ADB_KEYBOARD_IME}",
+                "settings get secure default_input_method",
+                "uiautomator dump /sdcard/ui.xml",
+                "/sdcard/ui.xml",
+                "input tap 540 1478",
+                f"am broadcast -a ADB_INPUT_B64 --es msg {payload}",
+                f"ime set {previous_ime}",
+                "settings get secure default_input_method",
+            ],
+        )
+        self.assertFalse(any("input text" in call for call in calls))
+        self.assertEqual(
+            sleeps,
+            [
+                ui.IME_SWITCH_DELAY_SEC,
+                ui.INPUT_FOCUS_DELAY_SEC,
+                ui.TEXT_COMMIT_DELAY_SEC,
             ],
         )
 
@@ -175,18 +279,26 @@ class AdbDriverCommandTests(unittest.TestCase):
         calls = []
         sleeps = []
         previous_ime = "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME"
+        current_ime = [previous_ime]
         xml = (
             '<hierarchy><node text="" content-desc="Edit comment" '
             'bounds="[108,1377][972,1580]" /></hierarchy>'
         )
 
         def runner(args, **kwargs):
-            calls.append(args[-1])
-            if args[-1] == "settings get secure default_input_method":
-                return completed(stdout=previous_ime + "\n")
-            if args[-1].startswith("uiautomator dump"):
+            command = args[-1]
+            calls.append(command)
+            if command == "settings get secure default_input_method":
+                return completed(stdout=current_ime[0] + "\n")
+            if command == f"ime set {ui.ADB_KEYBOARD_IME}":
+                current_ime[0] = ui.ADB_KEYBOARD_IME
+                return completed(stdout="")
+            if command == f"ime set {previous_ime}":
+                current_ime[0] = previous_ime
+                return completed(stdout="")
+            if command.startswith("uiautomator dump"):
                 return completed(stdout="UI hierchary dumped to: /sdcard/ui.xml\n")
-            if args[-1] == "/sdcard/ui.xml":
+            if command == "/sdcard/ui.xml":
                 return completed(stdout=xml)
             return completed(stdout="")
 
@@ -204,11 +316,13 @@ class AdbDriverCommandTests(unittest.TestCase):
                 "settings get secure default_input_method",
                 f"ime enable {ui.ADB_KEYBOARD_IME}",
                 f"ime set {ui.ADB_KEYBOARD_IME}",
+                "settings get secure default_input_method",
                 "uiautomator dump /sdcard/ui.xml",
                 "/sdcard/ui.xml",
                 "input tap 540 1478",
                 f"am broadcast -a ADB_INPUT_B64 --es msg {payload}",
                 f"ime set {previous_ime}",
+                "settings get secure default_input_method",
             ],
         )
         self.assertEqual(
@@ -220,7 +334,7 @@ class AdbDriverCommandTests(unittest.TestCase):
             ],
         )
 
-    def test_unicode_type_text_skips_ime_switch_when_adb_keyboard_active(self):
+    def test_type_text_skips_ime_switch_when_adb_keyboard_active(self):
         calls = []
 
         def runner(args, **kwargs):
@@ -233,9 +347,9 @@ class AdbDriverCommandTests(unittest.TestCase):
             "SER", adb_bin="/fake/adb", runner=runner, sleep=lambda _: None
         )
         driver.tap(ui.Node(center=(540, 1278)))
-        driver.type_text("perché")
+        driver.type_text("Ciao")
 
-        payload = base64.b64encode("perché".encode("utf-8")).decode("ascii")
+        payload = base64.b64encode("Ciao".encode("utf-8")).decode("ascii")
         self.assertEqual(
             calls,
             [
@@ -245,22 +359,31 @@ class AdbDriverCommandTests(unittest.TestCase):
             ],
         )
 
-    def test_unicode_type_text_restores_ime_after_broadcast_failure(self):
+    def test_type_text_restores_ime_after_broadcast_failure(self):
         calls = []
+        previous_ime = "com.example/PreviousIme"
+        current_ime = [previous_ime]
         xml = (
             '<hierarchy><node text="" content-desc="Edit comment" '
             'bounds="[108,1377][972,1580]" /></hierarchy>'
         )
 
         def runner(args, **kwargs):
-            calls.append(args[-1])
-            if args[-1] == "settings get secure default_input_method":
-                return completed(stdout="com.example/PreviousIme\n")
-            if args[-1].startswith("uiautomator dump"):
+            command = args[-1]
+            calls.append(command)
+            if command == "settings get secure default_input_method":
+                return completed(stdout=current_ime[0] + "\n")
+            if command == f"ime set {ui.ADB_KEYBOARD_IME}":
+                current_ime[0] = ui.ADB_KEYBOARD_IME
+                return completed(stdout="")
+            if command == f"ime set {previous_ime}":
+                current_ime[0] = previous_ime
+                return completed(stdout="")
+            if command.startswith("uiautomator dump"):
                 return completed(stdout="UI hierchary dumped to: /sdcard/ui.xml\n")
-            if args[-1] == "/sdcard/ui.xml":
+            if command == "/sdcard/ui.xml":
                 return completed(stdout=xml)
-            if "ADB_INPUT_B64" in args[-1]:
+            if "ADB_INPUT_B64" in command:
                 return completed(stderr="broadcast failed", code=1)
             return completed(stdout="")
 
@@ -271,20 +394,57 @@ class AdbDriverCommandTests(unittest.TestCase):
         with self.assertRaises(ui.AdbError):
             driver.type_text("più")
 
-        self.assertEqual(calls[-1], "ime set com.example/PreviousIme")
+        self.assertIn(f"ime set {previous_ime}", calls)
+        self.assertEqual(calls[-2], f"ime set {previous_ime}")
+        self.assertEqual(calls[-1], "settings get secure default_input_method")
+        self.assertEqual(current_ime[0], previous_ime)
         self.assertEqual(calls.count(f"ime set {ui.ADB_KEYBOARD_IME}"), 1)
 
-    def test_unicode_type_text_fails_closed_when_field_disappears(self):
+    def test_type_text_fails_closed_when_ime_switch_does_not_activate(self):
         calls = []
+        previous_ime = "com.example/PreviousIme"
+
+        def runner(args, **kwargs):
+            command = args[-1]
+            calls.append(command)
+            if command == "settings get secure default_input_method":
+                return completed(stdout=previous_ime + "\n")
+            return completed(stdout="")
+
+        driver = ui.AdbDriver(
+            "SER", adb_bin="/fake/adb", runner=runner, sleep=lambda _: None
+        )
+        driver.tap(ui.Node(desc="Edit comment", center=(540, 1278)))
+        with self.assertRaises(ui.AdbError) as ctx:
+            driver.type_text("Ciao")
+
+        self.assertIn("IME switch failed", str(ctx.exception))
+        self.assertFalse(any("ADB_INPUT_B64" in call for call in calls))
+        self.assertEqual(calls[-2], f"ime set {previous_ime}")
+        self.assertGreater(
+            calls.count("settings get secure default_input_method"), 2
+        )
+
+    def test_type_text_fails_closed_when_field_disappears(self):
+        calls = []
+        previous_ime = "com.example/PreviousIme"
+        current_ime = [previous_ime]
         xml = "<hierarchy></hierarchy>"
 
         def runner(args, **kwargs):
-            calls.append(args[-1])
-            if args[-1] == "settings get secure default_input_method":
-                return completed(stdout="com.example/PreviousIme\n")
-            if args[-1].startswith("uiautomator dump"):
+            command = args[-1]
+            calls.append(command)
+            if command == "settings get secure default_input_method":
+                return completed(stdout=current_ime[0] + "\n")
+            if command == f"ime set {ui.ADB_KEYBOARD_IME}":
+                current_ime[0] = ui.ADB_KEYBOARD_IME
+                return completed(stdout="")
+            if command == f"ime set {previous_ime}":
+                current_ime[0] = previous_ime
+                return completed(stdout="")
+            if command.startswith("uiautomator dump"):
                 return completed(stdout="UI hierchary dumped to: /sdcard/ui.xml\n")
-            if args[-1] == "/sdcard/ui.xml":
+            if command == "/sdcard/ui.xml":
                 return completed(stdout=xml)
             return completed(stdout="")
 
@@ -295,10 +455,11 @@ class AdbDriverCommandTests(unittest.TestCase):
         with self.assertRaises(ui.AdbError):
             driver.type_text("più")
 
-        self.assertEqual(calls[-1], "ime set com.example/PreviousIme")
+        self.assertIn(f"ime set {previous_ime}", calls)
+        self.assertEqual(current_ime[0], previous_ime)
         self.assertFalse(any("ADB_INPUT_B64" in call for call in calls))
 
-    def test_unicode_type_text_fails_closed_when_current_ime_unknown(self):
+    def test_type_text_fails_closed_when_current_ime_unknown(self):
         calls = []
 
         def runner(args, **kwargs):
@@ -317,19 +478,80 @@ class AdbDriverCommandTests(unittest.TestCase):
             ["input tap 540 1278", "settings get secure default_input_method"],
         )
 
-    def test_unicode_type_text_requires_a_previously_tapped_field(self):
+    def test_type_text_without_last_tap_skips_refocus_after_ime_switch(self):
         calls = []
+        previous_ime = "com.example/PreviousIme"
+        current_ime = [previous_ime]
 
         def runner(args, **kwargs):
-            calls.append(args[-1])
+            command = args[-1]
+            calls.append(command)
+            if command == "settings get secure default_input_method":
+                return completed(stdout=current_ime[0] + "\n")
+            if command == f"ime set {ui.ADB_KEYBOARD_IME}":
+                current_ime[0] = ui.ADB_KEYBOARD_IME
+                return completed(stdout="")
+            if command == f"ime set {previous_ime}":
+                current_ime[0] = previous_ime
+                return completed(stdout="")
             return completed(stdout="")
 
         driver = ui.AdbDriver(
             "SER", adb_bin="/fake/adb", runner=runner, sleep=lambda _: None
         )
-        with self.assertRaises(ui.AdbError):
-            driver.type_text("più")
-        self.assertEqual(calls, [])
+        driver.type_text("3331234567")
+
+        payload = base64.b64encode(b"3331234567").decode("ascii")
+        self.assertEqual(
+            calls,
+            [
+                "settings get secure default_input_method",
+                f"ime enable {ui.ADB_KEYBOARD_IME}",
+                f"ime set {ui.ADB_KEYBOARD_IME}",
+                "settings get secure default_input_method",
+                f"am broadcast -a ADB_INPUT_B64 --es msg {payload}",
+                f"ime set {previous_ime}",
+                "settings get secure default_input_method",
+            ],
+        )
+
+    def test_dump_drops_stale_last_tap_when_field_is_on_a_new_screen(self):
+        calls = []
+        previous_ime = "com.example/PreviousIme"
+        current_ime = [previous_ime]
+        dump_xml = [
+            '<hierarchy><node text="Continue" bounds="[0,0][100,100]" /></hierarchy>',
+        ]
+
+        def runner(args, **kwargs):
+            command = args[-1]
+            calls.append(command)
+            if command == "settings get secure default_input_method":
+                return completed(stdout=current_ime[0] + "\n")
+            if command == f"ime set {ui.ADB_KEYBOARD_IME}":
+                current_ime[0] = ui.ADB_KEYBOARD_IME
+                return completed(stdout="")
+            if command == f"ime set {previous_ime}":
+                current_ime[0] = previous_ime
+                return completed(stdout="")
+            if command.startswith("uiautomator dump"):
+                return completed(stdout="UI hierchary dumped to: /sdcard/ui.xml\n")
+            if command == "/sdcard/ui.xml":
+                return completed(stdout=dump_xml.pop(0))
+            return completed(stdout="")
+
+        driver = ui.AdbDriver(
+            "SER", adb_bin="/fake/adb", runner=runner, sleep=lambda _: None
+        )
+        driver.tap(ui.Node(text="Sign in with Phone Number", center=(50, 50)))
+        driver.dump()
+        driver.type_text("3331234567")
+
+        payload = base64.b64encode(b"3331234567").decode("ascii")
+        self.assertEqual(calls.count("uiautomator dump /sdcard/ui.xml"), 1)
+        self.assertIn(
+            f"am broadcast -a ADB_INPUT_B64 --es msg {payload}", calls
+        )
 
     def test_get_zen_mode_parses_supported_values_and_treats_null_as_off(self):
         for raw, expected in (
