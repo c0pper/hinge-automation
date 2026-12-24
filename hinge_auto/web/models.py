@@ -115,6 +115,147 @@ class ExtractionStats(BaseModel):
     average_scrolls: float | None = None
 
 
+class OutcomeCounts(BaseModel):
+    seen: int = 0
+    qualified: int = 0
+    sent: int = 0
+
+
+class VitalBucket(BaseModel):
+    value: str
+    seen: int = 0
+    qualified: int = 0
+    sent: int = 0
+
+
+class VitalDimension(BaseModel):
+    label: str
+    kind: str
+    total: int = 0
+    buckets: list[VitalBucket] = Field(default_factory=list)
+
+
+class NumericSummary(BaseModel):
+    count: int = 0
+    median: float | None = None
+    mean: float | None = None
+    min: float | None = None
+    max: float | None = None
+    unknown: int = 0
+
+
+class JobStats(BaseModel):
+    values: list[VitalBucket] = Field(default_factory=list)
+    keywords: list[VitalBucket] = Field(default_factory=list)
+
+
+class CoverageEntry(BaseModel):
+    count: int = 0
+    total: int = 0
+    rate: float = 0.0
+
+
+class LabelCount(BaseModel):
+    label: str
+    count: int
+
+
+class CompletenessEntry(BaseModel):
+    vitals_count: int
+    profiles: int
+
+
+class PerRunCoverage(BaseModel):
+    run_id: str
+    profiles: int
+    average_vitals: float
+    coverage_rate: float
+
+
+class VitalsQuality(BaseModel):
+    raw_labels: list[LabelCount] = Field(default_factory=list)
+    unmapped_labels: list[LabelCount] = Field(default_factory=list)
+    invalid_values: dict[str, int] = Field(default_factory=dict)
+    completeness: list[CompletenessEntry] = Field(default_factory=list)
+    per_run: list[PerRunCoverage] = Field(default_factory=list)
+
+
+class CooccurrenceCell(BaseModel):
+    first: str
+    second: str
+    count: int
+    qualified: int = 0
+    sent: int = 0
+
+
+class CooccurrencePair(BaseModel):
+    first_vital: str
+    second_vital: str
+    cells: list[CooccurrenceCell] = Field(default_factory=list)
+
+
+class DriftEntry(BaseModel):
+    run_id: str
+    profiles: int
+    median_age: float | None = None
+    top_dating_intention: str | None = None
+    top_relationship_type: str | None = None
+    average_vitals: float
+    coverage_rate: float
+
+
+class SenderAgeGap(BaseModel):
+    sender_age: int
+    summary: NumericSummary = Field(default_factory=NumericSummary)
+    buckets: list[VitalBucket] = Field(default_factory=list)
+
+
+class SenderSharedLanguages(BaseModel):
+    sender_languages: list[str] = Field(default_factory=list)
+    profiles_with_languages: int = 0
+    matched_profiles: int = 0
+    rate: float = 0.0
+    matches: list[VitalBucket] = Field(default_factory=list)
+
+
+class SenderIntentOverlap(BaseModel):
+    sender_looking_for: str
+    profiles_with_intentions: int = 0
+    matched_profiles: int = 0
+    rate: float = 0.0
+    matched_options: list[VitalBucket] = Field(default_factory=list)
+
+
+class SenderStats(BaseModel):
+    available: bool = False
+    age_gap: SenderAgeGap | None = None
+    shared_languages: SenderSharedLanguages | None = None
+    intent_overlap: SenderIntentOverlap | None = None
+
+
+class VitalsRedaction(BaseModel):
+    redacted: bool = False
+    omitted_dimensions: list[str] = Field(default_factory=list)
+    hidden_buckets: int = 0
+    hidden_profiles: int = 0
+
+
+class VitalsStats(BaseModel):
+    available: bool = False
+    profile_count: int = 0
+    outcome_counts: OutcomeCounts = Field(default_factory=OutcomeCounts)
+    distributions: dict[str, VitalDimension] = Field(default_factory=dict)
+    age_summary: NumericSummary = Field(default_factory=NumericSummary)
+    height_summary: NumericSummary = Field(default_factory=NumericSummary)
+    jobs: JobStats = Field(default_factory=JobStats)
+    coverage: dict[str, CoverageEntry] = Field(default_factory=dict)
+    quality: VitalsQuality = Field(default_factory=VitalsQuality)
+    cooccurrence: list[CooccurrencePair] = Field(default_factory=list)
+    drift: list[DriftEntry] = Field(default_factory=list)
+    sender: SenderStats = Field(default_factory=SenderStats)
+    redaction: VitalsRedaction = Field(default_factory=VitalsRedaction)
+
+
 class Breakdowns(BaseModel):
     run_states: dict[str, int] = Field(default_factory=dict)
     stop_reasons: dict[str, int] = Field(default_factory=dict)
@@ -127,5 +268,6 @@ class StatsResponse(BaseModel):
     generated_at: str
     totals: Totals
     extraction: ExtractionStats
+    vitals: VitalsStats = Field(default_factory=VitalsStats)
     breakdowns: Breakdowns
     runs: list[RunSummary] = Field(default_factory=list)

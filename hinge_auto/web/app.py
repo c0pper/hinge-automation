@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime
 from pathlib import Path
@@ -10,6 +11,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 
 from hinge_auto.stats import StatsScanner, redact_run
+from hinge_auto.vitals import SenderContext, sender_context_from_config
 from hinge_auto.web.models import (
     HealthResponse,
     RunDetail,
@@ -22,6 +24,16 @@ _FRONTEND_MISSING_DETAIL = (
     "Frontend build not found. Run `cd web && npm install && npm run build` "
     "to build the dashboard."
 )
+
+
+def _load_sender_context() -> SenderContext | None:
+    path = Path(os.environ.get("HINGE_CONFIG", "config.json"))
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            config = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return sender_context_from_config(config)
 
 
 def create_app(
@@ -46,8 +58,12 @@ def create_app(
 
     @app.get("/api/stats", response_model=StatsResponse)
     def stats(redact: bool = Query(default=False)) -> StatsResponse:
-        del redact  # Stats contain aggregates only, never names or openers.
-        return StatsResponse.model_validate(scanner.get_stats())
+        return StatsResponse.model_validate(
+            scanner.get_stats(
+                sender=_load_sender_context(),
+                redact=redact,
+            )
+        )
 
     @app.get("/api/runs", response_model=RunListResponse)
     def runs(redact: bool = Query(default=False)) -> RunListResponse:

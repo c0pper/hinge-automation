@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Mapping, Sequence
 
 from hinge_auto.ui import Node
+from hinge_auto.vital_labels import VITAL_DISPLAY
 
 # --- Shared selector patterns ---------------------------------------------
 LIKE_PATTERNS = (
@@ -70,42 +71,6 @@ PHOTO_CARD_PATTERN = re.compile(r"^(?P<name>.+?)['’]s\s+photo$", re.I)
 VIDEO_CARD_PATTERN = re.compile(r"^(?P<name>.+?)['’]s\s+video$", re.I)
 VIDEO_LABEL_PATTERN = re.compile(r"^(?:video|play\s+video|pause\s+video)$", re.I)
 
-VITAL_DISPLAY = {
-    "age": "Age",
-    "gender": "Gender",
-    "job": "Job",
-    "work": "Work",
-    "school": "School",
-    "education": "Education",
-    "religion": "Religion",
-    "politics": "Politics",
-    "ethnicity": "Ethnicity",
-    "height": "Height",
-    "relationship": "Relationship type",
-    "relationship type": "Relationship type",
-    "relationship status": "Relationship type",
-    "children": "Children",
-    "family plans": "Family plans",
-    "pets": "Pets",
-    "drinking": "Drinking",
-    "smoking": "Smoking",
-    "drugs": "Drugs",
-    "languages": "Languages",
-    "languages spoken": "Languages Spoken",
-    "sexual orientation": "Sexual orientation",
-    "sexuality": "Sexuality",
-    "looking for": "Looking for",
-    "dating intentions": "Dating intentions",
-    "hometown": "Hometown",
-    "lives in": "Lives in",
-    "location": "Location",
-    "from": "From",
-    "star sign": "Star sign",
-    "zodiac": "Star sign",
-    "zodiac sign": "Zodiac Sign",
-    "vices": "Vices",
-    "marijuana": "Marijuana",
-}
 VITAL_COMBINED_PATTERN = re.compile(
     r"^(?P<label>[A-Za-z][A-Za-z /'\-]{0,30}?)\s*:\s*(?P<value>.+)$"
 )

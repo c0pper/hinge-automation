@@ -10,6 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
 
+from hinge_auto.vitals import build_vitals_stats
+
 _RUN_STEM_RE = re.compile(r"^run-(?P<ts>\d{8}-\d{6}-\d{6})$")
 _STOP_NAME_RE = re.compile(
     r"^stop-(?P<reason>.+)-(?P<ts>\d{8}-\d{6}-\d{6})\.png$"
@@ -375,7 +377,13 @@ class StatsScanner:
                 return run
         return None
 
-    def get_stats(self, *, now: datetime | None = None) -> dict[str, Any]:
+    def get_stats(
+        self,
+        *,
+        now: datetime | None = None,
+        sender: Any = None,
+        redact: bool = False,
+    ) -> dict[str, Any]:
         current_now = now if now is not None else datetime.now()
         runs = self.scan(now=current_now)
 
@@ -438,6 +446,13 @@ class StatsScanner:
             "complete_rate": complete / total_profiles if total_profiles else None,
             "average_scrolls": sum(scrolls) / len(scrolls) if scrolls else None,
         }
+        vitals = build_vitals_stats(
+            all_profiles,
+            runs=runs,
+            sender=sender,
+            redact=redact,
+        )
+
         return {
             "generated_at": current_now.isoformat(timespec="seconds"),
             "totals": {
@@ -451,6 +466,7 @@ class StatsScanner:
                 "summary_likes_sent": summary_totals["likes_sent"],
             },
             "extraction": extraction,
+            "vitals": vitals,
             "breakdowns": {
                 "run_states": {"completed": completed, "in_progress": in_progress},
                 "stop_reasons": dict(sorted(stop_reasons.items())),

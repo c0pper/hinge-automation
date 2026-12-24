@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import ProfileVitals from './Vitals.jsx'
 
 const POLL_INTERVAL_MS = 5000
 const THEME_KEY = 'hinge-stats-theme'
@@ -909,6 +910,8 @@ function Overview({ stats, onSelect, onCopy }) {
       </section>
 
       <ExtractionCard extraction={extraction} />
+
+      <ProfileVitals vitals={stats.vitals} />
 
       <RunTable runs={runs} onSelect={onSelect} onCopy={onCopy} />
     </>

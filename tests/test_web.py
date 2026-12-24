@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 try:
     from fastapi.testclient import TestClient
@@ -15,12 +17,19 @@ except ModuleNotFoundError:  # pragma: no cover - exercised without uv extra
     HAVE_WEB_EXTRA = False
 
 
-def _profile(sequence: int = 1, name: str = "Sofia") -> dict:
+def _profile(
+    sequence: int = 1,
+    name: str = "Sofia",
+    *,
+    vitals: list[dict[str, str]] | None = None,
+) -> dict:
     return {
         "record": "profile",
         "sequence": sequence,
         "profile_name": name,
-        "vitals": [{"label": "Age", "value": "30"}],
+        "vitals": vitals
+        if vitals is not None
+        else [{"label": "Age", "value": "30"}],
         "extraction": {"complete": True, "scrolls": 8},
         "qualification": {
             "source": "deterministic",
@@ -127,6 +136,139 @@ class WebAppTests(unittest.TestCase):
         data = response.json()
         self.assertEqual(data["totals"]["runs"], 0)
         self.assertEqual(data["breakdowns"]["profile_statuses"], {})
+        self.assertFalse(data["vitals"]["available"])
+        self.assertEqual(data["vitals"]["distributions"], {})
+
+    def test_stats_includes_vitals_and_sender_fallback(self):
+        _write_log(
+            self.artifacts,
+            "20261223-120000-000000",
+            [
+                _profile(
+                    1,
+                    "Vitals",
+                    vitals=[
+                        {"label": "Age", "value": "30"},
+                        {"label": "Gender", "value": "Woman"},
+                        {"label": "Sexuality", "value": "Straight"},
+                        {"label": "Dating intentions", "value": "Long-term relationship, open to short"},
+                        {"label": "Languages Spoken", "value": "English, Italian"},
+                    ],
+                ),
+                _run(),
+            ],
+        )
+        missing_config = self.root / "missing-config.json"
+        with mock.patch.dict(
+            os.environ, {"HINGE_CONFIG": str(missing_config)}
+        ):
+            response = self.client.get("/api/stats")
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        vitals = data["vitals"]
+        self.assertTrue(vitals["available"])
+        self.assertEqual(vitals["profile_count"], 1)
+        self.assertEqual(vitals["outcome_counts"]["seen"], 1)
+        age_buckets = {
+            bucket["value"]: bucket["seen"]
+            for bucket in vitals["distributions"]["Age"]["buckets"]
+        }
+        self.assertEqual(age_buckets, {"30-34": 1})
+        self.assertEqual(vitals["age_summary"]["median"], 30.0)
+        self.assertEqual(vitals["coverage"]["Age"]["count"], 1)
+        self.assertEqual(vitals["distributions"]["Dating intentions"]["total"], 1)
+        self.assertEqual(vitals["jobs"]["values"], [])
+        self.assertFalse(vitals["sender"]["available"])
+        self.assertIsNone(vitals["sender"]["age_gap"])
+        self.assertFalse(vitals["redaction"]["redacted"])
+
+    def test_stats_redact_suppresses_sensitive_and_small_vitals(self):
+        _write_log(
+            self.artifacts,
+            "20261223-120000-000000",
+            [
+                _profile(
+                    1,
+                    "Sofia",
+                    vitals=[
+                        {"label": "Age", "value": "30"},
+                        {"label": "Sexuality", "value": "Straight"},
+                        {"label": "Politics", "value": "Liberal"},
+                    ],
+                ),
+                _run(),
+            ],
+        )
+        plain = self.client.get("/api/stats").json()
+        self.assertIn("Sexuality", plain["vitals"]["distributions"])
+        self.assertIn("Politics", plain["vitals"]["distributions"])
+
+        response = self.client.get("/api/stats?redact=true")
+        self.assertEqual(response.status_code, 200)
+        redacted = response.json()
+        self.assertEqual(redacted["totals"], plain["totals"])
+        vitals = redacted["vitals"]
+        self.assertTrue(vitals["redaction"]["redacted"])
+        self.assertEqual(
+            vitals["redaction"]["omitted_dimensions"],
+            ["Politics", "Sexuality"],
+        )
+        self.assertNotIn("Sexuality", vitals["distributions"])
+        self.assertNotIn("Politics", vitals["distributions"])
+        self.assertGreater(vitals["redaction"]["hidden_buckets"], 0)
+        self.assertEqual(vitals["distributions"]["Age"]["buckets"], [])
+        self.assertEqual(vitals["coverage"]["Age"]["count"], 1)
+
+    def test_stats_sender_comparisons_from_config_with_fallback(self):
+        _write_log(
+            self.artifacts,
+            "20261223-120000-000000",
+            [
+                _profile(
+                    1,
+                    "Sofia",
+                    vitals=[
+                        {"label": "Age", "value": "30"},
+                        {"label": "Languages Spoken", "value": "English, Italian"},
+                        {"label": "Dating intentions", "value": "Long-term relationship"},
+                    ],
+                )
+            ],
+        )
+        config_path = self.root / "config.json"
+        config_path.write_text(
+            json.dumps(
+                {
+                    "sender": {
+                        "age": 32,
+                        "languages": ["English", "Italian"],
+                        "looking_for": "Long-term relationship",
+                        "bio": "private bio",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(
+            os.environ, {"HINGE_CONFIG": str(config_path)}
+        ):
+            response = self.client.get("/api/stats")
+        self.assertEqual(response.status_code, 200)
+        sender = response.json()["vitals"]["sender"]
+        self.assertTrue(sender["available"])
+        self.assertEqual(sender["age_gap"]["sender_age"], 32)
+        self.assertEqual(sender["shared_languages"]["matched_profiles"], 1)
+        self.assertEqual(sender["intent_overlap"]["matched_profiles"], 1)
+        self.assertNotIn("private bio", response.text)
+
+        config_path.write_text("{not valid json", encoding="utf-8")
+        with mock.patch.dict(
+            os.environ, {"HINGE_CONFIG": str(config_path)}
+        ):
+            fallback = self.client.get("/api/stats")
+        self.assertEqual(fallback.status_code, 200)
+        self.assertFalse(fallback.json()["vitals"]["sender"]["available"])
 
     def test_run_detail_and_unknown_run(self):
         _write_log(

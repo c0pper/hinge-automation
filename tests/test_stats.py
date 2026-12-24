@@ -23,6 +23,7 @@ def profile_record(
     scrolls: int = 10,
     complete: bool = True,
     opener: str | None = "Ciao!",
+    vitals: list[dict[str, str]] | None = None,
 ) -> dict:
     qualification = None
     if verdict is not None:
@@ -51,7 +52,9 @@ def profile_record(
         "record": "profile",
         "sequence": sequence,
         "profile_name": name,
-        "vitals": [
+        "vitals": vitals
+        if vitals is not None
+        else [
             {"label": "Age", "value": "30"},
             {"label": "Location", "value": "Napoli"},
         ],
@@ -144,6 +147,12 @@ class StatsScanTests(unittest.TestCase):
         self.assertEqual(result["breakdowns"]["profile_statuses"], {})
         self.assertIsNone(result["extraction"]["average_scrolls"])
         self.assertEqual(result["runs"], [])
+        self.assertFalse(result["vitals"]["available"])
+        self.assertEqual(result["vitals"]["distributions"], {})
+        self.assertEqual(
+            result["vitals"]["coverage"]["Age"],
+            {"count": 0, "total": 0, "rate": 0.0},
+        )
 
     def test_unreadable_path_parse_failure_is_skipped(self):
         write_log(self.artifacts, "20261223-120000-000001", [profile_record(1, "A")])
@@ -350,7 +359,76 @@ class StatsScanTests(unittest.TestCase):
         self.assertAlmostEqual(result["extraction"]["average_scrolls"], 10.0)
         self.assertEqual(len(result["runs"]), 2)
         self.assertNotIn("profiles", result["runs"][0])
+        vitals = result["vitals"]
+        self.assertEqual(vitals["profile_count"], 3)
+        age_buckets = {
+            bucket["value"]: bucket
+            for bucket in vitals["distributions"]["Age"]["buckets"]
+        }
+        self.assertEqual(age_buckets["30-34"]["seen"], 3)
+        self.assertEqual(
+            age_buckets["30-34"],
+            {"value": "30-34", "seen": 3, "qualified": 2, "sent": 2},
+        )
+        self.assertEqual(vitals["coverage"]["Age"]["count"], 3)
+        self.assertEqual(len(vitals["drift"]), 2)
+        self.assertFalse(vitals["redaction"]["redacted"])
 
+    def test_stats_vitals_tolerate_profiles_without_vitals(self):
+        write_log(
+            self.artifacts,
+            "20261224-120000-000000",
+            [profile_record(1, "NoVitals", vitals=[])],
+        )
+        scanner = stats.StatsScanner(self.artifacts)
+
+        result = scanner.get_stats(now=NOW)
+
+        self.assertTrue(result["vitals"]["available"])
+        self.assertEqual(result["vitals"]["profile_count"], 1)
+        self.assertEqual(result["vitals"]["distributions"], {})
+        self.assertEqual(result["vitals"]["coverage"]["Age"]["count"], 0)
+        self.assertEqual(
+            result["vitals"]["quality"]["completeness"],
+            [{"vitals_count": 0, "profiles": 1}],
+        )
+
+    def test_stats_vitals_support_sender_comparisons(self):
+        from hinge_auto.vitals import SenderContext
+
+        write_log(
+            self.artifacts,
+            "20261224-120000-000000",
+            [
+                profile_record(
+                    1,
+                    "Sofia",
+                    vitals=[
+                        {"label": "Age", "value": "30"},
+                        {"label": "Languages Spoken", "value": "English, Italian"},
+                        {"label": "Dating intentions", "value": "Long-term relationship"},
+                    ],
+                )
+            ],
+        )
+        scanner = stats.StatsScanner(self.artifacts)
+
+        result = scanner.get_stats(
+            now=NOW,
+            sender=SenderContext(
+                age=32,
+                languages=("English", "Italian"),
+                looking_for="Long-term relationship",
+            ),
+        )
+
+        sender = result["vitals"]["sender"]
+        self.assertTrue(sender["available"])
+        self.assertEqual(sender["shared_languages"]["matched_profiles"], 1)
+        self.assertEqual(sender["intent_overlap"]["matched_profiles"], 1)
+        self.assertEqual(
+            sender["age_gap"]["buckets"][0]["value"], "1-2 years younger"
+        )
 
 
 class StatsCacheTests(unittest.TestCase):
@@ -420,7 +498,15 @@ class StatsRedactionTests(unittest.TestCase):
             self.artifacts,
             "20261223-120000-000000",
             [
-                profile_record(1, "Sofia", opener="Ciao bella"),
+                profile_record(
+                    1,
+                    "Sofia",
+                    opener="Ciao bella",
+                    vitals=[
+                        {"label": "Age", "value": "30"},
+                        {"label": "Sexuality", "value": "Straight"},
+                    ],
+                ),
                 run_record(
                     profiles_seen=1,
                     qualified=1,
@@ -448,6 +534,16 @@ class StatsRedactionTests(unittest.TestCase):
         self.assertNotIn("Sofia", serialized_stats)
         self.assertNotIn("Ciao bella", serialized_stats)
         self.assertEqual(scanner.get_stats(now=NOW)["totals"]["likes_sent"], 1)
+
+        full_vitals = scanner.get_stats(now=NOW)["vitals"]
+        self.assertIn("Sexuality", full_vitals["distributions"])
+        redacted_vitals = scanner.get_stats(now=NOW, redact=True)["vitals"]
+        self.assertNotIn("Sexuality", redacted_vitals["distributions"])
+        self.assertTrue(redacted_vitals["redaction"]["redacted"])
+        self.assertEqual(
+            redacted_vitals["redaction"]["omitted_dimensions"], ["Sexuality"]
+        )
+        self.assertEqual(scanner.get_stats(now=NOW, redact=True)["totals"], scanner.get_stats(now=NOW)["totals"])
 
 
 if __name__ == "__main__":
