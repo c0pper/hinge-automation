@@ -48,6 +48,10 @@ class StableLabelExtractionTests(unittest.TestCase):
         ):
             self.assertNotIn(excluded, labels)
         self.assertTrue(profile_mod.is_chrome_label("Like photo prompt"))
+        self.assertTrue(profile_mod.is_chrome_label("Matches, 1 new message"))
+        self.assertTrue(
+            profile_mod.is_chrome_label("Dating intentions filter options")
+        )
         self.assertTrue(profile_mod.is_volatile_label("Elapsed time: 9 seconds"))
         self.assertFalse(profile_mod.is_volatile_label("Prompt: La mia domenica"))
 
@@ -111,6 +115,59 @@ class StitchingTests(unittest.TestCase):
         self.assertEqual(
             [token.occurrence for token in stitched if token.label == "Answer: same"],
             [0, 1],
+        )
+
+    def test_persistent_badged_nav_and_filter_chips_do_not_duplicate_prompts(self):
+        first = scroll_snapshot(
+            [
+                pos_node(desc="Dating intentions filter options", y=149),
+                pos_node(desc="Prompt: A life goal of mine.", y=700),
+                pos_node(desc="Answer: Conhecer o mundo", y=760),
+                pos_node(desc="Matches, 1 new message", y=1121, x=324),
+            ],
+            name="Lara",
+            include_name=False,
+        )
+        second = scroll_snapshot(
+            [
+                pos_node(desc="Prompt: A life goal of mine.", y=428),
+                pos_node(desc="Answer: Conhecer o mundo", y=488),
+                pos_node(desc="Prompt: I hype myself up by.", y=828),
+                pos_node(desc="Answer: Boa comida", y=888),
+                pos_node(desc="Matches, 1 new message", y=1121, x=324),
+            ],
+            name="Lara",
+            include_name=False,
+        )
+        profile = profile_mod.extract_profile_from_snapshots([first, second])
+        self.assertEqual(
+            [prompt.topic for prompt in profile.prompts],
+            ["A life goal of mine.", "I hype myself up by."],
+        )
+
+    def test_row_jitter_between_snapshots_does_not_duplicate_prompts(self):
+        first = scroll_snapshot(
+            [
+                *text_prompt_nodes("A life goal of mine.", "Un mondo", y=700),
+                pos_node(desc="School", y=1000, x=100),
+                pos_node(text="Uninassau", y=994, x=300),
+            ],
+            name="Lara",
+            include_name=False,
+        )
+        second = scroll_snapshot(
+            [
+                *text_prompt_nodes("A life goal of mine.", "Un mondo", y=428),
+                pos_node(desc="School", y=742, x=100),
+                pos_node(text="Uninassau", y=748, x=300),
+            ],
+            name="Lara",
+            include_name=False,
+        )
+        profile = profile_mod.extract_profile_from_snapshots([first, second])
+        self.assertEqual(
+            [prompt.topic for prompt in profile.prompts],
+            ["A life goal of mine."],
         )
 
     def test_video_gap_between_snapshots_stitches_both_cards(self):

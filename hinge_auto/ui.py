@@ -142,9 +142,10 @@ def resolve_serial(
 
 PACKAGE_RE = re.compile(r"([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)/")
 
-# Installed on the target phone. All text is sent through ADBKeyboard; after
-# restoring the previous IME the runner explicitly hides any soft keyboard
-# before locating and tapping controls below the composer.
+# Installed on the target phone. All text is sent through ADBKeyboard. The
+# driver keeps this invisible IME active until restore_ime() is called so the
+# normal soft keyboard cannot cover Hinge controls or be dismissed with a
+# navigation-risk Back key.
 ADB_KEYBOARD_IME = "com.android.adbkeyboard/.AdbIME"
 ADB_INPUT_B64_ACTION = "ADB_INPUT_B64"
 IME_SWITCH_DELAY_SEC = 0.8
@@ -152,8 +153,8 @@ IME_SWITCH_TIMEOUT_SEC = 3.0
 IME_SWITCH_POLL_SEC = 0.2
 INPUT_FOCUS_DELAY_SEC = 0.4
 TEXT_COMMIT_DELAY_SEC = 0.3
-KEYBOARD_HIDE_TIMEOUT_SEC = 1.5
-KEYBOARD_HIDE_POLL_SEC = 0.2
+DUMP_MAX_ATTEMPTS = 3
+DUMP_RETRY_DELAY_SEC = 0.5
 
 # Android interruption filter values reported by `settings get global
 # zen_mode` mapped to `cmd notification set_dnd` arguments.
@@ -179,12 +180,23 @@ def parse_zen_mode(output: str) -> int:
     return mode
 
 
-def parse_input_shown(dumpsys_input_method_output: str) -> bool:
-    """Return whether `dumpsys input_method` reports the soft keyboard shown."""
-    for line in dumpsys_input_method_output.splitlines():
-        if "mInputShown=" in line:
-            return "mInputShown=true" in line
-    return False
+SCREEN_SIZE_RE = re.compile(r"(Physical|Override) size:\s*(\d+)x(\d+)")
+
+
+def parse_screen_size(wm_size_output: str) -> tuple[int, int] | None:
+    """Parse `wm size` output, preferring an override size over physical."""
+    physical: tuple[int, int] | None = None
+    override: tuple[int, int] | None = None
+    for match in SCREEN_SIZE_RE.finditer(wm_size_output):
+        kind, width, height = match.groups()
+        value = (int(width), int(height))
+        if value[0] <= 0 or value[1] <= 0:
+            continue
+        if kind == "Override":
+            override = value
+        else:
+            physical = value
+    return override or physical
 
 
 def parse_foreground_package(dumpsys_output: str) -> str | None:
@@ -215,6 +227,7 @@ class AdbDriver:
         self._run = runner or subprocess.run
         self._sleep = sleep
         self._last_tap: Node | None = None
+        self._pending_restore_ime: str | None = None
 
     def _exec(
         self, args: Sequence[str], *, binary: bool = False
@@ -251,10 +264,28 @@ class AdbDriver:
         )
 
     def dump(self) -> list[Node]:
-        output = self.shell("uiautomator", "dump", "/sdcard/ui.xml")
-        if "UI hierchary dumped to:" not in output:
-            detail = output.strip() or "no output"
-            raise AdbError(f"uiautomator dump failed: {detail}")
+        output = ""
+        for attempt in range(DUMP_MAX_ATTEMPTS):
+            try:
+                output = self.shell(
+                    "uiautomator", "dump", "/sdcard/ui.xml"
+                )
+            except AdbError:
+                if attempt + 1 < DUMP_MAX_ATTEMPTS:
+                    self._sleep(DUMP_RETRY_DELAY_SEC)
+                    continue
+                raise
+            if "UI hierchary dumped to:" in output:
+                break
+            if output.strip():
+                # Preserve fail-closed behaviour for explicit uiautomator errors
+                # such as a null root node; only empty output is retried as a
+                # transient busy-device condition.
+                raise AdbError(f"uiautomator dump failed: {output.strip()}")
+            if attempt + 1 < DUMP_MAX_ATTEMPTS:
+                self._sleep(DUMP_RETRY_DELAY_SEC)
+                continue
+            raise AdbError("uiautomator dump failed: no output")
         xml = self.exec_out("cat", "/sdcard/ui.xml")
         nodes = parse_dump(
             xml if isinstance(xml, str) else xml.decode("utf-8", errors="replace")
@@ -276,6 +307,13 @@ class AdbDriver:
             return package
         output = self.shell("dumpsys", "window", "windows")
         return parse_foreground_package(output) or ""
+
+    def screen_size(self) -> tuple[int, int]:
+        output = self.shell("wm", "size")
+        size = parse_screen_size(output)
+        if size is None:
+            raise AdbError(f"cannot parse screen size from wm size: {output!r}")
+        return size
 
     def get_zen_mode(self) -> int:
         output = self.shell("settings", "get", "global", "zen_mode")
@@ -333,13 +371,15 @@ class AdbDriver:
 
     def _type_via_adb_keyboard(self, text: str) -> None:
         last_tap = self._last_tap
-        previous = self._current_ime()
-        if not previous:
+        current = self._current_ime()
+        if not current:
             raise AdbError(
                 "cannot determine current IME for text input; "
                 f"requires {ADB_KEYBOARD_IME}"
             )
-        switched = previous != ADB_KEYBOARD_IME
+        switched = current != ADB_KEYBOARD_IME
+        if switched and self._pending_restore_ime is None:
+            self._pending_restore_ime = current
         try:
             if switched:
                 self.shell("ime", "enable", ADB_KEYBOARD_IME)
@@ -358,10 +398,25 @@ class AdbDriver:
                 "am", "broadcast", "-a", ADB_INPUT_B64_ACTION, "--es", "msg", payload
             )
             self._sleep(TEXT_COMMIT_DELAY_SEC)
-        finally:
-            if switched:
-                self.shell("ime", "set", previous)
-                self._wait_for_ime(previous)
+        except Exception:
+            self._restore_ime_best_effort()
+            raise
+
+    def _restore_ime_best_effort(self) -> None:
+        try:
+            self.restore_ime()
+        except Exception:
+            pass
+
+    def restore_ime(self) -> bool:
+        """Restore the IME active before the first ADBKeyboard text input."""
+        previous = self._pending_restore_ime
+        if not previous:
+            return False
+        self._pending_restore_ime = None
+        self.shell("ime", "set", previous)
+        self._wait_for_ime(previous)
+        return True
 
     def _refocus_tap(self, last_tap: Node) -> None:
         label = last_tap.label
@@ -388,20 +443,6 @@ class AdbDriver:
         output = self.shell("settings", "get", "secure", "default_input_method")
         value = output.strip()
         return "" if value in ("", "null") else value
-
-    def hide_soft_keyboard(self) -> bool:
-        """Hide the IME if shown, without risking a navigation Back press."""
-        if not parse_input_shown(self.shell("dumpsys", "input_method")):
-            return False
-        self.keyevent("4")
-        attempts = max(
-            1, int(round(KEYBOARD_HIDE_TIMEOUT_SEC / KEYBOARD_HIDE_POLL_SEC))
-        )
-        for attempt in range(attempts):
-            self._sleep(KEYBOARD_HIDE_POLL_SEC)
-            if not parse_input_shown(self.shell("dumpsys", "input_method")):
-                return True
-        return False
 
     def keyevent(self, code: str | int) -> None:
         self.shell("input", "keyevent", str(code))

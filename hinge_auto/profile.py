@@ -25,11 +25,12 @@ CHROME_PATTERNS = (
         r"hinge\+?|get\s+hinge\+?|upgrade(?:\s+now)?|home|chat|chats|menu|more|"
         r"close|back|next|previous|view\s+profile|report|block|share|notifications?|"
         r"edit\s+comment|send\s+a\s+rose|send\s+like|selfie\s+verified|"
-        r"active\s+today|close\s+sheet|send\s+like\s+anyway)$",
+        r"active\s+today|close\s+sheet|send\s+like\s+anyway)"
+        r"(?:,\s*\d+\s+new\b.*)?$",
         re.I,
     ),
     re.compile(
-        r"^(?:signals?|[a-z]+)\s+filter(?:\s+options)?(?:,\s*.+)?$", re.I
+        r"^(?:[a-z]+(?:\s+[a-z]+)*)\s+filter(?:\s+options)?(?:,\s*.+)?$", re.I
     ),
     re.compile(r"^like(?:\s+(?:photo|video))?(?:\s+prompt)?$", re.I),
     re.compile(r"^skip\s+\S.*$", re.I),
@@ -80,6 +81,7 @@ TOKEN_PHOTO_CARD = "photo_card"
 TOKEN_VIDEO = "video"
 TOKEN_CHROME = "chrome"
 TOKEN_VOLATILE = "volatile"
+TOKEN_ROW_TOLERANCE = 24
 
 
 def is_volatile_label(label: str) -> bool:
@@ -169,7 +171,21 @@ def ordered_tokens(nodes: Sequence[Node]) -> list[Token]:
             )
             order += 1
     entries.sort(key=lambda entry: (entry[0], entry[1], entry[2], entry[3]))
-    return [entry[4] for entry in entries]
+    ordered: list[Token] = []
+    row: list[tuple[int, int, int, int, Token]] = []
+    row_y = 0
+    for entry in entries:
+        if row and entry[0] - row_y > TOKEN_ROW_TOLERANCE:
+            row.sort(key=lambda item: (item[1], item[0], item[2], item[3]))
+            ordered.extend(item[4] for item in row)
+            row = []
+        if not row:
+            row_y = entry[0]
+        row.append(entry)
+    if row:
+        row.sort(key=lambda item: (item[1], item[0], item[2], item[3]))
+        ordered.extend(item[4] for item in row)
+    return ordered
 
 
 def stable_content(tokens: Sequence[Token]) -> list[Token]:

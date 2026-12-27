@@ -137,21 +137,36 @@ class ForegroundParsingTests(unittest.TestCase):
         self.assertIsNone(ui.parse_foreground_package("nothing here\n"))
 
 
-class InputShownParsingTests(unittest.TestCase):
-    def test_parse_input_shown_reads_m_input_shown_flag(self):
-        self.assertTrue(
-            ui.parse_input_shown(
-                "  mShowRequested=false mInputShown=true\n"
-                "  mIsInputViewShown=true\n"
-            )
+class ScreenSizeParsingTests(unittest.TestCase):
+    def test_parse_screen_size_prefers_override_and_rejects_invalid(self):
+        self.assertEqual(
+            ui.parse_screen_size("Physical size: 540x1200\n"), (540, 1200)
         )
-        self.assertFalse(
-            ui.parse_input_shown(
-                "  mShowRequested=false mInputShown=false\n"
-                "  mIsInputViewShown=true\n"
-            )
+        self.assertEqual(
+            ui.parse_screen_size(
+                "Physical size: 1080x2400\nOverride size: 540x1200\n"
+            ),
+            (540, 1200),
         )
-        self.assertFalse(ui.parse_input_shown(""))
+        self.assertEqual(
+            ui.parse_screen_size("Physical size: 720x1600\n"), (720, 1600)
+        )
+        self.assertIsNone(ui.parse_screen_size(""))
+        self.assertIsNone(ui.parse_screen_size("Physical size: 0x0\n"))
+        self.assertIsNone(ui.parse_screen_size("no size here\n"))
+
+    def test_adb_driver_screen_size_runs_wm_size(self):
+        calls = []
+
+        def runner(args, **kwargs):
+            calls.append(args)
+            return completed(stdout="Physical size: 540x1200\n")
+
+        driver = ui.AdbDriver(
+            "SER", adb_bin="/fake/adb", runner=runner, sleep=lambda _: None
+        )
+        self.assertEqual(driver.screen_size(), (540, 1200))
+        self.assertEqual(calls[-1][-1], "wm size")
 
 
 class AdbDriverCommandTests(unittest.TestCase):
@@ -177,43 +192,7 @@ class AdbDriverCommandTests(unittest.TestCase):
             ["/fake/adb", "-s", "SER", "shell", "input tap 56 78"],
         )
 
-    def test_hide_soft_keyboard_presses_back_only_when_shown(self):
-        calls = []
-        sleeps = []
-        shown = [False]
-
-        def runner(args, **kwargs):
-            command = args[-1]
-            calls.append(command)
-            if command == "dumpsys input_method":
-                return completed(
-                    stdout=f"  mInputShown={'true' if shown[0] else 'false'}\n"
-                )
-            if command == "input keyevent 4":
-                shown[0] = False
-                return completed(stdout="")
-            return completed(stdout="")
-
-        driver = ui.AdbDriver(
-            "SER", adb_bin="/fake/adb", runner=runner, sleep=sleeps.append
-        )
-        self.assertFalse(driver.hide_soft_keyboard())
-        self.assertEqual(calls, ["dumpsys input_method"])
-
-        calls.clear()
-        shown[0] = True
-        self.assertTrue(driver.hide_soft_keyboard())
-        self.assertEqual(
-            calls,
-            [
-                "dumpsys input_method",
-                "input keyevent 4",
-                "dumpsys input_method",
-            ],
-        )
-        self.assertEqual(sleeps, [ui.KEYBOARD_HIDE_POLL_SEC])
-
-    def test_ascii_type_text_uses_adb_keyboard_and_restores_ime(self):
+    def test_ascii_type_text_uses_adb_keyboard_until_ime_is_restored(self):
         calls = []
         sleeps = []
         previous_ime = "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME"
@@ -261,8 +240,6 @@ class AdbDriverCommandTests(unittest.TestCase):
                 "/sdcard/ui.xml",
                 "input tap 540 1478",
                 f"am broadcast -a ADB_INPUT_B64 --es msg {payload}",
-                f"ime set {previous_ime}",
-                "settings get secure default_input_method",
             ],
         )
         self.assertFalse(any("input text" in call for call in calls))
@@ -275,7 +252,24 @@ class AdbDriverCommandTests(unittest.TestCase):
             ],
         )
 
-    def test_unicode_type_text_uses_adb_keyboard_and_restores_ime(self):
+        self.assertTrue(driver.restore_ime())
+        self.assertEqual(
+            calls[-2:],
+            [
+                f"ime set {previous_ime}",
+                "settings get secure default_input_method",
+            ],
+        )
+        self.assertFalse(driver.restore_ime())
+        self.assertEqual(
+            calls[-2:],
+            [
+                f"ime set {previous_ime}",
+                "settings get secure default_input_method",
+            ],
+        )
+
+    def test_unicode_type_text_uses_adb_keyboard_until_ime_is_restored(self):
         calls = []
         sleeps = []
         previous_ime = "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME"
@@ -321,8 +315,6 @@ class AdbDriverCommandTests(unittest.TestCase):
                 "/sdcard/ui.xml",
                 "input tap 540 1478",
                 f"am broadcast -a ADB_INPUT_B64 --es msg {payload}",
-                f"ime set {previous_ime}",
-                "settings get secure default_input_method",
             ],
         )
         self.assertEqual(
@@ -510,6 +502,12 @@ class AdbDriverCommandTests(unittest.TestCase):
                 f"ime set {ui.ADB_KEYBOARD_IME}",
                 "settings get secure default_input_method",
                 f"am broadcast -a ADB_INPUT_B64 --es msg {payload}",
+            ],
+        )
+        self.assertTrue(driver.restore_ime())
+        self.assertEqual(
+            calls[-2:],
+            [
                 f"ime set {previous_ime}",
                 "settings get secure default_input_method",
             ],
@@ -690,6 +688,31 @@ class AdbDriverCommandTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             driver.swipe((540, 1700), (540, 700), -1)
+
+    def test_dump_retries_transient_empty_uiautomator_output(self):
+        calls = []
+        sleeps = []
+        outputs = ["", "", "UI hierchary dumped to: /sdcard/ui.xml\n"]
+        xml = '<hierarchy><node text="Ciao" bounds="[0,0][20,40]" /></hierarchy>'
+
+        def runner(args, **kwargs):
+            command = args[-1]
+            calls.append(command)
+            if command.startswith("uiautomator dump"):
+                return completed(stdout=outputs.pop(0))
+            return completed(stdout=xml)
+
+        driver = ui.AdbDriver(
+            "SER",
+            adb_bin="/fake/adb",
+            runner=runner,
+            sleep=sleeps.append,
+        )
+        nodes = driver.dump()
+        self.assertEqual(len(nodes), 1)
+        self.assertEqual(nodes[0].text, "Ciao")
+        self.assertEqual(calls.count("uiautomator dump /sdcard/ui.xml"), 3)
+        self.assertEqual(sleeps, [ui.DUMP_RETRY_DELAY_SEC] * 2)
 
     def test_dump_rejects_failed_uiautomator_dump(self):
         calls = []

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import struct
 from pathlib import Path
 import unittest
 
 from hinge_auto import runner, states
+from hinge_auto.ui import Node
 from tests.fixtures import (
     FakeDriver,
     composer_nodes,
@@ -11,6 +13,7 @@ from tests.fixtures import (
     opener_examples,
     opener_examples_payload,
     photo_prompt_nodes,
+    sample_screenshot_png,
     scroll_snapshot,
     send_confirmation_nodes,
     sender_persona,
@@ -43,10 +46,14 @@ def make_config(**overrides) -> runner.Config:
 class SequenceDriver(FakeDriver):
     """FakeDriver that advances through snapshots on upward swipes."""
 
-    def __init__(self, snapshots, *, start_index=0):
+    def __init__(self, snapshots, *, start_index=0, screen_size=(1080, 2400)):
         self.snapshots = [list(snapshot) for snapshot in snapshots]
         self.index = start_index
-        super().__init__(self.snapshots[self.index], on_swipe=self._swipe)
+        super().__init__(
+            self.snapshots[self.index],
+            on_swipe=self._swipe,
+            screen_size=screen_size,
+        )
 
     def _swipe(self, driver, start, end, duration_ms):
         if start[1] > end[1]:
@@ -282,6 +289,51 @@ class TopResetTests(unittest.TestCase):
         )
         bottom = scroll_snapshot([], name="Sofia", include_name=False)
         return [top, middle, bottom]
+
+    def test_scroll_gestures_scale_to_half_resolution_screen(self):
+        snapshots = [
+            scroll_snapshot(text_prompt_nodes("Primo", "Sono uno.", y=500), name="Sofia"),
+            scroll_snapshot(
+                [*text_prompt_nodes("Primo", "Sono uno.", y=200),
+                 *text_prompt_nodes("Secondo", "Sono due.", y=500)],
+                name="Sofia",
+            ),
+        ]
+        driver = SequenceDriver(snapshots, screen_size=(540, 1200))
+        result = runner.extract_full_profile(driver, make_config(max_scrolls=3))
+        self.assertEqual(result.screen_state, states.DISCOVER_PROFILE)
+        self.assertTrue(driver.swipes)
+        # A downward-content swipe starts at 70.8% height and ends at 29.2%.
+        first_start, first_end, duration = driver.swipes[0]
+        self.assertEqual(first_start, (270, 850))
+        self.assertEqual(first_end, (270, 350))
+        self.assertEqual(duration, runner.SCROLL_DURATION_MS)
+
+    def test_quick_top_scroll_scales_to_half_resolution_screen(self):
+        snapshots = [
+            scroll_snapshot(text_prompt_nodes("Primo", "Sono uno.", y=500), name="Sofia"),
+            scroll_snapshot(text_prompt_nodes("Primo", "Sono uno.", y=200), name="Sofia"),
+        ]
+        driver = SequenceDriver(snapshots, start_index=1, screen_size=(540, 1200))
+        result = runner.scroll_to_top(driver, make_config(max_scrolls=2))
+        self.assertTrue(result.reached_top)
+        self.assertTrue(driver.swipes)
+        start, end, duration = driver.swipes[0]
+        self.assertEqual(start, (270, 350))
+        self.assertEqual(end, (270, 850))
+        self.assertEqual(duration, runner.SCROLL_TOP_QUICK_DURATION_MS)
+
+    def test_quick_top_does_not_stop_when_same_labels_shift_position(self):
+        snapshots = [
+            scroll_snapshot(text_prompt_nodes("Argomento", "Risposta", y=300), name="Sofia"),
+            scroll_snapshot(text_prompt_nodes("Argomento", "Risposta", y=600), name="Sofia"),
+            scroll_snapshot(text_prompt_nodes("Argomento", "Risposta", y=900), name="Sofia"),
+        ]
+        driver = SequenceDriver(snapshots, start_index=2)
+        result = runner.scroll_to_top(driver, make_config(max_scrolls=5))
+        self.assertTrue(result.reached_top)
+        self.assertEqual(result.scrolls, 3)
+        self.assertEqual(result.nodes, snapshots[0])
 
     def test_quick_top_reset_constants_are_fast_safe_downward_swipes(self):
         start = runner.SCROLL_TOP_QUICK_START
@@ -533,12 +585,161 @@ class PhotoCaptureTests(unittest.TestCase):
         self.assertFalse(Path(result.capture_dir).exists())
 
 
+class ProfilePhotoScreenshotDriver(FakeDriver):
+    def __init__(
+        self,
+        nodes,
+        *,
+        png_bytes: bytes | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        super().__init__(nodes)
+        self.png_bytes = (
+            sample_screenshot_png() if png_bytes is None else png_bytes
+        )
+        self.error = error
+
+    def screenshot(self, path) -> str:
+        target = Path(path)
+        self.screenshots.append(str(target))
+        if self.error is not None:
+            raise self.error
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(self.png_bytes)
+        return str(target)
+
+
+class ProfilePhotoExtractionTests(unittest.TestCase):
+    def photo_snapshot(self):
+        return scroll_snapshot(
+            [
+                Node(
+                    desc="Sofia's photo",
+                    bounds=(2, 2, 14, 14),
+                    center=(8, 8),
+                )
+            ],
+            name="Sofia",
+        )
+
+    def test_profile_photo_capture_is_opt_in(self):
+        driver = ProfilePhotoScreenshotDriver(self.photo_snapshot())
+        result = runner.extract_full_profile(
+            driver, make_config(max_scrolls=1), capture_photos=True
+        )
+        self.assertIsNone(result.profile_photo_png)
+        self.assertEqual(driver.screenshots, [])
+
+    def test_profile_photo_is_captured_once_after_top_confirmation(self):
+        driver = ProfilePhotoScreenshotDriver(self.photo_snapshot())
+        result = runner.extract_full_profile(
+            driver,
+            make_config(max_scrolls=2),
+            capture_profile_photo=True,
+        )
+        self.assertIsNotNone(result.profile_photo_png)
+        self.assertTrue(result.profile_photo_png.startswith(b"\x89PNG"))
+        self.assertEqual(
+            struct.unpack(">II", result.profile_photo_png[16:24]),
+            (256, 256),
+        )
+        self.assertEqual(len(driver.screenshots), 1)
+        self.assertFalse(Path(driver.screenshots[0]).exists())
+        self.assertFalse(Path(driver.screenshots[0]).parent.exists())
+        self.assertEqual(driver.input_calls, 0)
+
+    def test_thumbnail_does_not_change_scroll_actions(self):
+        enabled_driver = ProfilePhotoScreenshotDriver(self.photo_snapshot())
+        disabled_driver = ProfilePhotoScreenshotDriver(self.photo_snapshot())
+        runner.extract_full_profile(
+            enabled_driver,
+            make_config(max_scrolls=2),
+            capture_profile_photo=True,
+        )
+        runner.extract_full_profile(
+            disabled_driver, make_config(max_scrolls=2)
+        )
+        self.assertEqual(enabled_driver.swipes, disabled_driver.swipes)
+        self.assertEqual(enabled_driver.taps, disabled_driver.taps)
+        self.assertEqual(enabled_driver.keys, disabled_driver.keys)
+        self.assertEqual(enabled_driver.typed, disabled_driver.typed)
+
+    def test_photo_card_found_in_later_snapshot(self):
+        first = scroll_snapshot(
+            text_prompt_nodes("Primo", "Sono qui.", y=700), name="Sofia"
+        )
+        second = scroll_snapshot(
+            [
+                *text_prompt_nodes("Primo", "Sono qui.", y=700),
+                Node(
+                    desc="Sofia's photo",
+                    bounds=(2, 2, 14, 14),
+                    center=(8, 8),
+                ),
+            ],
+            name="Sofia",
+        )
+        driver = ProfilePhotoScreenshotDriver(first)
+        driver.on_swipe = lambda drv, start, end, duration: setattr(
+            drv, "nodes", second if start[1] > end[1] else first
+        )
+        result = runner.extract_full_profile(
+            driver,
+            make_config(max_scrolls=2),
+            capture_profile_photo=True,
+        )
+        self.assertIsNotNone(result.profile_photo_png)
+        self.assertEqual(len(driver.screenshots), 1)
+        self.assertEqual(driver.input_calls, 0)
+
+    def test_no_photo_card_captures_nothing(self):
+        driver = ProfilePhotoScreenshotDriver(
+            scroll_snapshot(
+                text_prompt_nodes("Primo", "Sono qui.", y=700),
+                name="Sofia",
+            )
+        )
+        result = runner.extract_full_profile(
+            driver,
+            make_config(max_scrolls=1),
+            capture_profile_photo=True,
+        )
+        self.assertIsNone(result.profile_photo_png)
+        self.assertEqual(driver.screenshots, [])
+        self.assertEqual(driver.input_calls, 0)
+
+    def test_screenshot_or_png_failure_is_swallowed(self):
+        for label, kwargs in (
+            ("screenshot raises", {"error": OSError("adb failed")}),
+            ("invalid png", {"png_bytes": b"\x89PNG-dummy"}),
+        ):
+            with self.subTest(label=label):
+                driver = ProfilePhotoScreenshotDriver(
+                    self.photo_snapshot(), **kwargs
+                )
+                result = runner.extract_full_profile(
+                    driver,
+                    make_config(max_scrolls=1),
+                    capture_profile_photo=True,
+                )
+                self.assertIsNone(result.profile_photo_png)
+                self.assertEqual(result.profile.name, "Sofia")
+                self.assertEqual(len(driver.screenshots), 1)
+                self.assertFalse(Path(driver.screenshots[0]).exists())
+                self.assertEqual(driver.input_calls, 0)
+
+
 class ConfigMaxScrollsTests(unittest.TestCase):
     def base_config(self):
         return {
             "qualification": {
                 "model": "opencode-go/deepseek-v4.1-flash",
                 "timeout_sec": 20.0,
+            },
+            "compatibility": {
+                "model": "opencode-go/deepseek-v4.1-flash",
+                "timeout_sec": 20.0,
+                "soft": [],
             },
             "sender": sender_persona_payload(),
             "openers": opener_examples_payload(),

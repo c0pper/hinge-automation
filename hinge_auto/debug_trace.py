@@ -408,26 +408,6 @@ class DebugDriver:
         self._driver.keyevent(code)
         self._pending_after = (f"keyevent-{code}", None)
 
-    def hide_soft_keyboard(self) -> bool:
-        handler = getattr(self._driver, "hide_soft_keyboard", None)
-        if not callable(handler):
-            raise AttributeError("hide_soft_keyboard")
-        self.capture(
-            "before-hide-soft-keyboard",
-            nodes=self._last_nodes,
-            metadata={"state": self._state(self._last_nodes)},
-        )
-        hidden = handler()
-        self.recorder.record(
-            "hide-soft-keyboard-result",
-            {
-                "hidden": bool(hidden),
-                "state": self._state(self._last_nodes),
-            },
-        )
-        self._pending_after = ("hide-soft-keyboard", None)
-        return hidden
-
     def screenshot(self, path: str) -> Any:
         result = self._driver.screenshot(path)
         self.recorder.record("screenshot", {"path": str(path)})

@@ -52,6 +52,7 @@ class ScriptedDriver:
         self.typed: list[str] = []
         self.screenshots: list[str] = []
         self.dumps = 0
+        self.ime_restores = 0
 
     def dump(self) -> list[ui.Node]:
         self.dumps += 1
@@ -70,6 +71,10 @@ class ScriptedDriver:
     def screenshot(self, path) -> str:
         self.screenshots.append(str(path))
         return str(path)
+
+    def restore_ime(self) -> bool:
+        self.ime_restores += 1
+        return True
 
 
 def happy_driver() -> ScriptedDriver:
@@ -127,6 +132,7 @@ class ReloginHappyPathTests(unittest.TestCase):
         self.assertIn("Cancel", driver.taps)
         self.assertIn("I accept", driver.taps)
         self.assertEqual(driver.screenshots, [])
+        self.assertEqual(driver.ime_restores, 1)
         output = "\n".join(emitted + prompts)
         self.assertIn("Login complete", output)
         for sensitive in (phone, sms_code, email_code):

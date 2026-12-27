@@ -336,6 +336,13 @@ def relogin(
         except Exception:
             exc.screenshot_path = None
         raise
+    finally:
+        restore = getattr(driver, "restore_ime", None)
+        if callable(restore):
+            try:
+                restore()
+            except Exception:
+                pass
 
 
 def main(
