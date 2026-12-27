@@ -86,7 +86,22 @@ case "$1" in
             "uiautomator dump /sdcard/ui.xml") echo "UI hierchary dumped to: /sdcard/ui.xml" ;;
             "am start -n co.hinge.app/.ui.AppActivity") echo "Starting: Intent { cmp=co.hinge.app/.ui.AppActivity }" ;;
             "input tap "*) echo "$cmd" >> "$STATE/adb.log" ;;
+            "ime enable "*) echo "$cmd" >> "$STATE/adb.log" ;;
+            "ime set "*) echo "$cmd" >> "$STATE/adb.log"; echo "${cmd#ime set }" > "$STATE/default_ime" ;;
+            "wm size") echo "Physical size: 540x1200" ;;
+            "wm density") echo "Physical density: 210" ;;
+            "settings put global "*) echo "$cmd" >> "$STATE/adb.log" ;;
+            "svc "*) echo "$cmd" >> "$STATE/adb.log" ;;
+            "am kill-all") echo "$cmd" >> "$STATE/adb.log" ;;
+            "sync") echo "shell sync" >> "$STATE/adb.log" ;;
+            "settings get secure default_input_method")
+                if [ -f "$STATE/default_ime" ]; then cat "$STATE/default_ime"; else echo ""; fi
+                ;;
         esac
+        if [ "${FAKE_TRIM_FAIL:-0}" = "1" ] && [ "$cmd" = "settings put global wifi_scan_always_enabled 0" ]; then
+            echo "trim failed" >&2
+            exit 1
+        fi
         ;;
     exec-out)
         shift
@@ -247,6 +262,70 @@ class RunnerLoginDetectionTests(unittest.TestCase):
             self.assertIn("-m hinge_auto --config", called)
             self.assertIn("--max 0", called)
             self.assertTrue((fake.state / "opencode-called").exists())
+            adb_log = (fake.state / "adb.log").read_text(encoding="utf-8")
+            self.assertIn("shell sync", adb_log)
+            self.assertLess(adb_log.index("shell sync"), adb_log.index("emu kill"))
+
+    def test_prepare_sets_adb_keyboard_as_default_ime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEmulatorEnvironment(Path(tmp), marker_xml("Like photo"))
+            result = subprocess.run(
+                [str(RUNNER)],
+                cwd=REPO_DIR,
+                env=fake.env(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(
+                result.returncode,
+                0,
+                msg=f"stdout={result.stdout}\nstderr={result.stderr}",
+            )
+            self.assertEqual(
+                (fake.state / "default_ime").read_text(encoding="utf-8").strip(),
+                "com.android.adbkeyboard/.AdbIME",
+            )
+            adb_log = (fake.state / "adb.log").read_text(encoding="utf-8")
+            self.assertIn(
+                "ime enable com.android.adbkeyboard/.AdbIME", adb_log
+            )
+            self.assertIn(
+                "ime set com.android.adbkeyboard/.AdbIME", adb_log
+            )
+            logs = list(fake.log_dir.glob("run-*.log"))
+            log_text = logs[0].read_text(encoding="utf-8")
+            self.assertIn(
+                "Default IME: com.android.adbkeyboard/.AdbIME", log_text
+            )
+            self.assertIn(
+                "Display: Physical size: 540x1200 | Physical density: 210",
+                log_text,
+            )
+            self.assertIn("Idle trim: Wi-Fi/BLE background scanning off", log_text)
+            adb_log = (fake.state / "adb.log").read_text(encoding="utf-8")
+            self.assertIn("settings put global wifi_scan_always_enabled 0", adb_log)
+            self.assertIn("settings put global ble_scan_always_enabled 0", adb_log)
+            self.assertIn("am kill-all", adb_log)
+
+    def test_idle_trim_failure_warns_without_failing_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEmulatorEnvironment(Path(tmp), marker_xml("Like photo"))
+            env = fake.env()
+            env["FAKE_TRIM_FAIL"] = "1"
+            result = subprocess.run(
+                [str(RUNNER)],
+                cwd=REPO_DIR,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            logs = list(fake.log_dir.glob("run-*.log"))
+            log_text = logs[0].read_text(encoding="utf-8")
+            self.assertIn("Warning: failed to disable Wi-Fi background scanning", log_text)
+            self.assertIn("Idle trim completed with 1 warning(s)", log_text)
 
 
 class LoginHelperScriptTests(unittest.TestCase):
@@ -271,8 +350,11 @@ class LoginHelperScriptTests(unittest.TestCase):
             log_text = logs[0].read_text(encoding="utf-8")
             self.assertIn("Already logged in", log_text)
             self.assertIn("Guided login helper exited 0", log_text)
+            self.assertIn("Idle trim: Wi-Fi/BLE background scanning off", log_text)
             self.assertFalse((fake.state / "started").exists())
-            self.assertIn("emu kill", (fake.state / "adb.log").read_text())
+            adb_log = (fake.state / "adb.log").read_text(encoding="utf-8")
+            self.assertIn("emu kill", adb_log)
+            self.assertIn("am kill-all", adb_log)
 
     def test_refuses_while_scheduled_service_is_active(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -6,10 +6,12 @@ REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 AVD_VOLUME="${HINGE_AVD_VOLUME:-hinge_emulator_avd}"
 IMAGE="${HINGE_EMULATOR_IMAGE:-hinge-emulator:latest}"
 CONTAINER_NAME="${HINGE_EMULATOR_CONTAINER:-hinge-emulator}"
+SERVICE_NAME="${HINGE_EMULATOR_SERVICE:-hinge-emulator.service}"
 LOG_DIR="${HINGE_LOG_DIR:-$REPO_DIR/artifacts/timer}"
 ADB="${ADB:-$(command -v adb || echo "$HOME/Applications/platform-tools/adb")}"
 export PATH="$HOME/.local/bin:$HOME/Applications/platform-tools:$PATH"
 SERIAL=""
+ADB_KEYBOARD_IME="${HINGE_ADB_KEYBOARD_IME:-com.android.adbkeyboard/.AdbIME}"
 LOG_FILE="${LOG_FILE:-}"
 STAMP="${STAMP:-}"
 EXISTING_DEVICES="${EXISTING_DEVICES:-}"
@@ -34,10 +36,39 @@ emulator_log() {
     fi
 }
 
+emulator_assert_idle() {
+    local action="${1:-this operation}" state
+    if command -v systemctl >/dev/null 2>&1; then
+        state="$(systemctl --user show "$SERVICE_NAME" -p ActiveState --value 2>/dev/null || true)"
+        case "$state" in
+            active|activating|deactivating|reloading)
+                emulator_log "Refusing $action while $SERVICE_NAME is $state"
+                return 1
+                ;;
+        esac
+    fi
+    if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -Fx "$CONTAINER_NAME" >/dev/null; then
+        emulator_log "Refusing $action while the $CONTAINER_NAME container is running"
+        return 1
+    fi
+    return 0
+}
+
 emulator_cleanup() {
     if [ -n "${SERIAL:-}" ]; then
+        # Flush guest filesystem/settings writes and let the emulator exit
+        # gracefully before force-removing the container so qcow2/AVD changes
+        # persist into the next cold boot.
+        "$ADB" -s "$SERIAL" shell sync >/dev/null 2>&1 || true
         "$ADB" -s "$SERIAL" emu kill >/dev/null 2>&1 || true
-        sleep "${HINGE_KILL_WAIT_SEC:-3}"
+        local waited=0 limit="${HINGE_KILL_WAIT_SEC:-25}"
+        while [ "$waited" -lt "$limit" ]; do
+            if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -Fx "$CONTAINER_NAME" >/dev/null; then
+                break
+            fi
+            sleep 1
+            waited=$((waited + 1))
+        done
         SERIAL=""
     fi
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
@@ -98,7 +129,7 @@ emulator_wait_for_device() {
         for candidate in $("$ADB" devices 2>/dev/null | awk '$2 == "device" {print $1}'); do
             case "$candidate" in
                 emulator-*)
-                    if ! printf '%s\n' "$EXISTING_DEVICES" | grep -qx "$candidate"; then
+                    if ! printf '%s\n' "$EXISTING_DEVICES" | grep -Fx "$candidate" >/dev/null; then
                         SERIAL="$candidate"
                         break
                     fi
@@ -108,7 +139,7 @@ emulator_wait_for_device() {
         if [ -n "$SERIAL" ]; then
             break
         fi
-        if ! docker ps -q --filter "name=$CONTAINER_NAME" | grep -q .; then
+        if ! docker ps -q --filter "name=$CONTAINER_NAME" | grep . >/dev/null; then
             emulator_log "Emulator container exited during startup"
             docker logs "$CONTAINER_NAME" 2>&1 | tail -30 >>"${LOG_FILE:-/dev/null}" || true
             return 1
@@ -155,6 +186,50 @@ emulator_wait_for_boot() {
     return 0
 }
 
+emulator_set_default_ime() {
+    local current
+    "$ADB" -s "$SERIAL" shell ime enable "$ADB_KEYBOARD_IME" >/dev/null 2>&1 || true
+    "$ADB" -s "$SERIAL" shell ime set "$ADB_KEYBOARD_IME" >/dev/null 2>&1 || true
+    current="$("$ADB" -s "$SERIAL" shell settings get secure default_input_method 2>/dev/null | tr -d '\r')"
+    if [ "$current" = "$ADB_KEYBOARD_IME" ]; then
+        emulator_log "Default IME: $ADB_KEYBOARD_IME"
+        return 0
+    fi
+    emulator_log "Warning: default IME is '${current:-unknown}' (expected $ADB_KEYBOARD_IME)"
+    return 1
+}
+
+emulator_log_display() {
+    local size density
+    size="$("$ADB" -s "$SERIAL" shell wm size 2>/dev/null | tr -d '\r' | grep -E 'Physical size|Override size' | tail -1)"
+    density="$("$ADB" -s "$SERIAL" shell wm density 2>/dev/null | tr -d '\r' | grep -E 'Physical density|Override density' | tail -1)"
+    emulator_log "Display: ${size:-unknown} | ${density:-unknown}"
+}
+
+emulator_trim_idle() {
+    local warnings=0
+    if ! "$ADB" -s "$SERIAL" shell settings put global wifi_scan_always_enabled 0 >/dev/null 2>&1; then
+        emulator_log "Warning: failed to disable Wi-Fi background scanning"
+        warnings=$((warnings + 1))
+    fi
+    if ! "$ADB" -s "$SERIAL" shell settings put global ble_scan_always_enabled 0 >/dev/null 2>&1; then
+        emulator_log "Warning: failed to disable BLE background scanning"
+        warnings=$((warnings + 1))
+    fi
+    "$ADB" -s "$SERIAL" shell svc bluetooth disable >/dev/null 2>&1 || true
+    "$ADB" -s "$SERIAL" shell svc nfc disable >/dev/null 2>&1 || true
+    if ! "$ADB" -s "$SERIAL" shell am kill-all >/dev/null 2>&1; then
+        emulator_log "Warning: failed to clear cached background apps"
+        warnings=$((warnings + 1))
+    fi
+    if [ "$warnings" -eq 0 ]; then
+        emulator_log "Idle trim: Wi-Fi/BLE background scanning off; cached background apps cleared"
+    else
+        emulator_log "Idle trim completed with $warnings warning(s)"
+    fi
+    return 0
+}
+
 emulator_prepare_device() {
     "$ADB" -s "$SERIAL" emu geo fix 14.2681 40.8518 >/dev/null 2>&1 || emulator_log "Warning: geo fix failed"
     local setting
@@ -165,6 +240,9 @@ emulator_prepare_device() {
     "$ADB" -s "$SERIAL" shell settings put system screen_off_timeout 2147483647 >/dev/null 2>&1 || true
     "$ADB" -s "$SERIAL" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
     "$ADB" -s "$SERIAL" shell wm dismiss-keyguard >/dev/null 2>&1 || true
+    emulator_set_default_ime || true
+    emulator_log_display
+    emulator_trim_idle
     "$ADB" -s "$SERIAL" logcat -c >/dev/null 2>&1 || true
 }
 
@@ -173,7 +251,7 @@ emulator_launch_hinge() {
     for _ in $(seq 1 15); do
         launch_out="$("$ADB" -s "$SERIAL" shell am start -n co.hinge.app/.ui.AppActivity 2>&1 || true)"
         printf '%s\n' "$launch_out" >>"${LOG_FILE:-/dev/null}"
-        if printf '%s' "$launch_out" | grep -qE 'Starting:|Activity not started'; then
+        if printf '%s' "$launch_out" | grep -E 'Starting:|Activity not started' >/dev/null; then
             launch_ok=1
             break
         fi

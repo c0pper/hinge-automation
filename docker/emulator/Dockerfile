@@ -11,7 +11,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates curl unzip openjdk-17-jre-headless \
+        ca-certificates curl unzip zip openjdk-17-jdk-headless \
         libc6 libstdc++6 libpulse0 libgl1 libglu1-mesa libegl1 \
         libx11-6 libxext6 libxdamage1 libxrender1 libxtst6 libxi6 \
         libxcomposite1 libxcursor1 libxrandr2 libxss1 libnss3 libxkbfile1 \
@@ -33,9 +33,17 @@ RUN mkdir -p "$ANDROID_SDK_ROOT/cmdline-tools" /root/.android \
         "platform-tools" \
         "emulator" \
         "system-images;android-36;google_apis_playstore;x86_64" \
+        "build-tools;36.0.0" \
+        "platforms;android-36" \
     && rm -rf "$ANDROID_SDK_ROOT/.temp" /root/.android/cache
 
 ENV PATH="/opt/android-sdk/platform-tools:/opt/android-sdk/emulator:${PATH}"
+
+COPY minimal-launcher /tmp/minimal-launcher
+RUN chmod +x /tmp/minimal-launcher/build.sh \
+    && /tmp/minimal-launcher/build.sh /usr/local/share/hinge-minimal-launcher.apk \
+    && rm -rf "$ANDROID_SDK_ROOT/build-tools" "$ANDROID_SDK_ROOT/platforms" \
+        /tmp/minimal-launcher
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
