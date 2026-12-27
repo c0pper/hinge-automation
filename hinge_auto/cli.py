@@ -8,7 +8,7 @@ import sys
 import time
 from typing import Any, Callable
 
-from hinge_auto import debug_trace, dnd, progress as progress_mod, runner, states, ui
+from hinge_auto import debug_trace, dnd, ntfy, progress as progress_mod, runner, states, ui
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -16,9 +16,9 @@ def build_parser() -> argparse.ArgumentParser:
         prog="python3 -m hinge_auto",
         description=(
             "Automate a Hinge Discover run: qualify profiles by current "
-            "Campania residence cues, send one like with a model-generated "
-            "opener comment, and stop at the free-like or subscription "
-            "boundary."
+            "Campania residence cues, evaluate profile compatibility, send "
+            "one like with a model-generated opener comment, and stop at the "
+            "free-like or subscription boundary."
         ),
     )
     parser.add_argument(
@@ -68,6 +68,23 @@ def _default_driver_factory() -> ui.AdbDriver:
     return ui.AdbDriver(ui.resolve_serial())
 
 
+def _notify_run_summary(result: runner.RunResult) -> None:
+    summary = ntfy.RunSummary(
+        stop_reason=result.stop_reason,
+        profiles_seen=result.profiles_seen,
+        qualified=result.qualified,
+        skipped=result.skipped,
+        likes_sent=result.likes_sent,
+        clean=result.stop_reason in runner.CLEAN_STOP_REASONS,
+        log_path=result.log_path,
+        compatibility_failures=tuple(result.compatibility_failures),
+    )
+    try:
+        ntfy.send_run_summary(summary)
+    except Exception:
+        print("ntfy: run summary notification failed", file=sys.stderr)
+
+
 @contextlib.contextmanager
 def _dnd_session(
     driver: Any,
@@ -103,6 +120,7 @@ def main(
     clock: Callable[[], float] | None = None,
     ranker_factory: Callable[[runner.Config], Any] | None = None,
     qualifier_factory: Callable[[runner.Config], Any] | None = None,
+    compatibility_factory: Callable[[runner.Config], Any] | None = None,
 ) -> int:
     parser = build_parser()
     try:
@@ -198,6 +216,11 @@ def main(
             if qualifier_factory is not None
             else runner.default_qualifier(config)
         )
+        active_compatibility = (
+            compatibility_factory(config)
+            if compatibility_factory is not None
+            else runner.default_compatibility(config)
+        )
         try:
             with _dnd_session(driver, config, progress):
                 report = runner.dry_run(
@@ -206,6 +229,7 @@ def main(
                     nodes=nodes,
                     ranker=active_ranker,
                     qualifier=active_qualifier,
+                    compatibility=active_compatibility,
                     progress=progress,
                 )
         except (ui.AdbError, OSError) as exc:
@@ -225,6 +249,11 @@ def main(
         if qualifier_factory is not None
         else runner.default_qualifier(config)
     )
+    active_compatibility = (
+        compatibility_factory(config)
+        if compatibility_factory is not None
+        else runner.default_compatibility(config)
+    )
     try:
         with _dnd_session(driver, config, progress):
             result = runner.run(
@@ -235,11 +264,14 @@ def main(
                 clock=clock or time.monotonic,
                 ranker=active_ranker,
                 qualifier=active_qualifier,
+                compatibility=active_compatibility,
                 progress=progress,
             )
     except (ui.AdbError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+
+    _notify_run_summary(result)
 
     print(result.format_summary())
     return 0 if result.stop_reason in runner.CLEAN_STOP_REASONS else 1

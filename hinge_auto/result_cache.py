@@ -11,12 +11,14 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from hinge_auto import compatibility as compatibility_mod
 from hinge_auto import openers as openers_mod
 from hinge_auto import profile as profile_mod
 from hinge_auto import ranker as ranker_mod
 
 CACHE_SCHEMA_VERSION = 1
 PROMPT_TEMPLATE_VERSION = "2026-12-24"
+COMPATIBILITY_PROMPT_TEMPLATE_VERSION = "2026-12-25"
 _KEY_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -103,6 +105,68 @@ def ranking_key(
     )
 
 
+def compatibility_profile_fingerprint(
+    profile: profile_mod.Profile,
+) -> dict[str, Any]:
+    """Build the path-free profile content used in compatibility cache keys."""
+    prompts: list[dict[str, Any]] = []
+    for prompt in profile.prompts:
+        if _normalize(prompt.kind) == "video":
+            continue
+        prompts.append(
+            {
+                "kind": _normalize(prompt.kind),
+                "topic": _normalize(prompt.topic),
+                "answer": _normalize(prompt.answer),
+                "options": [_normalize(option) for option in prompt.options],
+            }
+        )
+    return {
+        "name": _normalize(profile.name),
+        "vitals": [
+            {
+                "label": _normalize(vital.label),
+                "value": _normalize(vital.value),
+            }
+            for vital in profile.vitals
+        ],
+        "prompts": prompts,
+    }
+
+
+def _sender_payload(sender: Any) -> dict[str, Any]:
+    if hasattr(sender, "to_payload"):
+        payload = sender.to_payload()
+        if isinstance(payload, Mapping):
+            return dict(payload)
+    if isinstance(sender, Mapping):
+        return dict(sender)
+    raise TypeError("sender must be a SenderPersona or mapping")
+
+
+def compatibility_key(
+    profile: profile_mod.Profile,
+    model: str,
+    *,
+    sender: Any,
+    soft: Sequence[str] = (),
+) -> str:
+    """Return the content-addressed key for one compatibility verdict."""
+    return _digest(
+        {
+            "kind": "compatibility",
+            "cache_schema_version": CACHE_SCHEMA_VERSION,
+            "compatibility_prompt_template_version": (
+                COMPATIBILITY_PROMPT_TEMPLATE_VERSION
+            ),
+            "model": str(model),
+            "profile": compatibility_profile_fingerprint(profile),
+            "sender": _sender_payload(sender),
+            "soft": [str(item) for item in soft],
+        }
+    )
+
+
 def opener_key(
     profile: profile_mod.Profile,
     prompt: profile_mod.Prompt,
@@ -150,6 +214,7 @@ class ModelResultCache:
         )
         self._ranking_dir = self.root / "ranking"
         self._opener_dir = self.root / "opener"
+        self._compatibility_dir = self.root / "compatibility"
         self._warn = warn
         self._warned = False
 
@@ -287,6 +352,58 @@ class ModelResultCache:
     def delete_opener(self, key: str) -> bool:
         return self._delete(self._opener_dir, key)
 
+    def load_compatibility(
+        self, key: str
+    ) -> compatibility_mod.CompatibilityResult | None:
+        path = self._entry_path(self._compatibility_dir, key)
+        if path is None:
+            return None
+        data = self._read_json(path)
+        if data is None:
+            return None
+        try:
+            parsed = compatibility_mod.parse_compatibility_response(
+                json.dumps(data, ensure_ascii=False)
+            )
+        except (
+            compatibility_mod.InvalidCompatibilityResult,
+            TypeError,
+            ValueError,
+        ) as exc:
+            self._warn_once(
+                f"warning: ignoring invalid cached compatibility {path}: {exc}"
+            )
+            return None
+        return compatibility_mod.CompatibilityResult(
+            source=compatibility_mod.SOURCE_MODEL,
+            verdict=parsed.verdict,
+            evidence=parsed.evidence,
+            reason=parsed.reason,
+        )
+
+    def store_compatibility(
+        self,
+        key: str,
+        result: compatibility_mod.CompatibilityResult,
+    ) -> bool:
+        if getattr(result, "source", None) != compatibility_mod.SOURCE_MODEL:
+            return False
+        payload: dict[str, Any] = {
+            "verdict": result.verdict,
+            "evidence": list(result.evidence),
+            "reason": result.reason,
+        }
+        try:
+            compatibility_mod.parse_compatibility_response(
+                json.dumps(payload, ensure_ascii=False)
+            )
+        except compatibility_mod.InvalidCompatibilityResult:
+            return False
+        return self._store(self._compatibility_dir, key, payload)
+
+    def delete_compatibility(self, key: str) -> bool:
+        return self._delete(self._compatibility_dir, key)
+
 
 class CachedRanker:
     """Decorator that caches validated ranking and opener results."""
@@ -402,5 +519,52 @@ class CachedRanker:
                 ranking_reason=ranking_reason,
                 sender=sender,
                 inspiration=inspiration,
+            )
+        )
+
+
+class CachedCompatibilityEvaluator:
+    """Decorator that caches validated model compatibility verdicts."""
+
+    def __init__(
+        self,
+        inner: Any,
+        cache: ModelResultCache,
+        *,
+        model: str | None = None,
+        soft: Sequence[str] = (),
+    ) -> None:
+        self.inner = inner
+        self.cache = cache
+        if model is None:
+            model = getattr(
+                inner, "model", compatibility_mod.DEFAULT_MODEL
+            )
+        self.model = model
+        if not soft:
+            soft = tuple(getattr(inner, "soft", ()))
+        self.soft = tuple(soft)
+
+    def evaluate(
+        self, profile: profile_mod.Profile, *, sender: Any
+    ) -> compatibility_mod.CompatibilityResult:
+        hard = compatibility_mod.evaluate_hard_rule(profile)
+        if hard is not None:
+            return hard
+        key = compatibility_key(
+            profile, self.model, sender=sender, soft=self.soft
+        )
+        cached = self.cache.load_compatibility(key)
+        if cached is not None:
+            return cached
+        result = self.inner.evaluate(profile, sender=sender)
+        if result.source == compatibility_mod.SOURCE_MODEL:
+            self.cache.store_compatibility(key, result)
+        return result
+
+    def forget(self, profile: profile_mod.Profile, *, sender: Any) -> bool:
+        return self.cache.delete_compatibility(
+            compatibility_key(
+                profile, self.model, sender=sender, soft=self.soft
             )
         )

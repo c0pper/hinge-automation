@@ -7,11 +7,41 @@ with deterministic text, content-desc and bounds centres.
 from __future__ import annotations
 
 import copy
+import struct
+import zlib
 from pathlib import Path
 from typing import Iterable
 
+from hinge_auto import compatibility as compatibility_mod
 from hinge_auto import location, openers, ranker as ranker_mod
 from hinge_auto.ui import Node
+
+
+def sample_screenshot_png(
+    width: int = 16,
+    height: int = 16,
+    *,
+    color: tuple[int, int, int, int] = (180, 120, 90, 255),
+) -> bytes:
+    """Build a small valid RGBA PNG screenshot for thumbnail tests."""
+    row = bytes(color) * width
+    raw = b"".join(b"\x00" + row for _ in range(height))
+
+    def chunk(chunk_type: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + chunk_type
+            + data
+            + struct.pack(">I", zlib.crc32(chunk_type + data) & 0xFFFFFFFF)
+        )
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(raw, 6))
+        + chunk(b"IEND", b"")
+    )
 
 
 def sender_persona_payload(**overrides) -> dict:
@@ -493,6 +523,46 @@ class FakeQualifier:
         )
 
 
+class FakeCompatibilityEvaluator:
+    """In-memory compatibility evaluator returning configurable verdicts."""
+
+    def __init__(
+        self,
+        verdict: str = "compatible",
+        *,
+        source: str = "model",
+        evidence: tuple[str, ...] = ("Test compatibility evidence",),
+        reason: str = "Test compatibility reason.",
+        error: Exception | None = None,
+        results=(),
+    ) -> None:
+        self.verdict = verdict
+        self.source = source
+        self.evidence = evidence
+        self.reason = reason
+        self.error = error
+        self.results = list(results)
+        self.calls: list[dict] = []
+        self.forget_calls: list[dict] = []
+
+    def evaluate(self, profile, *, sender):
+        self.calls.append({"profile": profile, "sender": sender})
+        if self.error is not None:
+            raise self.error
+        if self.results:
+            return self.results.pop(0)
+        return compatibility_mod.CompatibilityResult(
+            source=self.source,
+            verdict=self.verdict,
+            evidence=tuple(self.evidence),
+            reason=self.reason,
+        )
+
+    def forget(self, profile, *, sender):
+        self.forget_calls.append({"profile": profile, "sender": sender})
+        return True
+
+
 class FakeQualificationClient:
     """Fake text-only qualification completion client."""
 
@@ -550,17 +620,19 @@ class FakeDriver:
         on_tap=None,
         on_swipe=None,
         zen_mode: int = 0,
+        screen_size: tuple[int, int] = (1080, 2400),
     ) -> None:
         self.nodes = list(nodes)
         self.foreground = foreground
+        self._screen_size = screen_size
         self.on_tap = on_tap
         self.on_swipe = on_swipe
         self.taps: list[Node] = []
         self.swipes: list[tuple[tuple[int, int], tuple[int, int], int]] = []
         self.typed: list[str] = []
         self.keys: list[str] = []
-        self.hidden_keyboards = 0
-        self.on_hide_keyboard = None
+        self.ime_restored = 0
+        self._ime_pending = False
         self.screenshots: list[str] = []
         self.dump_calls = 0
         self.zen_mode = zen_mode
@@ -575,6 +647,9 @@ class FakeDriver:
 
     def foreground_package(self) -> str:
         return self.foreground
+
+    def screen_size(self) -> tuple[int, int]:
+        return self._screen_size
 
     def tap(self, node: Node) -> None:
         self.taps.append(node)
@@ -593,15 +668,17 @@ class FakeDriver:
 
     def type_text(self, text: str) -> None:
         self.typed.append(text)
+        self._ime_pending = True
 
     def keyevent(self, code: str | int) -> None:
         self.keys.append(str(code))
 
-    def hide_soft_keyboard(self) -> bool:
-        self.hidden_keyboards += 1
-        if self.on_hide_keyboard is not None:
-            return self.on_hide_keyboard(self)
-        return False
+    def restore_ime(self) -> bool:
+        if not self._ime_pending:
+            return False
+        self._ime_pending = False
+        self.ime_restored += 1
+        return True
 
     def screenshot(self, path) -> str:
         self.screenshots.append(str(path))

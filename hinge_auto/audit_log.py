@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
@@ -105,10 +105,13 @@ class ProfileAuditRecord:
     vitals: list[dict[str, str]]
     extraction_complete: bool
     extraction_scrolls: int
+    prompts: list[dict[str, Any]] = field(default_factory=list)
     qualification: dict[str, Any] | None = None
+    compatibility: dict[str, Any] | None = None
     ranking: dict[str, Any] | None = None
     selected_prompt: dict[str, Any] | None = None
     opener: str | None = None
+    photo: str | None = None
 
     def set_qualification(self, qualification: Any) -> None:
         self.qualification = {
@@ -117,6 +120,14 @@ class ProfileAuditRecord:
             "cues": list(qualification.cue_texts),
             "evidence": list(qualification.evidence),
             "reason": qualification.reason,
+        }
+
+    def set_compatibility(self, compatibility: Any) -> None:
+        self.compatibility = {
+            "source": compatibility.source,
+            "verdict": compatibility.verdict,
+            "evidence": list(compatibility.evidence),
+            "reason": compatibility.reason,
         }
 
     def set_ranking(
@@ -167,21 +178,46 @@ class ProfileAuditRecord:
         }
 
     def to_dict(self, status: str) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "record": "profile",
             "sequence": self.sequence,
             "profile_name": self.profile_name,
             "vitals": [dict(vital) for vital in self.vitals],
+            "prompts": [
+                {
+                    **prompt,
+                    "options": list(prompt.get("options", [])),
+                }
+                if "options" in prompt
+                else dict(prompt)
+                for prompt in self.prompts
+            ],
             "extraction": {
                 "complete": self.extraction_complete,
                 "scrolls": self.extraction_scrolls,
             },
             "qualification": self.qualification,
+            "compatibility": self.compatibility,
             "ranking": self.ranking,
             "selected_prompt": self.selected_prompt,
             "opener": self.opener,
             "status": status,
         }
+        if self.photo:
+            data["photo"] = self.photo
+        return data
+
+
+def _profile_prompt_payload(prompt: profile_mod.Prompt) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "kind": prompt.kind,
+        "topic": prompt.topic,
+    }
+    if prompt.answer:
+        payload["answer"] = prompt.answer
+    if prompt.options:
+        payload["options"] = list(prompt.options)
+    return payload
 
 
 def build_profile_record(
@@ -190,6 +226,7 @@ def build_profile_record(
     profile: profile_mod.Profile,
     complete: bool,
     scrolls: int,
+    photo: str | None = None,
 ) -> ProfileAuditRecord:
     """Create the base record with always-known extraction/profile fields."""
     return ProfileAuditRecord(
@@ -199,8 +236,12 @@ def build_profile_record(
             {"label": vital.label, "value": vital.value}
             for vital in profile.vitals
         ],
+        prompts=[
+            _profile_prompt_payload(prompt) for prompt in profile.prompts
+        ],
         extraction_complete=complete,
         extraction_scrolls=scrolls,
+        photo=photo,
     )
 
 

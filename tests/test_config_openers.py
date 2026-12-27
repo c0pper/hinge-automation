@@ -77,6 +77,11 @@ def base_config(openers=None, sender=None):
             "model": "opencode-go/deepseek-v4.1-flash",
             "timeout_sec": 20.0,
         },
+        "compatibility": {
+            "model": "opencode-go/deepseek-v4.1-flash",
+            "timeout_sec": 20.0,
+            "soft": ["Genuine connection"],
+        },
         "openers": [copy.deepcopy(VALID_EXAMPLE)] if openers is None else openers,
         "sender": sample_sender() if sender is None else sender,
         "max_likes": 1,
@@ -389,6 +394,94 @@ class ConfigQualificationTests(unittest.TestCase):
         config = runner.config_from_dict(data)
         self.assertFalse(hasattr(config, "signals"))
         self.assertEqual(config.qualification.model, "opencode-go/deepseek-v4.1-flash")
+
+
+class ConfigCompatibilityTests(unittest.TestCase):
+    def test_shipped_compatibility_block_is_valid(self):
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertIn("compatibility", data)
+        config = runner.config_from_dict(data)
+        self.assertEqual(
+            set(data["compatibility"]), {"model", "timeout_sec", "soft"}
+        )
+        self.assertEqual(
+            config.compatibility.model,
+            "opencode-go/deepseek-v4.1-flash",
+        )
+        self.assertEqual(config.compatibility.timeout_sec, 60.0)
+        self.assertEqual(
+            config.compatibility.soft,
+            (
+                "Looking for a genuine connection and getting to know new people.",
+                "Values curiosity, passion for their own interests, and good conversation.",
+                "Nerdy/geeky interests (gaming, board games, anime, tech, comics) are a plus, not a requirement.",
+                "Enjoys playful banter and dry humor; dislikes scripted small talk and cheesy lines.",
+            ),
+        )
+
+    def test_empty_soft_criteria_and_custom_values_are_accepted(self):
+        data = base_config()
+        data["compatibility"] = {
+            "model": "opencode-go/other",
+            "timeout_sec": 5,
+            "soft": [],
+        }
+        config = runner.config_from_dict(data)
+        self.assertEqual(config.compatibility.model, "opencode-go/other")
+        self.assertEqual(config.compatibility.timeout_sec, 5.0)
+        self.assertEqual(config.compatibility.soft, ())
+
+        data["compatibility"]["soft"] = ["  Shared curiosity  "]
+        config = runner.config_from_dict(data)
+        self.assertEqual(config.compatibility.soft, ("Shared curiosity",))
+
+    def test_missing_or_malformed_compatibility_block_is_rejected(self):
+        base = base_config()
+        bad_blocks = (None, {}, [], "opencode-go/model", 3)
+        for bad in bad_blocks:
+            with self.subTest(bad=bad):
+                data = dict(base)
+                if bad is None:
+                    data.pop("compatibility")
+                else:
+                    data["compatibility"] = bad
+                with self.assertRaises(runner.ConfigError):
+                    runner.config_from_dict(data)
+
+    def test_invalid_compatibility_fields_are_rejected(self):
+        base = base_config()
+        bad_fields = (
+            ("model", None),
+            ("model", ""),
+            ("model", "   "),
+            ("model", 5),
+            ("timeout_sec", None),
+            ("timeout_sec", 0),
+            ("timeout_sec", -1),
+            ("timeout_sec", "20"),
+            ("timeout_sec", True),
+            ("soft", "criterion"),
+            ("soft", ["criterion", ""]),
+            ("soft", [12]),
+            ("soft", None),
+        )
+        for key, value in bad_fields:
+            with self.subTest(key=key, value=value):
+                data = json.loads(json.dumps(base))
+                data["compatibility"][key] = value
+                with self.assertRaises(runner.ConfigError):
+                    runner.config_from_dict(data)
+
+    def test_extra_or_missing_compatibility_keys_are_rejected(self):
+        base = base_config()
+        missing = json.loads(json.dumps(base))
+        missing["compatibility"].pop("soft")
+        with self.assertRaises(runner.ConfigError):
+            runner.config_from_dict(missing)
+        extra = json.loads(json.dumps(base))
+        extra["compatibility"]["enabled"] = True
+        with self.assertRaises(runner.ConfigError):
+            runner.config_from_dict(extra)
 
 
 if __name__ == "__main__":

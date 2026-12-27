@@ -6,6 +6,16 @@
     "extra_institutions": [],
     "extra_tie_only_cues": []
   },
+  "compatibility": {
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "timeout_sec": 60.0,
+    "soft": [
+      "Looking for a genuine connection and getting to know new people.",
+      "Values curiosity, passion for their own interests, and good conversation.",
+      "Nerdy/geeky interests (gaming, board games, anime, tech, comics) are a plus, not a requirement.",
+      "Enjoys playful banter and dry humor; dislikes scripted small talk and cheesy lines."
+    ]
+  },
   "openers": [
     {
       "kind": "text",
@@ -160,7 +170,7 @@
   "max_likes": 8,
   "enable_dnd": true,
   "settle_delay_sec": 0.5,
-  "timeout_sec": 10.0,
+  "timeout_sec": 30.0,
   "poll_interval_sec": 0.5,
   "limit_markers": [
     "out of likes",

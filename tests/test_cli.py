@@ -6,10 +6,13 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from hinge_auto import (
     cli,
+    compatibility,
     location,
+    ntfy,
     ranker as ranker_mod,
     result_cache,
     runner,
@@ -17,6 +20,7 @@ from hinge_auto import (
     ui,
 )
 from tests.fixtures import (
+    FakeCompatibilityEvaluator,
     FakeDriver,
     FakeQualificationClient,
     FakeQualifier,
@@ -111,12 +115,22 @@ class CliTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.config_path = self.write_config()
+        summary_patcher = mock.patch.object(
+            cli.ntfy, "send_message", return_value=None
+        )
+        self.default_summary_mock = summary_patcher.start()
+        self.addCleanup(summary_patcher.stop)
 
     def write_config(self, **overrides) -> str:
         data = {
             "qualification": {
                 "model": "opencode-go/deepseek-v4.1-flash",
                 "timeout_sec": 20.0,
+            },
+            "compatibility": {
+                "model": "opencode-go/deepseek-v4.1-flash",
+                "timeout_sec": 20.0,
+                "soft": [],
             },
             "openers": opener_examples_payload(),
             "sender": sender_persona_payload(),
@@ -138,6 +152,7 @@ class CliTests(unittest.TestCase):
         driver_factory,
         ranker_factory=None,
         qualifier_factory=None,
+        compatibility_factory=None,
     ):
         if ranker_factory is None:
             fake_ranker = FakeRanker()
@@ -145,6 +160,9 @@ class CliTests(unittest.TestCase):
         if qualifier_factory is None:
             fake_qualifier = FakeQualifier()
             qualifier_factory = lambda config: fake_qualifier
+        if compatibility_factory is None:
+            fake_compatibility = FakeCompatibilityEvaluator()
+            compatibility_factory = lambda config: fake_compatibility
         stdout = io.StringIO()
         stderr = io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
@@ -153,6 +171,7 @@ class CliTests(unittest.TestCase):
                 driver_factory=driver_factory,
                 ranker_factory=ranker_factory,
                 qualifier_factory=qualifier_factory,
+                compatibility_factory=compatibility_factory,
             )
         return code, stdout.getvalue(), stderr.getvalue()
 
@@ -895,6 +914,60 @@ class CliTests(unittest.TestCase):
         self.assertEqual(driver.taps, [])
         self.assertEqual(driver.typed, [])
 
+    def test_dry_run_reports_compatibility_rejection_without_ranking(self):
+        driver = FakeDriver(discover_nodes())
+        fake_ranker = FakeRanker()
+        compat = FakeCompatibilityEvaluator(
+            verdict="incompatible",
+            evidence=("Clear mismatch",),
+            reason="Not a fit.",
+        )
+        code, out, err = self.call_main(
+            ["--dry-run", "--config", self.config_path],
+            lambda: driver,
+            ranker_factory=lambda config: fake_ranker,
+            compatibility_factory=lambda config: compat,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("Compatibility source: model", out)
+        self.assertIn("Compatibility verdict: incompatible", out)
+        self.assertIn("Compatibility evidence: Clear mismatch", out)
+        self.assertIn("Compatibility reason: Not a fit.", out)
+        self.assertEqual(fake_ranker.calls, [])
+        self.assertEqual(fake_ranker.opener_calls, [])
+        self.assertEqual(driver.input_calls, 0)
+
+    def test_live_compatibility_failure_sends_like_and_reports_in_summary(self):
+        self.config_path = self.write_config(max_likes=1)
+        next_profile = discover_nodes(
+            name="Giulia",
+            topic="La mia domenica",
+            answer="Sono Giulia e amo la cucina.",
+        )
+        driver = CliComposerFlowDriver(discover_nodes(), next_profile)
+        posted = []
+        with mock.patch.object(
+            cli.ntfy, "send_run_summary", side_effect=posted.append
+        ):
+            code, out, err = self.call_main(
+                ["--config", self.config_path],
+                lambda: driver,
+                compatibility_factory=lambda config: FakeCompatibilityEvaluator(
+                    error=compatibility.CompatibilityTimeout("timed out")
+                ),
+            )
+        self.assertEqual(code, 0, err)
+        self.assertIn("Stop reason: max_likes_reached", out)
+        self.assertIn("Likes sent: 1", out)
+        self.assertIn("Compatibility failure: timeout", out)
+        self.assertTrue(driver.typed)
+        self.assertEqual(len(posted), 1)
+        summary = posted[0]
+        self.assertTrue(summary.clean)
+        self.assertEqual(summary.stop_reason, "max_likes_reached")
+        self.assertEqual(summary.likes_sent, 1)
+        self.assertEqual(summary.compatibility_failures, ("timeout",))
+
     def test_all_modes_enable_dnd_before_scrolling_and_restore(self):
         for label, argv in self.mode_requests():
             with self.subTest(mode=label):
@@ -1070,6 +1143,185 @@ class CliTests(unittest.TestCase):
             "Il mio posto preferito",
         )
         self.assertEqual(profile_record["ranking"]["reason"], "Test ranker selection.")
+
+
+    def test_live_run_sends_clean_summary_for_limit_reached(self):
+        posted = []
+        driver = self.live_limit_driver()
+        with mock.patch.object(
+            cli.ntfy, "send_run_summary", side_effect=posted.append
+        ):
+            code, out, err = self.call_main(
+                ["--config", self.config_path],
+                lambda: driver,
+                qualifier_factory=lambda config: location.ProfileQualifier(None),
+            )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(posted), 1)
+        summary = posted[0]
+        self.assertIsInstance(summary, ntfy.RunSummary)
+        self.assertEqual(summary.stop_reason, "limit_reached")
+        self.assertTrue(summary.clean)
+        self.assertEqual(summary.profiles_seen, 1)
+        self.assertEqual(summary.qualified, 0)
+        self.assertEqual(summary.skipped, 1)
+        self.assertEqual(summary.likes_sent, 0)
+        self.assertIsNotNone(summary.log_path)
+        self.assertRegex(
+            Path(summary.log_path).name,
+            r"^run-\d{8}-\d{6}-\d{6}\.jsonl$",
+        )
+
+    def test_live_run_sends_clean_summary_for_max_likes_reached(self):
+        self.config_path = self.write_config(max_likes=1)
+        posted = []
+        next_profile = discover_nodes(
+            name="Giulia",
+            topic="La mia domenica",
+            answer="Sono Giulia e amo la cucina.",
+        )
+        driver = CliComposerFlowDriver(discover_nodes(), next_profile)
+        with mock.patch.object(
+            cli.ntfy, "send_run_summary", side_effect=posted.append
+        ):
+            code, out, err = self.call_main(
+                ["--config", self.config_path],
+                lambda: driver,
+            )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(posted), 1)
+        summary = posted[0]
+        self.assertEqual(summary.stop_reason, "max_likes_reached")
+        self.assertTrue(summary.clean)
+        self.assertEqual(summary.profiles_seen, 1)
+        self.assertEqual(summary.likes_sent, 1)
+
+    def test_live_run_sends_failure_summary_notification(self):
+        posted = []
+        driver = FakeDriver(
+            discover_nodes(
+                name="Sofia",
+                topic="Work",
+                answer="I work at Federico II.",
+            )
+        )
+        client = FakeQualificationClient("not json")
+        with mock.patch.object(
+            cli.ntfy, "send_run_summary", side_effect=posted.append
+        ):
+            code, out, err = self.call_main(
+                ["--config", self.config_path],
+                lambda: driver,
+                qualifier_factory=lambda config: location.ProfileQualifier(client),
+            )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(posted), 1)
+        summary = posted[0]
+        self.assertEqual(summary.stop_reason, "qualification_failed")
+        self.assertFalse(summary.clean)
+        self.assertEqual(summary.likes_sent, 0)
+        self.assertIsNotNone(summary.log_path)
+
+    def test_dry_run_and_inspect_send_no_summary_notification(self):
+        for label, argv in (
+            ("dry-run", ["--dry-run", "--config", self.config_path]),
+            ("inspect", ["--inspect-profile", "--config", self.config_path]),
+        ):
+            with self.subTest(mode=label):
+                driver = FakeDriver(discover_nodes())
+                with mock.patch.object(
+                    cli.ntfy, "send_run_summary"
+                ) as send_mock:
+                    self.call_main(
+                        argv,
+                        lambda: driver,
+                        qualifier_factory=lambda config: location.ProfileQualifier(
+                            None
+                        ),
+                    )
+                send_mock.assert_not_called()
+
+    def test_preflight_failure_sends_no_summary_notification(self):
+        driver = FakeDriver(unknown_nodes())
+        with mock.patch.object(cli.ntfy, "send_run_summary") as send_mock:
+            code, out, err = self.call_main(
+                ["--config", self.config_path], lambda: driver
+            )
+        self.assertNotEqual(code, 0)
+        send_mock.assert_not_called()
+
+    def test_uncaught_exception_sends_no_summary_notification(self):
+        driver = FakeDriver(discover_nodes())
+        with mock.patch.object(
+            cli.runner, "run", side_effect=RuntimeError("boom")
+        ), mock.patch.object(cli.ntfy, "send_run_summary") as send_mock:
+            with self.assertRaises(RuntimeError):
+                self.call_main(
+                    ["--config", self.config_path], lambda: driver
+                )
+        send_mock.assert_not_called()
+
+    def test_summary_config_warning_is_sanitized_and_keeps_exit_code(self):
+        driver = self.live_limit_driver()
+        with mock.patch.object(cli.ntfy, "load_ntfy_url", return_value=None):
+            code, out, err = self.call_main(
+                ["--config", self.config_path],
+                lambda: driver,
+                qualifier_factory=lambda config: location.ProfileQualifier(None),
+            )
+        self.assertEqual(code, 0, err)
+        self.assertIn("Summary", out)
+        self.assertIn("Stop reason: limit_reached", out)
+        self.assertIn("ntfy: HINGE_NTFY_URL is not configured", err)
+        self.assertIn("run summary notification skipped", err)
+
+    def test_summary_delivery_failure_is_sanitized_and_keeps_failure_exit(self):
+        driver = FakeDriver(
+            discover_nodes(
+                name="Sofia",
+                topic="Work",
+                answer="I work at Federico II.",
+            )
+        )
+        client = FakeQualificationClient("not json")
+        secret_url = "ntfy://alice:secretpass@ntfy.example/casa"
+        with mock.patch.object(
+            cli.ntfy, "load_ntfy_url", return_value=secret_url
+        ), mock.patch.object(
+            cli.ntfy,
+            "send_message",
+            side_effect=ntfy.NtfyDeliveryError("ntfy network error"),
+        ):
+            code, out, err = self.call_main(
+                ["--config", self.config_path],
+                lambda: driver,
+                qualifier_factory=lambda config: location.ProfileQualifier(client),
+            )
+        self.assertNotEqual(code, 0)
+        self.assertIn("Summary", out)
+        self.assertIn("Stop reason: qualification_failed", out)
+        self.assertIn("run summary notification failed (ntfy network error)", err)
+        for forbidden in ("alice", "secretpass", "ntfy://", "ntfy.example"):
+            self.assertNotIn(forbidden, out)
+            self.assertNotIn(forbidden, err)
+
+    def test_unexpected_summary_error_is_sanitized_and_best_effort(self):
+        driver = self.live_limit_driver()
+        with mock.patch.object(
+            cli.ntfy,
+            "send_run_summary",
+            side_effect=RuntimeError("secretpass leaked"),
+        ):
+            code, out, err = self.call_main(
+                ["--config", self.config_path],
+                lambda: driver,
+                qualifier_factory=lambda config: location.ProfileQualifier(None),
+            )
+        self.assertEqual(code, 0, err)
+        self.assertIn("Summary", out)
+        self.assertIn("Stop reason: limit_reached", out)
+        self.assertIn("ntfy: run summary notification failed", err)
+        self.assertNotIn("secretpass", err)
 
 
 if __name__ == "__main__":

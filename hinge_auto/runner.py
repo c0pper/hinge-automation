@@ -13,9 +13,11 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from hinge_auto import (
     audit_log,
+    compatibility as compatibility_mod,
     location as location_mod,
     openers as openers_mod,
     profile as profile_mod,
+    profile_photo as profile_photo_mod,
     progress as progress_mod,
     ranker as ranker_mod,
     result_cache,
@@ -39,6 +41,40 @@ SCROLL_TOP_QUICK_END = SCROLL_TOP_END
 SCROLL_TOP_QUICK_DURATION_MS = 100
 HORIZONTAL_SCROLL_DURATION_MS = 300
 DEFAULT_MAX_HORIZONTAL_SCROLLS = 16
+BASE_SCREEN_WIDTH = 1080
+BASE_SCREEN_HEIGHT = 2400
+
+
+def _screen_size(driver: Any) -> tuple[int, int]:
+    getter = getattr(driver, "screen_size", None)
+    if callable(getter):
+        try:
+            size = getter()
+        except Exception:
+            size = None
+        if (
+            isinstance(size, tuple)
+            and len(size) == 2
+            and all(isinstance(value, int) and value > 0 for value in size)
+        ):
+            return size
+    return (BASE_SCREEN_WIDTH, BASE_SCREEN_HEIGHT)
+
+
+def vertical_scroll_points(driver: Any) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Return a downward-content swipe scaled to the current display."""
+    width, height = _screen_size(driver)
+    x = max(1, width // 2)
+    start_y = int(round(height * 1700 / BASE_SCREEN_HEIGHT))
+    end_y = int(round(height * 700 / BASE_SCREEN_HEIGHT))
+    return (x, start_y), (x, end_y)
+
+
+def top_scroll_points(driver: Any) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Return an upward-content (scroll-to-top) swipe scaled to the display."""
+    start, end = vertical_scroll_points(driver)
+    return end, start
+
 
 STOP_LIMIT_REACHED = "limit_reached"
 STOP_MAX_LIKES_REACHED = "max_likes_reached"
@@ -82,6 +118,9 @@ class Config:
     qualification: QualificationConfig
     openers: tuple[openers_mod.OpenerExample, ...]
     sender: openers_mod.SenderPersona
+    compatibility: compatibility_mod.CompatibilityConfig = field(
+        default_factory=compatibility_mod.CompatibilityConfig
+    )
     max_likes: int = 8
     settle_delay_sec: float = 0.5
     timeout_sec: float = 10.0
@@ -157,11 +196,60 @@ def _parse_qualification(data: Mapping[str, Any]) -> QualificationConfig:
     )
 
 
+def _parse_compatibility(
+    data: Mapping[str, Any],
+) -> compatibility_mod.CompatibilityConfig:
+    compatibility = data.get("compatibility")
+    if not isinstance(compatibility, dict):
+        raise ConfigError("config.compatibility must be an object")
+    allowed = {"model", "timeout_sec", "soft"}
+    keys = set(compatibility)
+    if keys != allowed:
+        missing = sorted(allowed - keys)
+        extra = sorted(keys - allowed)
+        details = []
+        if missing:
+            details.append("missing " + ", ".join(missing))
+        if extra:
+            details.append("unknown " + ", ".join(extra))
+        raise ConfigError(
+            "config.compatibility must contain exactly model, timeout_sec, "
+            "and soft (" + "; ".join(details) + ")"
+        )
+    model = compatibility.get("model")
+    if not isinstance(model, str) or not model.strip():
+        raise ConfigError(
+            "config.compatibility.model must be a non-empty string"
+        )
+    timeout = compatibility.get("timeout_sec")
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or timeout <= 0
+    ):
+        raise ConfigError(
+            "config.compatibility.timeout_sec must be a number > 0"
+        )
+    soft = compatibility.get("soft")
+    if not isinstance(soft, list) or not all(
+        isinstance(item, str) and item.strip() for item in soft
+    ):
+        raise ConfigError(
+            "config.compatibility.soft must be a list of non-empty strings"
+        )
+    return compatibility_mod.CompatibilityConfig(
+        model=model.strip(),
+        timeout_sec=float(timeout),
+        soft=tuple(item.strip() for item in soft),
+    )
+
+
 def config_from_dict(data: Any) -> Config:
     if not isinstance(data, dict):
         raise ConfigError("config must be a JSON object")
 
     qualification = _parse_qualification(data)
+    compatibility = _parse_compatibility(data)
 
     try:
         parsed_openers = openers_mod.parse_opener_examples(data.get("openers"))
@@ -218,6 +306,7 @@ def config_from_dict(data: Any) -> Config:
         qualification=qualification,
         openers=parsed_openers,
         sender=sender,
+        compatibility=compatibility,
         max_likes=max_likes,
         settle_delay_sec=_require_number(data, "settle_delay_sec", 0.5),
         timeout_sec=_require_number(data, "timeout_sec", 10.0),
@@ -274,6 +363,7 @@ class ExtractionResult:
     top_reached: bool = True
     capture_dir: str | None = None
     photo_screenshots: dict[str, str] = field(default_factory=dict)
+    profile_photo_png: bytes | None = None
 
 
 @dataclass
@@ -290,6 +380,19 @@ def _stable_signature(nodes: Sequence[ui.Node]) -> list[str]:
     return [token.label for token in profile_mod.extract_stable_tokens(nodes)]
 
 
+def _top_signature(nodes: Sequence[ui.Node]) -> list[tuple[str, int]]:
+    """Stable content labels plus their vertical positions.
+
+    A partial swipe can keep the same visible labels while shifting them
+    vertically; comparing only labels would falsely declare the profile top
+    reached mid-scroll.
+    """
+    return [
+        (token.label, token.y)
+        for token in profile_mod.extract_stable_tokens(nodes)
+    ]
+
+
 def _quick_scroll_to_top_steps(
     driver: Any,
     config: Config,
@@ -299,11 +402,12 @@ def _quick_scroll_to_top_steps(
     sleep: Callable[[float], None],
 ) -> Iterator[tuple[list[ui.Node], str, bool]]:
     """Yield nodes, screen state, and top-stability after each quick swipe."""
-    previous = _stable_signature(start_nodes)
+    previous = _top_signature(start_nodes)
+    top_start, top_end = top_scroll_points(driver)
     for _ in range(max_attempts):
         driver.swipe(
-            SCROLL_TOP_QUICK_START,
-            SCROLL_TOP_QUICK_END,
+            top_start,
+            top_end,
             SCROLL_TOP_QUICK_DURATION_MS,
         )
         if config.settle_delay_sec > 0:
@@ -313,7 +417,7 @@ def _quick_scroll_to_top_steps(
         if next_state != states.DISCOVER_PROFILE:
             yield next_nodes, next_state, False
             return
-        next_signature = _stable_signature(next_nodes)
+        next_signature = _top_signature(next_nodes)
         stable = next_signature == previous
         yield next_nodes, next_state, stable
         if stable:
@@ -485,6 +589,7 @@ def extract_full_profile(
     *,
     nodes: Sequence[ui.Node] | None = None,
     capture_photos: bool = False,
+    capture_profile_photo: bool = False,
     ensure_top: bool = False,
     sleep: Callable[[float], None] = time.sleep,
 ) -> ExtractionResult:
@@ -526,6 +631,29 @@ def extract_full_profile(
     heading_only: dict[str, str] = {}
     capture_dir: Path | None = None
     capture_counter = 0
+    profile_photo_png: bytes | None = None
+    profile_photo_attempted = False
+
+    def maybe_capture_profile_photo(snapshot: Sequence[ui.Node]) -> None:
+        nonlocal profile_photo_png, profile_photo_attempted
+        if not capture_profile_photo or profile_photo_attempted:
+            return
+        card = profile_photo_mod.find_top_photo_card(snapshot)
+        if card is None:
+            return
+        profile_photo_attempted = True
+        try:
+            with tempfile.TemporaryDirectory(
+                prefix="hinge-profile-photo-"
+            ) as temp_dir:
+                target = Path(temp_dir) / "screen.png"
+                driver.screenshot(target)
+                image_bytes = target.read_bytes()
+            profile_photo_png = profile_photo_mod.build_thumbnail_png(
+                image_bytes, card.bounds
+            )
+        except Exception:
+            profile_photo_png = None
 
     def maybe_capture(snapshot: Sequence[ui.Node]) -> None:
         nonlocal capture_dir, capture_counter
@@ -554,6 +682,7 @@ def extract_full_profile(
                 heading_only[key] = str(target)
 
     maybe_capture(current)
+    maybe_capture_profile_photo(current)
     consecutive_empty = 0
     complete = False
     scrolls = 0
@@ -591,13 +720,14 @@ def extract_full_profile(
     stitched = profile_mod.stitch_snapshots(
         [profile_mod.ordered_tokens(snapshot) for snapshot in snapshots]
     )
+    scroll_start, scroll_end = vertical_scroll_points(driver)
 
     while not aborted and scrolls < config.max_scrolls:
         pre_state = states.classify_screen(current, config.limit_markers)
         if pre_state != states.DISCOVER_PROFILE:
             final_state = pre_state
             break
-        driver.swipe(SCROLL_START, SCROLL_END, SCROLL_DURATION_MS)
+        driver.swipe(scroll_start, scroll_end, SCROLL_DURATION_MS)
         scrolls += 1
         if config.settle_delay_sec > 0:
             sleep(config.settle_delay_sec)
@@ -609,6 +739,7 @@ def extract_full_profile(
         current = next_nodes
         snapshots.append(current)
         maybe_capture(current)
+        maybe_capture_profile_photo(current)
         restored, scan_state = explore_horizontal(current)
         if scan_state != states.DISCOVER_PROFILE:
             final_state = scan_state
@@ -648,6 +779,7 @@ def extract_full_profile(
         top_reached=top_reached,
         capture_dir=str(capture_dir) if capture_dir is not None else None,
         photo_screenshots=captured,
+        profile_photo_png=profile_photo_png,
     )
 
 
@@ -673,6 +805,23 @@ def default_ranker(config: Config) -> Any:
             timeout_sec=config.ranker_timeout_sec,
         ),
         result_cache.ModelResultCache(config.artifacts_dir),
+    )
+
+
+def default_compatibility(config: Config) -> Any:
+    """Create the production compatibility evaluator with local caching."""
+    compatibility = config.compatibility
+    evaluator = compatibility_mod.ProfileCompatibilityEvaluator(
+        ranker_mod.OpenCodeClient(),
+        model=compatibility.model,
+        timeout_sec=compatibility.timeout_sec,
+        soft=compatibility.soft,
+    )
+    return result_cache.CachedCompatibilityEvaluator(
+        evaluator,
+        result_cache.ModelResultCache(config.artifacts_dir),
+        model=compatibility.model,
+        soft=compatibility.soft,
     )
 
 
@@ -730,6 +879,25 @@ def _qualification_fields(
     }
 
 
+def _compatibility_fields(
+    compatibility: Any,
+) -> dict[str, Any]:
+    return {
+        "compatibility_source": compatibility.source,
+        "compatibility_verdict": compatibility.verdict,
+        "compatibility_evidence": list(compatibility.evidence),
+        "compatibility_reason": compatibility.reason,
+    }
+
+
+def _format_compatibility_log(compatibility: Any) -> str:
+    evidence = "; ".join(compatibility.evidence) or "(none)"
+    return (
+        f"source={compatibility.source} | verdict={compatibility.verdict} "
+        f"| evidence={evidence} | reason={compatibility.reason}"
+    )
+
+
 def _format_location_lines(report: Any) -> list[str]:
     cues = "; ".join(report.cues) if report.cues else "(none)"
     evidence = "; ".join(report.evidence) if report.evidence else "(none)"
@@ -783,6 +951,11 @@ class DryRunReport:
     stop_reason: str | None = None
     selected_prompt_kind: str = ""
     selected_prompt_topic: str = ""
+    compatibility_source: str = ""
+    compatibility_verdict: str = ""
+    compatibility_evidence: list[str] = field(default_factory=list)
+    compatibility_reason: str = ""
+    compatibility_failure: str = ""
 
     @property
     def qualification_source(self) -> str:
@@ -812,6 +985,35 @@ class DryRunReport:
         lines.append(f"Profile: {self.profile_name or '(unknown)'}")
         lines.append(f"Qualified: {'yes' if self.qualified else 'no'}")
         lines.extend(_format_location_lines(self))
+        if any(
+            (
+                self.compatibility_source,
+                self.compatibility_verdict,
+                self.compatibility_evidence,
+                self.compatibility_reason,
+            )
+        ):
+            evidence = (
+                "; ".join(self.compatibility_evidence) or "(none)"
+            )
+            lines.append(
+                "Compatibility source: "
+                f"{self.compatibility_source or '(none)'}"
+            )
+            lines.append(
+                "Compatibility verdict: "
+                f"{self.compatibility_verdict or '(none)'}"
+            )
+            lines.append(f"Compatibility evidence: {evidence}")
+            lines.append(
+                "Compatibility reason: "
+                f"{self.compatibility_reason or '(none)'}"
+            )
+        if self.compatibility_failure:
+            lines.append(
+                "Compatibility failure: "
+                f"{compatibility_mod.format_failure_kinds([self.compatibility_failure])}"
+            )
         if self.selected_prompt_topic:
             lines.append(
                 "Selected prompt: "
@@ -912,12 +1114,16 @@ def dry_run(
     nodes: Sequence[ui.Node] | None = None,
     ranker: Any | None = None,
     qualifier: Any | None = None,
+    compatibility: Any | None = None,
     progress: progress_mod.ProgressLog | None = None,
 ) -> DryRunReport:
     """Extract the full profile read-only, rank qualified profiles, and report."""
     active_ranker = ranker if ranker is not None else default_ranker(config)
     active_qualifier = (
         qualifier if qualifier is not None else default_qualifier(config)
+    )
+    active_compatibility = (
+        compatibility if compatibility is not None else default_compatibility(config)
     )
     run_started = time.monotonic()
     if progress is not None:
@@ -1005,6 +1211,48 @@ def dry_run(
                 complete=extraction.complete,
                 scrolls=extraction.scrolls,
             )
+        compat_started = time.monotonic()
+        if progress is not None:
+            progress.log(
+                f"Profile {profile_label}: checking profile compatibility…"
+            )
+        compat_fields: dict[str, Any]
+        try:
+            compatibility_result = active_compatibility.evaluate(
+                profile, sender=config.sender
+            )
+        except Exception as exc:
+            failure = compatibility_mod.failure_kind(exc)
+            if progress is not None:
+                progress.log(
+                    f"Profile {profile_label}: compatibility failed "
+                    f"({compatibility_mod.format_failure_kinds([failure])}) "
+                    f"({time.monotonic() - compat_started:.2f}s); "
+                    "continuing without compatibility verdict"
+                )
+            compat_fields = {"compatibility_failure": failure}
+        else:
+            if progress is not None:
+                progress.log(
+                    f"Profile {profile_label}: compatibility "
+                    f"{compatibility_result.verdict} | "
+                    f"{_format_compatibility_log(compatibility_result)} "
+                    f"({time.monotonic() - compat_started:.2f}s)"
+                )
+            compat_fields = _compatibility_fields(compatibility_result)
+            if not compatibility_mod.verdict_allows_like(
+                compatibility_result.verdict
+            ):
+                return DryRunReport(
+                    profile_name=profile.name,
+                    qualified=True,
+                    **fields,
+                    **compat_fields,
+                    opener=None,
+                    screen_state=extraction.screen_state,
+                    complete=extraction.complete,
+                    scrolls=extraction.scrolls,
+                )
         r_started = time.monotonic()
         if progress is not None:
             progress.log(
@@ -1028,6 +1276,7 @@ def dry_run(
                 profile_name=profile.name,
                 qualified=True,
                 **fields,
+                **compat_fields,
                 opener=None,
                 screen_state=extraction.screen_state,
                 complete=extraction.complete,
@@ -1039,6 +1288,7 @@ def dry_run(
                 profile_name=profile.name,
                 qualified=False,
                 **fields,
+                **compat_fields,
                 opener=None,
                 screen_state=extraction.screen_state,
                 complete=extraction.complete,
@@ -1090,6 +1340,7 @@ def dry_run(
                 profile_name=profile.name,
                 qualified=True,
                 **fields,
+                **compat_fields,
                 opener=None,
                 screen_state=extraction.screen_state,
                 complete=extraction.complete,
@@ -1110,6 +1361,7 @@ def dry_run(
             profile_name=profile.name,
             qualified=True,
             **fields,
+            **compat_fields,
             opener=selected_opener,
             screen_state=extraction.screen_state,
             complete=extraction.complete,
@@ -1236,6 +1488,7 @@ class RunResult:
     stop_reason: str = ""
     screenshot_path: str | None = None
     log_path: str | None = None
+    compatibility_failures: list[str] = field(default_factory=list)
 
     def format_summary(self) -> str:
         lines = [
@@ -1245,8 +1498,18 @@ class RunResult:
             f"Skipped: {self.skipped}",
             f"Likes sent: {self.likes_sent}",
             f"Stop reason: {self.stop_reason}",
-            f"Screenshot: {self.screenshot_path or '(none)'}",
         ]
+        if self.compatibility_failures:
+            label = (
+                "Compatibility failure"
+                if len(self.compatibility_failures) == 1
+                else "Compatibility failures"
+            )
+            lines.append(
+                f"{label}: "
+                f"{compatibility_mod.format_failure_kinds(self.compatibility_failures)}"
+            )
+        lines.append(f"Screenshot: {self.screenshot_path or '(none)'}")
         if self.log_path:
             lines.append(f"Log: {self.log_path}")
         return "\n".join(lines)
@@ -1265,6 +1528,7 @@ class Runner:
         clock: Callable[[], float] = time.monotonic,
         ranker: Any | None = None,
         qualifier: Any | None = None,
+        compatibility: Any | None = None,
         audit_writer: audit_log.AuditWriter | None = None,
         progress: progress_mod.ProgressLog | None = None,
     ) -> None:
@@ -1282,6 +1546,11 @@ class Runner:
         self.ranker = ranker if ranker is not None else default_ranker(config)
         self.qualifier = (
             qualifier if qualifier is not None else default_qualifier(config)
+        )
+        self.compatibility = (
+            compatibility
+            if compatibility is not None
+            else default_compatibility(config)
         )
         self.audit_writer = (
             audit_writer
@@ -1324,6 +1593,22 @@ class Runner:
             return
         self._audit_write(record.to_dict(status))
 
+    def _save_profile_photo(
+        self, extraction: ExtractionResult, sequence: int
+    ) -> str | None:
+        if not extraction.profile_photo_png:
+            return None
+        try:
+            run_id = Path(self.audit_writer.target_path).stem
+            return profile_photo_mod.save_thumbnail(
+                self.config.artifacts_dir,
+                run_id,
+                sequence,
+                extraction.profile_photo_png,
+            )
+        except Exception:
+            return None
+
     def _stop(
         self,
         result: RunResult,
@@ -1355,14 +1640,46 @@ class Runner:
         result.log_path = self.audit_writer.path
         return result
 
-    def _wait_for_screen(
-        self, accepted: set[str]
-    ) -> tuple[str, list[ui.Node]]:
+    def _wait_for_composer(self) -> tuple[str, list[ui.Node]]:
+        """Wait for the like composer, scrolling clipped controls into view."""
         deadline = self._clock() + self.config.timeout_sec
+        scroll_attempts = 0
+        max_scroll_attempts = 3
         while True:
             nodes = self.driver.dump()
             state = states.classify_screen(nodes, self.config.limit_markers)
-            if state in accepted or state == states.LIMIT_PROMPT:
+            if state == states.LIMIT_PROMPT:
+                return state, nodes
+            if state == states.LIKE_COMPOSER:
+                input_node = states.find_label(
+                    nodes, states.COMPOSER_INPUT_PATTERNS
+                )
+                send_node = states.find_label(nodes, states.SEND_PATTERNS)
+                controls = [
+                    node
+                    for node in (input_node, send_node)
+                    if node is not None
+                ]
+                needs_scroll = any(
+                    not states.is_safe_tap_target(node, nodes)
+                    for node in controls
+                )
+            else:
+                needs_scroll = (
+                    state in (states.DISCOVER_PROFILE, states.UNKNOWN_SCREEN)
+                    and states.has_label(
+                        nodes, states.COMPOSER_INPUT_PATTERNS
+                    )
+                )
+            if needs_scroll and self._clock() < deadline:
+                if scroll_attempts >= max_scroll_attempts:
+                    return state, nodes
+                scroll_start, scroll_end = vertical_scroll_points(self.driver)
+                self.driver.swipe(scroll_start, scroll_end, SCROLL_DURATION_MS)
+                self._settle()
+                scroll_attempts += 1
+                continue
+            if state == states.LIKE_COMPOSER and not needs_scroll:
                 return state, nodes
             if self._clock() >= deadline:
                 return state, nodes
@@ -1442,11 +1759,12 @@ class Runner:
         # Then scan downward until the selected card and its control appear.
         empty_scrolls = 0
         previous = signature(current)
+        scroll_start, scroll_end = vertical_scroll_points(self.driver)
         for _ in range(self.config.max_scrolls):
             state = states.classify_screen(current, self.config.limit_markers)
             if state != states.DISCOVER_PROFILE:
                 return None, current, state
-            self.driver.swipe(SCROLL_START, SCROLL_END, SCROLL_DURATION_MS)
+            self.driver.swipe(scroll_start, scroll_end, SCROLL_DURATION_MS)
             self._settle()
             current = list(self.driver.dump())
             state = states.classify_screen(current, self.config.limit_markers)
@@ -1465,11 +1783,72 @@ class Runner:
                 break
         return None, current, states.DISCOVER_PROFILE
 
+    def _restore_ime(self) -> None:
+        restore = getattr(self.driver, "restore_ime", None)
+        if not callable(restore):
+            return
+        try:
+            restored = restore()
+        except Exception:
+            self._log("Warning: failed to restore previous keyboard IME")
+            return
+        if restored:
+            self._log("Restored previous keyboard IME")
+
+    def _skip_profile(
+        self,
+        result: RunResult,
+        record: audit_log.ProfileAuditRecord,
+        *,
+        profile_number: int,
+        profile_label: str,
+        reason_text: str,
+        extraction: ExtractionResult,
+        top_nodes: Sequence[ui.Node],
+        top_profile: profile_mod.Profile,
+    ) -> tuple[RunResult | None, list[ui.Node] | None]:
+        result.skipped += 1
+        skip_node = states.find_label(extraction.nodes, states.SKIP_PATTERN)
+        if skip_node is None:
+            skip_node = states.find_label(top_nodes, states.SKIP_PATTERN)
+        if skip_node is None:
+            return self._stop(result, STOP_UNKNOWN_SCREEN, record), None
+        skip_started = self._clock()
+        self._log(
+            f"Profile #{profile_number} {profile_label}: skipping "
+            f"({reason_text})…"
+        )
+        before_key = top_profile.identity()
+        self.driver.tap(skip_node)
+        self._settle()
+        outcome, last_state, next_nodes = self._wait_for_profile_change(
+            before_key
+        )
+        if outcome == "timeout":
+            self._log(
+                f"Profile #{profile_number} {profile_label}: skip not "
+                f"confirmed (state={last_state}) "
+                f"({self._elapsed(skip_started):.2f}s)"
+            )
+            reason = (
+                STOP_UNKNOWN_SCREEN
+                if last_state == states.UNKNOWN_SCREEN
+                else STOP_SKIP_UNCONFIRMED
+            )
+            return self._stop(result, reason, record), None
+        self._log(
+            f"Profile #{profile_number} {profile_label}: skip confirmed "
+            f"({self._elapsed(skip_started):.2f}s)"
+        )
+        self._write_profile(record, "skipped")
+        return None, next_nodes
+
     def run(self) -> RunResult:
         started = self._clock()
         self._log(
             f"Live run started | max_likes={self.max_likes} "
             f"| qualifier={self.config.qualification.model} "
+            f"| compatibility={self.config.compatibility.model} "
             f"| ranker={self.config.ranker_model}"
         )
         try:
@@ -1489,6 +1868,7 @@ class Runner:
             )
             return result
         finally:
+            self._restore_ime()
             try:
                 self.audit_writer.close()
             except Exception:
@@ -1522,11 +1902,13 @@ class Runner:
                 config=self.config,
                 nodes=nodes,
                 capture_photos=True,
+                capture_profile_photo=True,
                 ensure_top=True,
                 sleep=self._sleep,
             )
             extraction_elapsed = self._elapsed(extraction_started)
             try:
+                photo = self._save_profile_photo(extraction, profile_number)
                 if extraction.screen_state != states.DISCOVER_PROFILE:
                     self._log(
                         f"Profile #{profile_number}: extraction stopped on "
@@ -1539,6 +1921,7 @@ class Runner:
                         profile=extraction.profile,
                         complete=extraction.complete,
                         scrolls=extraction.scrolls,
+                        photo=photo,
                     )
                     if extraction.screen_state == states.LIMIT_PROMPT:
                         return self._stop(
@@ -1558,6 +1941,7 @@ class Runner:
                         profile=extraction.profile,
                         complete=extraction.complete,
                         scrolls=extraction.scrolls,
+                        photo=photo,
                     )
                     return self._stop(
                         result, STOP_PROFILE_TOP_FAILED, profile_record
@@ -1583,6 +1967,7 @@ class Runner:
                     profile=profile,
                     complete=extraction.complete,
                     scrolls=extraction.scrolls,
+                    photo=photo,
                 )
                 top_nodes = extraction.start_nodes or list(nodes)
                 top_profile = states.extract_profile(top_nodes)
@@ -1611,50 +1996,65 @@ class Runner:
                 profile_record.set_qualification(qualification)
 
                 if not qualification.qualified:
-                    result.skipped += 1
-                    skip_node = states.find_label(
-                        extraction.nodes, states.SKIP_PATTERN
+                    stopped, pending_nodes = self._skip_profile(
+                        result,
+                        profile_record,
+                        profile_number=profile_number,
+                        profile_label=profile_label,
+                        reason_text="not qualified",
+                        extraction=extraction,
+                        top_nodes=top_nodes,
+                        top_profile=top_profile,
                     )
-                    if skip_node is None:
-                        skip_node = states.find_label(
-                            top_nodes, states.SKIP_PATTERN
-                        )
-                    if skip_node is None:
-                        return self._stop(
-                            result, STOP_UNKNOWN_SCREEN, profile_record
-                        )
-                    skip_started = self._clock()
-                    self._log(
-                        f"Profile #{profile_number} {profile_label}: skipping "
-                        "(not qualified)…"
-                    )
-                    before_key = top_profile.identity()
-                    self.driver.tap(skip_node)
-                    self._settle()
-                    outcome, last_state, next_nodes = self._wait_for_profile_change(
-                        before_key
-                    )
-                    if outcome == "timeout":
-                        self._log(
-                            f"Profile #{profile_number} {profile_label}: skip not "
-                            f"confirmed (state={last_state}) "
-                            f"({self._elapsed(skip_started):.2f}s)"
-                        )
-                        reason = (
-                            STOP_UNKNOWN_SCREEN
-                            if last_state == states.UNKNOWN_SCREEN
-                            else STOP_SKIP_UNCONFIRMED
-                        )
-                        return self._stop(result, reason, profile_record)
-                    self._log(
-                        f"Profile #{profile_number} {profile_label}: skip confirmed "
-                        f"({self._elapsed(skip_started):.2f}s)"
-                    )
-                    self._write_profile(profile_record, "skipped")
-                    pending_nodes = next_nodes
+                    if stopped is not None:
+                        return stopped
                     continue
 
                 result.qualified += 1
+                compatibility_started = self._clock()
+                self._log(
+                    f"Profile #{profile_number} {profile_label}: checking "
+                    "profile compatibility…"
+                )
+                try:
+                    compatibility = self.compatibility.evaluate(
+                        profile, sender=self.config.sender
+                    )
+                except Exception as exc:
+                    failure = compatibility_mod.failure_kind(exc)
+                    result.compatibility_failures.append(failure)
+                    self._log(
+                        f"Profile #{profile_number} {profile_label}: "
+                        f"compatibility failed "
+                        f"({compatibility_mod.format_failure_kinds([failure])}) "
+                        f"({self._elapsed(compatibility_started):.2f}s); "
+                        "continuing to ranking and like"
+                    )
+                else:
+                    self._log(
+                        f"Profile #{profile_number} {profile_label}: compatibility "
+                        f"{compatibility.verdict} | "
+                        f"{_format_compatibility_log(compatibility)} "
+                        f"({self._elapsed(compatibility_started):.2f}s)"
+                    )
+                    profile_record.set_compatibility(compatibility)
+                    if not compatibility_mod.verdict_allows_like(
+                        compatibility.verdict
+                    ):
+                        stopped, pending_nodes = self._skip_profile(
+                            result,
+                            profile_record,
+                            profile_number=profile_number,
+                            profile_label=profile_label,
+                            reason_text="compatibility rejected",
+                            extraction=extraction,
+                            top_nodes=top_nodes,
+                            top_profile=top_profile,
+                        )
+                        if stopped is not None:
+                            return stopped
+                        continue
+
                 ranking_started = self._clock()
                 self._log(
                     f"Profile #{profile_number} {profile_label}: ranking prompts "
@@ -1786,9 +2186,7 @@ class Runner:
                 self._settle()
 
                 composer_started = self._clock()
-                composer_state, composer_nodes = self._wait_for_screen(
-                    {states.LIKE_COMPOSER}
-                )
+                composer_state, composer_nodes = self._wait_for_composer()
                 if composer_state == states.LIMIT_PROMPT:
                     return self._stop(
                         result, STOP_LIMIT_REACHED, profile_record
@@ -1829,15 +2227,6 @@ class Runner:
                 )
                 self.driver.type_text(opener_text)
                 self._settle()
-                hide_keyboard = getattr(
-                    self.driver, "hide_soft_keyboard", None
-                )
-                if callable(hide_keyboard) and hide_keyboard():
-                    self._log(
-                        f"Profile #{profile_number} {profile_label}: "
-                        "dismissed soft keyboard before Send"
-                    )
-                    self._settle()
 
                 after_type_nodes = self.driver.dump()
                 after_type_state = states.classify_screen(
@@ -1935,6 +2324,16 @@ class Runner:
                         )
                     except Exception:
                         pass
+                forget_compatibility = getattr(
+                    self.compatibility, "forget", None
+                )
+                if callable(forget_compatibility):
+                    try:
+                        forget_compatibility(
+                            profile, sender=self.config.sender
+                        )
+                    except Exception:
+                        pass
                 pending_nodes = post_nodes
             finally:
                 cleanup_photo_captures(extraction.capture_dir)
@@ -1949,6 +2348,7 @@ def run(
     clock: Callable[[], float] = time.monotonic,
     ranker: Any | None = None,
     qualifier: Any | None = None,
+    compatibility: Any | None = None,
     audit_writer: audit_log.AuditWriter | None = None,
     progress: progress_mod.ProgressLog | None = None,
 ) -> RunResult:
@@ -1960,6 +2360,7 @@ def run(
         clock=clock,
         ranker=ranker,
         qualifier=qualifier,
+        compatibility=compatibility,
         audit_writer=audit_writer,
         progress=progress,
     ).run()

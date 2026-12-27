@@ -171,6 +171,18 @@ class ProfileAuditRecordTests(unittest.TestCase):
                     {"label": "Age", "value": "28"},
                     {"label": "Lives in", "value": "Napoli"},
                 ],
+                "prompts": [
+                    {
+                        "kind": "text",
+                        "topic": "Il mio posto preferito",
+                        "answer": "Sono curiosa.",
+                    },
+                    {
+                        "kind": "option",
+                        "topic": "Due verità",
+                        "options": ["Amo la cucina", "Ho un gatto"],
+                    },
+                ],
                 "extraction": {"complete": True, "scrolls": 3},
                 "qualification": {
                     "source": "deterministic",
@@ -179,6 +191,7 @@ class ProfileAuditRecordTests(unittest.TestCase):
                     "evidence": ["Lives in: Napoli"],
                     "reason": "Test qualifier reason.",
                 },
+                "compatibility": None,
                 "ranking": {
                     "order": [
                         {
@@ -223,14 +236,89 @@ class ProfileAuditRecordTests(unittest.TestCase):
         )
         record.set_qualification(_qualification(qualified=False))
         data = record.to_dict("skipped")
+        self.assertIsNone(data["compatibility"])
         self.assertIsNone(data["ranking"])
         self.assertIsNone(data["selected_prompt"])
         self.assertIsNone(data["opener"])
         self.assertEqual(data["status"], "skipped")
         self.assertEqual(data["profile_name"], "Alex")
+        self.assertEqual(
+            data["prompts"],
+            [
+                {
+                    "kind": "option",
+                    "topic": "Due verità",
+                    "options": ["Amo la cucina", "Ho un gatto"],
+                }
+            ],
+        )
         self.assertEqual(data["extraction"], {"complete": False, "scrolls": 5})
         self.assertEqual(data["qualification"]["verdict"], "not_campania")
         self.assertEqual(data["qualification"]["cues"], [])
+
+    def test_compatibility_records_hard_rule_and_model_fields(self):
+        from hinge_auto import compatibility
+
+        profile = profile_mod.Profile(
+            name="Sofia",
+            prompts=(
+                profile_mod.Prompt(
+                    kind="text",
+                    topic="Il mio posto preferito",
+                    answer="Sono curiosa.",
+                ),
+            ),
+            vitals=(profile_mod.Vital("Drugs", "Yes"),),
+        )
+        record = audit_log.build_profile_record(
+            sequence=1, profile=profile, complete=True, scrolls=0
+        )
+        hard = compatibility.CompatibilityResult(
+            source="hard_rule",
+            verdict="incompatible",
+            evidence=("Drugs: Yes",),
+            reason="Substance-use hard rule rejected the profile: Drugs: Yes",
+        )
+        record.set_compatibility(hard)
+        hard_data = record.to_dict("skipped")
+        self.assertEqual(
+            hard_data["compatibility"],
+            {
+                "source": "hard_rule",
+                "verdict": "incompatible",
+                "evidence": ["Drugs: Yes"],
+                "reason": "Substance-use hard rule rejected the profile: Drugs: Yes",
+            },
+        )
+        self.assertEqual(
+            hard_data["prompts"],
+            [
+                {
+                    "kind": "text",
+                    "topic": "Il mio posto preferito",
+                    "answer": "Sono curiosa.",
+                }
+            ],
+        )
+        self.assertIsNone(hard_data["ranking"])
+        self.assertIsNone(hard_data["selected_prompt"])
+        model = compatibility.CompatibilityResult(
+            source="model",
+            verdict="unclear",
+            evidence=("Nearby", "Sparse prompts"),
+            reason="Insufficient information.",
+        )
+        record.set_compatibility(model)
+        model_data = record.to_dict("skipped")
+        self.assertEqual(
+            model_data["compatibility"],
+            {
+                "source": "model",
+                "verdict": "unclear",
+                "evidence": ["Nearby", "Sparse prompts"],
+                "reason": "Insufficient information.",
+            },
+        )
 
     def test_failure_stop_record_preserves_only_reached_stages(self):
         prompt = profile_mod.Prompt(
@@ -304,10 +392,40 @@ class ProfileAuditRecordTests(unittest.TestCase):
             data["ranking"]["order"][0]["photo_description"],
             "Una spiaggia al tramonto.",
         )
+        self.assertEqual(
+            data["prompts"],
+            [{"kind": "photo", "topic": "La mia foto"}],
+        )
         serialized = json.dumps(data, ensure_ascii=False)
         self.assertNotIn("photo-prompt-1.png", serialized)
         self.assertNotIn("/tmp/secret", serialized)
         self.assertNotIn("screenshot_path", serialized)
+        self.assertNotIn("screenshot_path", json.dumps(data["prompts"]))
+
+    def test_photo_reference_serialized_only_when_saved(self):
+        profile = profile_mod.Profile(
+            name="Sofia",
+            prompts=(profile_mod.Prompt(kind="text", topic="Topic"),),
+            vitals=(profile_mod.Vital("Age", "28"),),
+        )
+        without = audit_log.build_profile_record(
+            sequence=1, profile=profile, complete=True, scrolls=2
+        ).to_dict("skipped")
+        self.assertNotIn("photo", without)
+        with_photo = audit_log.build_profile_record(
+            sequence=1,
+            profile=profile,
+            complete=True,
+            scrolls=2,
+            photo="profile-photos/run-1/1.png",
+        ).to_dict("skipped")
+        self.assertEqual(
+            with_photo["photo"], "profile-photos/run-1/1.png"
+        )
+        self.assertEqual(
+            {key: value for key, value in with_photo.items() if key != "photo"},
+            without,
+        )
 
 
 if __name__ == "__main__":

@@ -351,5 +351,432 @@ class NtfyConfigLoadingTests(unittest.TestCase):
         self.assertNotIn("ntfy://", output)
 
 
+class DashboardUrlTests(unittest.TestCase):
+    def test_default_dashboard_url_and_root_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.env"
+            value = ntfy.load_dashboard_url(environ={}, path=missing)
+        self.assertEqual(value, "https://hinge.lainchan.cc/")
+        self.assertEqual(
+            ntfy.build_dashboard_link(value),
+            "https://hinge.lainchan.cc/",
+        )
+
+    def test_environment_dashboard_url_takes_precedence_over_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / "ntfy.env"
+            env_path.write_text(
+                "HINGE_DASHBOARD_URL=http://file-host:1111/\n",
+                encoding="utf-8",
+            )
+            os.chmod(env_path, 0o600)
+            env_value = ntfy.load_dashboard_url(
+                environ={"HINGE_DASHBOARD_URL": "http://env-host:2222/dash"},
+                path=env_path,
+            )
+            file_value = ntfy.load_dashboard_url(
+                environ={}, path=env_path
+            )
+        self.assertEqual(env_value, "http://env-host:2222/dash")
+        self.assertEqual(file_value, "http://file-host:1111/")
+
+    def test_invalid_dashboard_override_warns_and_falls_back_sanitized(self):
+        warnings = []
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.env"
+            value = ntfy.load_dashboard_url(
+                environ={
+                    "HINGE_DASHBOARD_URL": "ftp://secret-user:secretpass@bad-host/x"
+                },
+                path=missing,
+                warn=warnings.append,
+            )
+        self.assertEqual(value, "https://hinge.lainchan.cc/")
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("HINGE_DASHBOARD_URL", warnings[0])
+        self.assertNotIn("secret-user", warnings[0])
+        self.assertNotIn("secretpass", warnings[0])
+        self.assertNotIn("bad-host", warnings[0])
+
+    def test_dashboard_url_validation_accepts_http_https_and_normalizes_path(self):
+        self.assertEqual(
+            ntfy.normalize_dashboard_url("http://192.168.1.4:5535"),
+            "http://192.168.1.4:5535/",
+        )
+        self.assertEqual(
+            ntfy.normalize_dashboard_url("https://dash.example/sub"),
+            "https://dash.example/sub",
+        )
+
+    def test_dashboard_url_validation_rejects_bad_values_without_echo(self):
+        bad_urls = (
+            "",
+            "ftp://secret-host/",
+            "http://user:secretpass@host/",
+            "http://host/?x=1",
+            "http://host/#frag",
+            "http://bad host/",
+            "http://host:99999/",
+            "not a url secretpass",
+        )
+        for url in bad_urls:
+            with self.subTest(url=url):
+                with self.assertRaises(ntfy.NtfyConfigError) as ctx:
+                    ntfy.normalize_dashboard_url(url)
+                self.assertNotIn("secret", str(ctx.exception))
+                self.assertNotIn("host", str(ctx.exception))
+
+    def test_build_dashboard_link_appends_run_id_and_encodes_it(self):
+        base = "https://dash.example/sub"
+        self.assertEqual(
+            ntfy.build_dashboard_link(
+                base, "run-20261224-200000-000000"
+            ),
+            "https://dash.example/sub?run=run-20261224-200000-000000",
+        )
+        encoded = ntfy.build_dashboard_link(base, "run id&x=1")
+        self.assertEqual(
+            encoded,
+            "https://dash.example/sub?run=run+id%26x%3D1",
+        )
+
+    def test_run_id_from_log_path_accepts_only_run_jsonl_names(self):
+        self.assertEqual(
+            ntfy.run_id_from_log_path(
+                "artifacts/run-20261224-200000-000000.jsonl"
+            ),
+            "run-20261224-200000-000000",
+        )
+        self.assertIsNone(ntfy.run_id_from_log_path(None))
+        self.assertIsNone(ntfy.run_id_from_log_path(""))
+        self.assertIsNone(ntfy.run_id_from_log_path("artifacts/other.jsonl"))
+        self.assertIsNone(
+            ntfy.run_id_from_log_path(
+                "artifacts/run-20261224-200000-000000.txt"
+            )
+        )
+        self.assertIsNone(
+            ntfy.run_id_from_log_path("artifacts/run-not-a-timestamp.jsonl")
+        )
+
+
+class RunSummaryMessageTests(unittest.TestCase):
+    def make_summary(self, **overrides):
+        values = {
+            "stop_reason": "max_likes_reached",
+            "profiles_seen": 12,
+            "qualified": 3,
+            "skipped": 9,
+            "likes_sent": 3,
+            "clean": True,
+            "log_path": "artifacts/run-20261224-200000-000000.jsonl",
+            "host": "docker-vm",
+        }
+        values.update(overrides)
+        return ntfy.RunSummary(**values)
+
+    def test_clean_summary_title_body_priority_tags_and_click(self):
+        link = "http://192.168.1.4:5535/?run=run-20261224-200000-000000"
+        message = ntfy.build_summary_message(
+            self.make_summary(), dashboard_link=link
+        )
+        self.assertEqual(message.title, "Hinge run complete: 3 likes sent")
+        self.assertEqual(message.priority, "default")
+        self.assertEqual(message.tags, "white_check_mark,hinge")
+        self.assertEqual(message.click, link)
+        self.assertIn("Hinge run finished", message.body)
+        self.assertIn("Stop reason: max_likes_reached", message.body)
+        self.assertIn("Profiles seen: 12", message.body)
+        self.assertIn("Qualified: 3", message.body)
+        self.assertIn("Skipped: 9", message.body)
+        self.assertIn("Likes sent: 3", message.body)
+        self.assertIn("Host: docker-vm", message.body)
+        self.assertIn(f"Dashboard: {link}", message.body)
+
+    def test_single_like_uses_singular_title(self):
+        message = ntfy.build_summary_message(
+            self.make_summary(likes_sent=1),
+            dashboard_link="http://192.168.1.4:5535/",
+        )
+        self.assertEqual(message.title, "Hinge run complete: 1 like sent")
+
+    def test_failure_summary_title_and_presentation(self):
+        link = "http://192.168.1.4:5535/?run=run-20261224-200000-000000"
+        message = ntfy.build_summary_message(
+            self.make_summary(
+                stop_reason="qualification_failed",
+                clean=False,
+                likes_sent=0,
+            ),
+            dashboard_link=link,
+        )
+        self.assertEqual(
+            message.title, "Hinge run failed: qualification_failed"
+        )
+        self.assertEqual(message.priority, "high")
+        self.assertEqual(message.tags, "warning,hinge")
+        self.assertEqual(message.click, link)
+        self.assertIn("Stop reason: qualification_failed", message.body)
+        self.assertIn("Likes sent: 0", message.body)
+
+    def test_summary_sanitizes_host_stop_reason_and_counts(self):
+        message = ntfy.build_summary_message(
+            self.make_summary(
+                stop_reason="max_likes_reached\nTitle: spoofed",
+                host="docker-vm\nspoofed",
+                profiles_seen=-2,
+                qualified="many",
+            ),
+            dashboard_link="http://192.168.1.4:5535/",
+        )
+        self.assertNotIn("\n", message.title)
+        self.assertIn("Stop reason: max_likes_reached_Title_spoofed", message.body)
+        self.assertIn("Host: docker-vm spoofed", message.body)
+        self.assertIn("Profiles seen: 0", message.body)
+        self.assertIn("Qualified: 0", message.body)
+        self.assertNotIn("Title: spoofed\n", message.body)
+
+    def test_summary_logs_compatibility_failures(self):
+        link = "http://192.168.1.4:5535/?run=run-20261224-200000-000000"
+        message = ntfy.build_summary_message(
+            self.make_summary(compatibility_failures=("timeout",)),
+            dashboard_link=link,
+        )
+        self.assertEqual(message.title, "Hinge run complete: 3 likes sent")
+        self.assertEqual(message.priority, "default")
+        self.assertEqual(message.tags, "white_check_mark,hinge")
+        self.assertIn("Compatibility failure: timeout", message.body)
+        self.assertNotIn("Compatibility failures:", message.body)
+
+        many = ntfy.build_summary_message(
+            self.make_summary(
+                compatibility_failures=("timeout", "unavailable", "timeout")
+            ),
+            dashboard_link=link,
+        )
+        self.assertIn(
+            "Compatibility failures: timeout x2, service unavailable",
+            many.body,
+        )
+
+    def test_summary_sanitizes_compatibility_failure_values(self):
+        message = ntfy.build_summary_message(
+            self.make_summary(
+                compatibility_failures=(
+                    "timeout\nTitle: spoofed",
+                    "secretpass",
+                )
+            ),
+            dashboard_link="http://192.168.1.4:5535/",
+        )
+        self.assertIn("Compatibility failures: error x2", message.body)
+        self.assertNotIn("spoofed", message.title)
+        self.assertNotIn("spoofed", message.body)
+        self.assertNotIn("secretpass", message.body)
+
+    def test_summary_request_headers_body_and_no_secret_leakage(self):
+        target = ntfy.parse_ntfy_url(
+            "ntfy://alice:s%40cret@ntfy.example/casa"
+        )
+        link = "http://192.168.1.4:5535/?run=run-20261224-200000-000000"
+        request = ntfy.build_summary_request(
+            target,
+            self.make_summary(),
+            dashboard_link=link,
+        )
+        self.assertEqual(request.full_url, target.endpoint)
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.get_header("Title"), "Hinge run complete: 3 likes sent")
+        self.assertEqual(request.get_header("Priority"), "default")
+        self.assertEqual(request.get_header("Tags"), "white_check_mark,hinge")
+        self.assertEqual(request.get_header("Click"), link)
+        body = request.data.decode("utf-8")
+        self.assertIn(f"Dashboard: {link}", body)
+        for forbidden in (
+            "alice",
+            "s@cret",
+            "secretpass",
+            "ntfy://",
+            "Sofia",
+            "Opener",
+        ):
+            self.assertNotIn(forbidden, body)
+            self.assertNotIn(forbidden, request.get_header("Title") or "")
+
+    def test_invalid_dashboard_link_is_rejected(self):
+        for link in ("", "ftp://host/", "http://user:pass@host/", "http://bad host/"):
+            with self.subTest(link=link):
+                with self.assertRaises(ntfy.NtfyConfigError):
+                    ntfy.build_summary_message(
+                        self.make_summary(), dashboard_link=link
+                    )
+
+
+class RunSummaryDeliveryTests(unittest.TestCase):
+    def make_summary(self, **overrides):
+        values = {
+            "stop_reason": "limit_reached",
+            "profiles_seen": 4,
+            "qualified": 1,
+            "skipped": 3,
+            "likes_sent": 1,
+            "clean": True,
+            "log_path": "artifacts/run-20261224-200000-000000.jsonl",
+            "host": "docker-vm",
+        }
+        values.update(overrides)
+        return ntfy.RunSummary(**values)
+
+    def test_send_run_summary_uses_env_file_and_click_link(self):
+        secret_url = "ntfy://alice:secretpass@ntfy.example/casa"
+        captured = []
+
+        def opener(request, timeout):
+            captured.append((request, timeout))
+            return FakeResponse(200)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / "ntfy.env"
+            env_path.write_text(
+                f"HINGE_NTFY_URL={secret_url}\n"
+                "HINGE_DASHBOARD_URL=http://file-dashboard:5535\n",
+                encoding="utf-8",
+            )
+            os.chmod(env_path, 0o600)
+            warnings = []
+            sent = ntfy.send_run_summary(
+                self.make_summary(),
+                opener=opener,
+                timeout=7.5,
+                environ={},
+                env_path=env_path,
+                warn=warnings.append,
+            )
+        self.assertTrue(sent)
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(captured), 1)
+        request, timeout = captured[0]
+        self.assertEqual(timeout, 7.5)
+        expected_link = (
+            "http://file-dashboard:5535/?run=run-20261224-200000-000000"
+        )
+        self.assertEqual(request.get_header("Click"), expected_link)
+        self.assertIn(f"Dashboard: {expected_link}", request.data.decode("utf-8"))
+        self.assertEqual(
+            request.get_header("Authorization"),
+            "Basic " + base64.b64encode(b"alice:secretpass").decode("ascii"),
+        )
+
+    def test_send_run_summary_missing_config_warns_sanitized(self):
+        called = []
+
+        def opener(request, timeout):  # pragma: no cover - must not be called
+            called.append(request)
+            return FakeResponse(200)
+
+        warnings = []
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.env"
+            sent = ntfy.send_run_summary(
+                self.make_summary(),
+                opener=opener,
+                environ={},
+                env_path=missing,
+                warn=warnings.append,
+            )
+        self.assertFalse(sent)
+        self.assertEqual(called, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("not configured", warnings[0])
+        self.assertNotIn("ntfy://", warnings[0])
+
+    def test_send_run_summary_invalid_url_warns_sanitized(self):
+        warnings = []
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.env"
+            sent = ntfy.send_run_summary(
+                self.make_summary(),
+                environ={
+                    "HINGE_NTFY_URL": "ntfy://alice:secretpass@bad host/casa"
+                },
+                env_path=missing,
+                warn=warnings.append,
+            )
+        self.assertFalse(sent)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("failed", warnings[0])
+        for forbidden in ("alice", "secretpass", "ntfy://", "bad host"):
+            self.assertNotIn(forbidden, warnings[0])
+
+    def test_send_run_summary_delivery_errors_warn_sanitized(self):
+        url = "ntfy://alice:secretpass@ntfy.example/casa"
+        cases = (
+            (FakeResponse(503), "HTTP error 503"),
+            (
+                urllib.error.URLError(TimeoutError("timed out secretpass")),
+                "timed out",
+            ),
+            (
+                OSError("socket secretpass ntfy.example"),
+                "network error",
+            ),
+        )
+        for error, expected in cases:
+            with self.subTest(expected=expected):
+                if isinstance(error, FakeResponse):
+                    def opener(request, timeout, _error=error):
+                        return _error
+                else:
+                    def opener(request, timeout, _error=error):
+                        raise _error
+
+                warnings = []
+                with tempfile.TemporaryDirectory() as tmp:
+                    missing = Path(tmp) / "missing.env"
+                    sent = ntfy.send_run_summary(
+                        self.make_summary(),
+                        opener=opener,
+                        environ={"HINGE_NTFY_URL": url},
+                        env_path=missing,
+                        warn=warnings.append,
+                    )
+                self.assertFalse(sent)
+                self.assertEqual(len(warnings), 1)
+                self.assertIn(expected, warnings[0])
+                for forbidden in ("alice", "secretpass", "ntfy://", "ntfy.example"):
+                    self.assertNotIn(forbidden, warnings[0])
+
+    def test_send_run_summary_invalid_dashboard_override_falls_back(self):
+        secret_url = "ntfy://alice:secretpass@ntfy.example/casa"
+        captured = []
+
+        def opener(request, timeout):
+            captured.append(request)
+            return FakeResponse(200)
+
+        warnings = []
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.env"
+            sent = ntfy.send_run_summary(
+                self.make_summary(),
+                opener=opener,
+                environ={
+                    "HINGE_NTFY_URL": secret_url,
+                    "HINGE_DASHBOARD_URL": "ftp://bad-host/",
+                },
+                env_path=missing,
+                warn=warnings.append,
+            )
+        self.assertTrue(sent)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(
+            captured[0].get_header("Click"),
+            "https://hinge.lainchan.cc/?run=run-20261224-200000-000000",
+        )
+        self.assertEqual(len(warnings), 1)
+        self.assertNotIn("bad-host", warnings[0])
+        self.assertNotIn("secretpass", warnings[0])
+
+
 if __name__ == "__main__":
     unittest.main()

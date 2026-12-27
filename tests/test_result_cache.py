@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from hinge_auto import openers, profile as profile_mod, ranker, result_cache
+from hinge_auto import compatibility, openers, profile as profile_mod, ranker, result_cache
 from tests.fixtures import (
     FakeRanker,
     opener_examples,
@@ -673,4 +673,330 @@ class CachedRankerTests(unittest.TestCase):
             )
         )
         self.assertEqual(ranking_files, [])
+
+
+class CompatibilityCacheKeyTests(unittest.TestCase):
+    def setUp(self):
+        self.profile = sample_profile()
+        self.sender = sender_persona()
+        self.soft = ("Genuine connection", "Values curiosity")
+
+    def _key(self, profile=None, **kwargs):
+        values = {
+            "sender": self.sender,
+            "soft": self.soft,
+        }
+        values.update(kwargs)
+        return result_cache.compatibility_key(
+            profile or self.profile, "model-a", **values
+        )
+
+    def test_identical_profile_and_config_have_same_key(self):
+        copy_profile = sample_profile(photo_path="/tmp/other-photo.png")
+        self.assertEqual(
+            self._key(self.profile), self._key(copy_profile)
+        )
+
+    def test_screenshot_paths_and_video_prompts_do_not_change_key(self):
+        video_profile = replace(
+            self.profile,
+            prompts=(
+                *self.profile.prompts,
+                profile_mod.Prompt(kind="video", topic="Video segreto"),
+            ),
+        )
+        self.assertEqual(
+            self._key(self.profile), self._key(video_profile)
+        )
+        self.assertNotIn(
+            "/tmp/photo-1.png",
+            json.dumps(
+                result_cache.compatibility_profile_fingerprint(
+                    self.profile
+                )
+            ),
+        )
+
+    def test_changed_model_template_schema_sender_soft_or_content_misses(self):
+        base = self._key()
+        first_prompt = self.profile.prompts[0]
+        variants = {
+            "model": lambda: result_cache.compatibility_key(
+                self.profile,
+                "model-b",
+                sender=self.sender,
+                soft=self.soft,
+            ),
+            "sender": lambda: self._key(sender=sender_persona(age=34)),
+            "soft": lambda: self._key(soft=("Different criterion",)),
+            "name": lambda: self._key(
+                replace(self.profile, name="Giulia")
+            ),
+            "vital": lambda: self._key(
+                replace(
+                    self.profile,
+                    vitals=(
+                        replace(self.profile.vitals[0], value="29"),
+                        *self.profile.vitals[1:],
+                    ),
+                )
+            ),
+            "prompt": lambda: self._key(
+                replace(
+                    self.profile,
+                    prompts=(
+                        replace(first_prompt, topic="Altro"),
+                        *self.profile.prompts[1:],
+                    ),
+                )
+            ),
+        }
+        for label, build in variants.items():
+            with self.subTest(label=label):
+                self.assertNotEqual(build(), base)
+        with mock.patch.object(
+            result_cache, "COMPATIBILITY_PROMPT_TEMPLATE_VERSION", "v2"
+        ):
+            self.assertNotEqual(self._key(), base)
+        with mock.patch.object(result_cache, "CACHE_SCHEMA_VERSION", 2):
+            self.assertNotEqual(self._key(), base)
+
+
+class CompatibilityCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.artifacts = Path(self.tmp.name) / "artifacts"
+        self.warnings: list[str] = []
+        self.cache = result_cache.ModelResultCache(
+            self.artifacts, warn=self.warnings.append
+        )
+        self.profile = sample_profile()
+        self.sender = sender_persona()
+        self.key = result_cache.compatibility_key(
+            self.profile,
+            "model-a",
+            sender=self.sender,
+            soft=("soft",),
+        )
+        self.result = compatibility.CompatibilityResult(
+            source="model",
+            verdict="unclear",
+            evidence=("Nearby", "Shared language"),
+            reason="Not enough prompt data.",
+        )
+
+    def test_round_trip_payload_and_delete(self):
+        self.assertTrue(
+            self.cache.store_compatibility(self.key, self.result)
+        )
+        self.assertEqual(
+            self.cache.load_compatibility(self.key), self.result
+        )
+        path = (
+            self.artifacts
+            / "model-cache"
+            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
+            / "compatibility"
+            / f"{self.key}.json"
+        )
+        self.assertEqual(
+            json.loads(path.read_text(encoding="utf-8")),
+            {
+                "verdict": "unclear",
+                "evidence": ["Nearby", "Shared language"],
+                "reason": "Not enough prompt data.",
+            },
+        )
+        self.assertTrue(self.cache.delete_compatibility(self.key))
+        self.assertIsNone(self.cache.load_compatibility(self.key))
+        self.assertFalse(self.cache.delete_compatibility(self.key))
+
+    def test_invalid_or_non_model_entries_are_misses_and_not_stored(self):
+        path = (
+            self.artifacts
+            / "model-cache"
+            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
+            / "compatibility"
+            / f"{self.key}.json"
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for payload in (
+            {},
+            {"verdict": "maybe", "evidence": ["x"], "reason": "r"},
+            {"verdict": "compatible", "evidence": [], "reason": "r"},
+            {"verdict": "compatible", "evidence": ["x"], "reason": ""},
+            {"verdict": "compatible", "evidence": ["x"], "reason": "r", "extra": 1},
+        ):
+            with self.subTest(payload=payload):
+                path.write_text(json.dumps(payload), encoding="utf-8")
+                self.assertIsNone(self.cache.load_compatibility(self.key))
+        path.write_text("{not json", encoding="utf-8")
+        self.assertIsNone(self.cache.load_compatibility(self.key))
+        self.assertLessEqual(len(self.warnings), 1)
+        hard = compatibility.CompatibilityResult(
+            source="hard_rule",
+            verdict="incompatible",
+            evidence=("Drugs: Yes",),
+            reason="Hard rule.",
+        )
+        self.assertFalse(
+            self.cache.store_compatibility(self.key, hard)
+        )
+        broken = replace(self.result, reason="")
+        self.assertFalse(
+            self.cache.store_compatibility(self.key, broken)
+        )
+
+    def test_unwritable_cache_and_failed_replace_are_best_effort(self):
+        self.assertTrue(
+            self.cache.store_compatibility(self.key, self.result)
+        )
+        with mock.patch.object(
+            result_cache.os, "replace", side_effect=OSError("replace failed")
+        ):
+            newer = replace(self.result, verdict="compatible")
+            self.assertFalse(
+                self.cache.store_compatibility(self.key, newer)
+            )
+        self.assertEqual(
+            self.cache.load_compatibility(self.key), self.result
+        )
+        compatibility_dir = (
+            self.artifacts
+            / "model-cache"
+            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
+            / "compatibility"
+        )
+        self.assertEqual(list(compatibility_dir.glob(".*.tmp")), [])
+        blocked = Path(self.tmp.name) / "blocked"
+        blocked.write_text("not a directory", encoding="utf-8")
+        warnings: list[str] = []
+        cache = result_cache.ModelResultCache(
+            blocked, warn=warnings.append
+        )
+        self.assertFalse(
+            cache.store_compatibility(self.key, self.result)
+        )
+        self.assertFalse(cache.delete_compatibility(self.key))
+        self.assertIsNone(cache.load_compatibility(self.key))
+        self.assertEqual(len(warnings), 1)
+
+
+class FakeCompatibilityInner:
+    def __init__(self, result=None, *, error=None):
+        self.result = result or compatibility.CompatibilityResult(
+            source="model",
+            verdict="compatible",
+            evidence=("Aligned",),
+            reason="Good fit.",
+        )
+        self.error = error
+        self.calls: list[dict] = []
+
+    def evaluate(self, profile, *, sender):
+        self.calls.append({"profile": profile, "sender": sender})
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+class CachedCompatibilityEvaluatorTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.artifacts = Path(self.tmp.name) / "artifacts"
+        self.warnings: list[str] = []
+        self.cache = result_cache.ModelResultCache(
+            self.artifacts, warn=self.warnings.append
+        )
+        self.profile = sample_profile()
+        self.sender = sender_persona()
+        self.soft = ("Genuine connection",)
+
+    def _wrapped(self, inner):
+        return result_cache.CachedCompatibilityEvaluator(
+            inner,
+            self.cache,
+            model="model-a",
+            soft=self.soft,
+        )
+
+    def test_second_evaluate_uses_cache(self):
+        inner = FakeCompatibilityInner()
+        wrapped = self._wrapped(inner)
+        first = wrapped.evaluate(self.profile, sender=self.sender)
+        second = wrapped.evaluate(self.profile, sender=self.sender)
+        self.assertEqual(first, second)
+        self.assertEqual(len(inner.calls), 1)
+
+    def test_hard_rule_bypasses_cache_and_model(self):
+        inner = FakeCompatibilityInner()
+        wrapped = self._wrapped(inner)
+        profile = replace(
+            self.profile,
+            vitals=(profile_mod.Vital("Drugs", "Yes"),),
+        )
+        result = wrapped.evaluate(profile, sender=self.sender)
+        self.assertEqual(result.source, "hard_rule")
+        self.assertEqual(result.verdict, "incompatible")
+        self.assertEqual(inner.calls, [])
+        self.assertFalse(
+            (
+                self.artifacts
+                / "model-cache"
+                / "v1"
+                / "compatibility"
+            ).exists()
+        )
+
+    def test_model_failure_is_not_cached(self):
+        inner = FakeCompatibilityInner(
+            error=compatibility.CompatibilityUnavailable("down")
+        )
+        wrapped = self._wrapped(inner)
+        with self.assertRaises(compatibility.CompatibilityUnavailable):
+            wrapped.evaluate(self.profile, sender=self.sender)
+        self.assertFalse(
+            (
+                self.artifacts
+                / "model-cache"
+                / "v1"
+                / "compatibility"
+            ).exists()
+        )
+        inner.error = None
+        wrapped.evaluate(self.profile, sender=self.sender)
+        wrapped.evaluate(self.profile, sender=self.sender)
+        self.assertEqual(len(inner.calls), 2)
+
+    def test_invalid_cached_verdict_is_regenerated(self):
+        inner = FakeCompatibilityInner()
+        wrapped = self._wrapped(inner)
+        wrapped.evaluate(self.profile, sender=self.sender)
+        directory = (
+            self.artifacts
+            / "model-cache"
+            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
+            / "compatibility"
+        )
+        files = list(directory.glob("*.json"))
+        self.assertEqual(len(files), 1)
+        files[0].write_text(
+            json.dumps({"verdict": "invalid", "evidence": [], "reason": ""}),
+            encoding="utf-8",
+        )
+        result = wrapped.evaluate(self.profile, sender=self.sender)
+        self.assertEqual(result.verdict, "compatible")
+        self.assertEqual(len(inner.calls), 2)
+
+    def test_forget_removes_compatibility_entry(self):
+        inner = FakeCompatibilityInner()
+        wrapped = self._wrapped(inner)
+        wrapped.evaluate(self.profile, sender=self.sender)
+        self.assertTrue(
+            wrapped.forget(self.profile, sender=self.sender)
+        )
+        wrapped.evaluate(self.profile, sender=self.sender)
+        self.assertEqual(len(inner.calls), 2)
 
