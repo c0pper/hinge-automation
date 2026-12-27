@@ -67,6 +67,9 @@ class CampaniaGazetteerDataTests(unittest.TestCase):
         for value, expected in (
             ("Naples", "campania"),
             ("Naples, Italy", "campania"),
+            ("Royal Naples", "campania"),
+            ("Royal Naples, Naples", "campania"),
+            ("Royal Naples, Napoli", "campania"),
             ("Napoli", "campania"),
             ("Vomero, Napoli", "campania"),
             ("Somma Vesuviana, Italia", "campania"),

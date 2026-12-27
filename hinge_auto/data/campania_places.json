@@ -964,6 +964,9 @@
   "place_aliases": {
     "Naples": "Napoli",
     "Naples, Italy": "Napoli",
+    "Royal Naples": "Napoli",
+    "Royal Naples, Naples": "Napoli",
+    "Royal Naples, Napoli": "Napoli",
     "Pompeii": "Pompei",
     "Herculaneum": "Ercolano",
     "Isle of Capri": "Capri",

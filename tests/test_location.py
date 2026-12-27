@@ -72,6 +72,20 @@ class LocationQualificationTests(unittest.TestCase):
                     f"Lives in: {neighbourhood}, Napoli", result.evidence
                 )
 
+    def test_royal_naples_lives_in_qualifies_deterministically(self):
+        for value in (
+            "Royal Naples",
+            "royal naples",
+            "Royal Naples, Naples",
+            "Royal Naples, Napoli",
+        ):
+            with self.subTest(value=value):
+                result = self.qualify(make_profile(lives_in=value))
+                self.assertTrue(result.qualified)
+                self.assertEqual(result.source, "deterministic")
+                self.assertEqual(result.verdict, "in_campania")
+                self.assertIn(f"Lives in: {value}", result.evidence)
+
     def test_location_vital_qualifies_like_lives_in(self):
         profile = make_profile(
             prompts=(("Weekend", "I love hiking."),)
