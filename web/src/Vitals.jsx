@@ -1,4 +1,8 @@
 import { useState } from 'react'
+import {
+  SECTION_IDS,
+  buildVitalProfilesUrl,
+} from './navigation.js'
 
 const LOW_SAMPLE_THRESHOLD = 10
 const LOW_BUCKET_THRESHOLD = 3
@@ -63,6 +67,26 @@ function rate(part, total) {
   return total > 0 ? part / total : null
 }
 
+function handleVitalLinkClick(event, options) {
+  const { vital, value, scope, onOpenProfiles } = options
+  if (
+    !onOpenProfiles ||
+    !vital ||
+    value == null ||
+    String(value) === '' ||
+    event.defaultPrevented ||
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  ) {
+    return
+  }
+  event.preventDefault()
+  onOpenProfiles({ vital, value: String(value), scope })
+}
+
 function VitalGlyph({ size = 18 }) {
   return (
     <svg
@@ -108,6 +132,9 @@ function BucketBars({
   scope,
   limit = MAX_CARD_BUCKETS,
   preserveOrder = false,
+  vital = null,
+  redact = false,
+  onOpenProfiles = null,
 }) {
   const activeBuckets = (buckets || [])
     .map((bucket) => ({
@@ -133,8 +160,31 @@ function BucketBars({
         const qualified = Number(bucket.qualified ?? 0)
         const sent = Number(bucket.sent ?? 0)
         const isLowBucket = bucket.active < LOW_BUCKET_THRESHOLD
+        const canLink = Boolean(
+          vital && onOpenProfiles && bucket.value != null && String(bucket.value) !== '',
+        )
+        const Wrapper = canLink ? 'a' : 'div'
+        const wrapperProps = canLink
+          ? {
+              className: 'vitals-bucket vitals-bucket-link',
+              href: buildVitalProfilesUrl({
+                vital,
+                value: bucket.value,
+                scope,
+                redact,
+              }),
+              title: `View profiles where ${vital} is ${displayValue(bucket.value)}`,
+              onClick: (event) =>
+                handleVitalLinkClick(event, {
+                  vital,
+                  value: bucket.value,
+                  scope,
+                  onOpenProfiles,
+                }),
+            }
+          : { className: 'vitals-bucket' }
         return (
-          <div className="vitals-bucket" key={`${bucket.value}-${index}`}>
+          <Wrapper key={`${bucket.value}-${index}`} {...wrapperProps}>
             <div className="vitals-bucket-row">
               <span className="vitals-bucket-name">
                 {displayValue(bucket.value)}
@@ -162,7 +212,7 @@ function BucketBars({
               <span>Qual {formatPercent(rate(qualified, seen))}</span>
               <span>Sent {formatPercent(rate(sent, seen))}</span>
             </div>
-          </div>
+          </Wrapper>
         )
       })}
       {ordered.length > shown.length && (
@@ -180,6 +230,8 @@ function DistributionCard({
   scope,
   emptyText = 'No data yet.',
   limit = MAX_CARD_BUCKETS,
+  redact = false,
+  onOpenProfiles = null,
 }) {
   if (!dimension) {
     return <EmptyCard title={title} text={emptyText} />
@@ -214,6 +266,9 @@ function DistributionCard({
         scope={scope}
         limit={limit}
         preserveOrder={dimension.kind === 'numeric'}
+        vital={title}
+        redact={redact}
+        onOpenProfiles={onOpenProfiles}
       />
     </article>
   )
@@ -226,6 +281,8 @@ function HistogramCard({
   scope,
   unit = '',
   emptyText = 'No data yet.',
+  redact = false,
+  onOpenProfiles = null,
 }) {
   if (!dimension || !dimension.buckets || dimension.buckets.length === 0) {
     return <EmptyCard title={title} text={emptyText} />
@@ -275,12 +332,15 @@ function HistogramCard({
         scope={scope}
         limit={MAX_CARD_BUCKETS}
         preserveOrder
+        vital={title}
+        redact={redact}
+        onOpenProfiles={onOpenProfiles}
       />
     </article>
   )
 }
 
-function FunnelCard({ distributions }) {
+function FunnelCard({ distributions, redact = false, onOpenProfiles = null }) {
   const labels = Object.keys(distributions || {}).sort((a, b) =>
     a.localeCompare(b),
   )
@@ -339,10 +399,36 @@ function FunnelCard({ distributions }) {
             const sent = Number(bucket.sent ?? 0)
             const qualRate = rate(qualified, seen) ?? 0
             const sentRate = rate(sent, seen) ?? 0
+            const canLink = Boolean(
+              selectedLabel &&
+                onOpenProfiles &&
+                bucket.value != null &&
+                String(bucket.value) !== '',
+            )
+            const Wrapper = canLink ? 'a' : 'div'
+            const wrapperProps = canLink
+              ? {
+                  className: 'vitals-funnel-row vitals-funnel-row-link',
+                  href: buildVitalProfilesUrl({
+                    vital: selectedLabel,
+                    value: bucket.value,
+                    scope: 'seen',
+                    redact,
+                  }),
+                  title: `View profiles where ${selectedLabel} is ${displayValue(bucket.value)}`,
+                  onClick: (event) =>
+                    handleVitalLinkClick(event, {
+                      vital: selectedLabel,
+                      value: bucket.value,
+                      scope: 'seen',
+                      onOpenProfiles,
+                    }),
+                }
+              : { className: 'vitals-funnel-row' }
             return (
-              <div
-                className="vitals-funnel-row"
+              <Wrapper
                 key={`${bucket.value}-${index}`}
+                {...wrapperProps}
               >
                 <div className="vitals-funnel-top">
                   <span className="breakdown-name">
@@ -383,7 +469,7 @@ function FunnelCard({ distributions }) {
                     />
                   </div>
                 </div>
-              </div>
+              </Wrapper>
             )
           })}
         </div>
@@ -535,7 +621,7 @@ function DriftCard({ drift }) {
   )
 }
 
-function SenderCard({ sender }) {
+function SenderCard({ sender, redact = false, onOpenProfiles = null }) {
   if (!sender || !sender.available) {
     return (
       <EmptyCard
@@ -586,7 +672,14 @@ function SenderCard({ sender }) {
             </p>
           )}
           {shared?.matches?.length ? (
-            <BucketBars buckets={shared.matches} scope="seen" limit={6} />
+            <BucketBars
+              buckets={shared.matches}
+              scope="seen"
+              limit={6}
+              vital="Languages Spoken"
+              redact={redact}
+              onOpenProfiles={onOpenProfiles}
+            />
           ) : (
             <p className="muted">No shared languages recorded yet.</p>
           )}
@@ -605,6 +698,9 @@ function SenderCard({ sender }) {
               buckets={intent.matched_options}
               scope="seen"
               limit={6}
+              vital="Dating intentions"
+              redact={redact}
+              onOpenProfiles={onOpenProfiles}
             />
           ) : (
             <p className="muted">No matching dating intentions yet.</p>
@@ -615,7 +711,7 @@ function SenderCard({ sender }) {
   )
 }
 
-function JobsCard({ jobs, scope }) {
+function JobsCard({ jobs, scope, redact = false, onOpenProfiles = null }) {
   const values = jobs?.values || []
   const keywords = jobs?.keywords || []
   if (values.length === 0 && keywords.length === 0) {
@@ -635,6 +731,9 @@ function JobsCard({ jobs, scope }) {
               buckets={values}
               scope={scope}
               limit={MAX_JOB_VALUES}
+              vital="Job"
+              redact={redact}
+              onOpenProfiles={onOpenProfiles}
             />
           ) : (
             <p className="muted">No job values recorded yet.</p>
@@ -826,16 +925,20 @@ function QualityCard({ quality, profileCount }) {
   )
 }
 
-function VitalsGroup({ title, children }) {
+function VitalsGroup({ id, title, children }) {
   return (
-    <div className="vitals-group">
+    <div className="vitals-group" id={id}>
       <h3 className="font-display vitals-group-title">{title}</h3>
       <div className="vitals-grid">{children}</div>
     </div>
   )
 }
 
-export default function ProfileVitals({ vitals }) {
+export default function ProfileVitals({
+  vitals,
+  redact = false,
+  onOpenProfiles = null,
+}) {
   const [scope, setScope] = useState('seen')
   const data = vitals || {}
   const counts = data.outcome_counts || { seen: 0, qualified: 0, sent: 0 }
@@ -867,12 +970,18 @@ export default function ProfileVitals({ vitals }) {
         dimension={distributions[label]}
         scope={scope}
         emptyText={omitted ? 'Omitted in redaction mode.' : emptyText}
+        redact={redact}
+        onOpenProfiles={onOpenProfiles}
       />
     )
   }
 
   return (
-    <section className="vitals-section" aria-label="Profile Vitals">
+    <section
+      className="vitals-section"
+      id={SECTION_IDS.vitals}
+      aria-label="Profile Vitals"
+    >
       <header className="vitals-head">
         <div className="vitals-title-group">
           <span className="m3-icon-badge section-badge" aria-hidden="true">
@@ -946,13 +1055,18 @@ export default function ProfileVitals({ vitals }) {
         </div>
       ) : (
         <div className="vitals-stack">
-          <VitalsGroup title="Age, height & gender">
+          <VitalsGroup
+            id={SECTION_IDS.vitalsAgeHeightGender}
+            title="Age, height & gender"
+          >
             <HistogramCard
               title="Age"
               dimension={distributions.Age}
               summary={data.age_summary}
               scope={scope}
               emptyText="No age vital recorded yet."
+              redact={redact}
+              onOpenProfiles={onOpenProfiles}
             />
             <HistogramCard
               title="Height"
@@ -961,34 +1075,61 @@ export default function ProfileVitals({ vitals }) {
               scope={scope}
               unit=" cm"
               emptyText="No height vital recorded yet."
+              redact={redact}
+              onOpenProfiles={onOpenProfiles}
             />
             {CORE_DIMENSIONS.map((label) => dimensionCard(label))}
           </VitalsGroup>
 
-          <VitalsGroup title="Identity & intent">
+          <VitalsGroup
+            id={SECTION_IDS.vitalsIdentityIntent}
+            title="Identity & intent"
+          >
             {IDENTITY_DIMENSIONS.map((label) => dimensionCard(label))}
           </VitalsGroup>
 
-          <VitalsGroup title="Lifestyle">
+          <VitalsGroup id={SECTION_IDS.vitalsLifestyle} title="Lifestyle">
             {LIFESTYLE_DIMENSIONS.map((label) => dimensionCard(label))}
           </VitalsGroup>
 
-          <VitalsGroup title="Background & fun">
+          <VitalsGroup
+            id={SECTION_IDS.vitalsBackgroundFun}
+            title="Background & fun"
+          >
             {BACKGROUND_FUN_DIMENSIONS.map((label) => dimensionCard(label))}
-            <JobsCard jobs={data.jobs} scope={scope} />
+            <JobsCard
+              jobs={data.jobs}
+              scope={scope}
+              redact={redact}
+              onOpenProfiles={onOpenProfiles}
+            />
             {extraLabels.map((label) => dimensionCard(label))}
           </VitalsGroup>
 
-          <VitalsGroup title="Funnel by vital">
-            <FunnelCard distributions={distributions} />
+          <VitalsGroup id={SECTION_IDS.vitalsFunnel} title="Funnel by vital">
+            <FunnelCard
+              distributions={distributions}
+              redact={redact}
+              onOpenProfiles={onOpenProfiles}
+            />
           </VitalsGroup>
 
-          <VitalsGroup title="Runs & comparisons">
+          <VitalsGroup
+            id={SECTION_IDS.vitalsRunsComparisons}
+            title="Runs & comparisons"
+          >
             <DriftCard drift={data.drift} />
-            <SenderCard sender={data.sender} />
+            <SenderCard
+              sender={data.sender}
+              redact={redact}
+              onOpenProfiles={onOpenProfiles}
+            />
           </VitalsGroup>
 
-          <VitalsGroup title="Coverage & data quality">
+          <VitalsGroup
+            id={SECTION_IDS.vitalsCoverageQuality}
+            title="Coverage & data quality"
+          >
             <CooccurrenceCard pairs={data.cooccurrence} />
             <CoverageCard coverage={data.coverage} />
             <QualityCard
