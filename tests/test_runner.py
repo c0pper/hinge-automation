@@ -25,6 +25,7 @@ from tests.fixtures import (
     opener_example,
     opener_examples,
     photo_prompt_nodes,
+    pos_node,
     sample_screenshot_png,
     scroll_snapshot,
     send_confirmation_nodes,
@@ -217,6 +218,89 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(
             fake.opener_calls[0]["ranking_reason"], "Test ranker selection."
         )
+
+    def test_unlimited_run_continues_until_limit_without_cap(self):
+        first = discover_nodes()
+        second = discover_nodes(
+            name="Giulia",
+            topic="La mia domenica",
+            answer="Sono Giulia e amo la cucina.",
+        )
+
+        third = discover_nodes(
+            name="Alex",
+            topic="Weekend plans",
+            answer="I love hiking and coffee on weekends.",
+        )
+
+        class LimitAfterTwoDriver(FakeDriver):
+            def __init__(self):
+                super().__init__(first)
+                self.sequence = [second, third]
+                self.on_tap = self._tap
+
+            def _tap(self, driver, node):
+                if states.has_label([node], states.LIKE_PATTERNS):
+                    driver.nodes = composer_nodes()
+                elif states.has_label([node], states.COMPOSER_INPUT_PATTERNS):
+                    driver.nodes = composer_nodes(with_message=True)
+                elif states.has_label([node], states.SEND_PATTERNS):
+                    driver.nodes = send_confirmation_nodes()
+                elif states.has_label([node], states.CONFIRM_SEND_PATTERNS):
+                    driver.nodes = self.sequence.pop(0)
+                elif states.has_label([node], states.SKIP_PATTERN):
+                    driver.nodes = limit_nodes()
+
+        driver = LimitAfterTwoDriver()
+        config = make_config(
+            max_likes=None, openers=(opener_example("Ma sei mio padre"),)
+        )
+        fake = FakeRanker()
+        qualifier = FakeQualifier(
+            results=(
+                FakeQualifier().qualify(None),
+                FakeQualifier().qualify(None),
+                location.QualificationResult(
+                    qualified=False,
+                    source="deterministic",
+                    verdict="not_campania",
+                    reason="No Campania residence cues found.",
+                ),
+            )
+        )
+        result, _ = self.run_with_clock(
+            driver, config, ranker=fake, qualifier=qualifier
+        )
+
+        self.assertEqual(result.stop_reason, runner.STOP_LIMIT_REACHED)
+        self.assertEqual(result.profiles_seen, 3)
+        self.assertEqual(result.likes_sent, 2)
+        self.assertEqual(result.skipped, 1)
+        self.assertEqual(
+            driver.typed,
+            [
+                "Opener generato per Sofia: Il mio posto preferito",
+                "Opener generato per Giulia: La mia domenica",
+            ],
+        )
+        self.assertEqual(len(fake.opener_calls), 2)
+        self.assertIn("stop-limit_reached", result.screenshot_path)
+
+    def test_explicit_cap_still_stops_run_before_next_profile(self):
+        next_profile = discover_nodes(
+            name="Giulia",
+            topic="La mia domenica",
+            answer="Sono Giulia e amo la cucina.",
+        )
+        driver = ComposerFlowDriver(discover_nodes(), next_profile)
+        config = make_config(
+            max_likes=None, openers=(opener_example("Ma sei mio padre"),)
+        )
+        result, _ = self.run_with_clock(driver, config, max_likes=1)
+
+        self.assertEqual(result.stop_reason, runner.STOP_MAX_LIKES_REACHED)
+        self.assertEqual(result.likes_sent, 1)
+        self.assertIn("stop-max_likes_reached", result.screenshot_path)
 
     def test_skip_non_qualifying_profile_without_sending(self):
         first = discover_nodes(
@@ -605,6 +689,81 @@ class RunnerTests(unittest.TestCase):
                 for _, _, duration_ms in top_reset_swipes
             )
         )
+
+    def test_scrolls_past_extraction_cap_to_reveal_like_control(self):
+        from hinge_auto.profile import Prompt
+
+        anchor = (
+            "Prompt: My simple pleasures. "
+            "Answer: A walk by the sea and good food."
+        )
+
+        def card_snapshot(*, anchor_y=None, like_y=None, selected=True):
+            content = []
+            if anchor_y is not None:
+                label = (
+                    anchor
+                    if selected
+                    else "Prompt: Another topic. Answer: Another answer."
+                )
+                content.append(pos_node(desc=label, y=anchor_y))
+            nodes = scroll_snapshot(content, name="Jessica", like_labels=())
+            if like_y is not None:
+                nodes.append(pos_node(desc="Like prompt", y=like_y, x=900))
+            return nodes
+
+        snapshots = [
+            card_snapshot(anchor_y=900, like_y=1000, selected=False),
+            card_snapshot(anchor_y=None, like_y=1000),
+            # At the extraction scroll cap the card's Like control sits under
+            # the bottom navigation and must be rejected as unsafe.
+            card_snapshot(anchor_y=1600, like_y=2220),
+            # One narrower scroll step brings the same control into the safe
+            # area above the bottom navigation.
+            card_snapshot(anchor_y=1200, like_y=1820),
+        ]
+
+        class ExtractionCapScrollDriver(FakeDriver):
+            def __init__(self):
+                super().__init__(list(snapshots[2]))
+                self.position = 2
+
+            def _handle_swipe(self, driver, start, end, duration_ms):
+                if start[1] < end[1]:
+                    self.position = 0
+                else:
+                    self.position = min(len(snapshots) - 1, self.position + 1)
+                driver.nodes = list(snapshots[self.position])
+
+            def swipe(self, start, end, duration_ms=300):
+                self.swipes.append((tuple(start), tuple(end), duration_ms))
+                self._handle_swipe(self, start, end, duration_ms)
+
+        driver = ExtractionCapScrollDriver()
+        config = make_config(
+            max_scrolls=2,
+            openers=(opener_example("Ma sei mio padre"),),
+        )
+        instance = runner.Runner(
+            driver,
+            config,
+            ranker=FakeRanker(),
+            qualifier=FakeQualifier(),
+            compatibility=FakeCompatibilityEvaluator(),
+            audit_writer=FakeAuditWriter(),
+        )
+        prompt = Prompt(
+            kind="text",
+            topic="My simple pleasures.",
+            answer="A walk by the sea and good food.",
+            anchor=anchor,
+        )
+        control, _, state = instance._locate_like_target(
+            prompt, driver.nodes
+        )
+        self.assertEqual(state, states.DISCOVER_PROFILE)
+        self.assertIsNotNone(control)
+        self.assertEqual(control.center, (900, 1820))
 
     def test_missing_like_control_fails_closed_like_target_not_found(self):
         nodes = scroll_snapshot(

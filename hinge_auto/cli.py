@@ -53,7 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         metavar="N",
-        help="maximum likes to send this run (overrides config.max_likes)",
+        help="optional maximum likes to send this run (overrides config.max_likes; default: no cap)",
     )
     parser.add_argument(
         "--config",
@@ -141,8 +141,9 @@ def main(
         return 2
 
     max_likes = args.max if args.max is not None else config.max_likes
+    max_likes_label = "unlimited" if max_likes is None else max_likes
     progress.log(
-        f"Config: {args.config} | max_likes={max_likes} "
+        f"Config: {args.config} | max_likes={max_likes_label} "
         f"| timeout={config.timeout_sec}s | artifacts={config.artifacts_dir}"
     )
 

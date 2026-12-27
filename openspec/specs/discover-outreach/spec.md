@@ -57,12 +57,24 @@ Before interacting with the app, the system SHALL confirm that exactly one onlin
 - **WHEN** Hinge is not the foreground app or Discover controls are not visible
 - **THEN** the system exits with an error and performs no taps
 
-### Requirement: Configurable run cap
-The system SHALL stop after sending a configured maximum number of likes in a run, if that cap is reached before the free-like boundary.
+### Requirement: Optional run cap
+The system SHALL continue a live run until the free-like or subscription boundary by default, with no artificial like cap. A non-negative integer cap MAY be set via `config.max_likes` or `--max N`. When a configured cap is reached, the system SHALL stop after that many sent likes, before processing another profile, and report `max_likes_reached`.
+
+#### Scenario: No cap configured continues to limit
+- **WHEN** `max_likes` is `null` or omitted and no `--max` override is supplied
+- **THEN** the system keeps processing profiles and sends likes until the free-like or subscription boundary stops the run
 
 #### Scenario: Cap reached
-- **WHEN** the number of sent likes equals the configured maximum
+- **WHEN** a cap is configured or `--max` is supplied and the number of sent likes equals the configured maximum
 - **THEN** the system stops before processing another profile and reports the cap as the stop reason
+
+#### Scenario: Explicit cap overrides no-cap config
+- **WHEN** `config.max_likes` is `null` and `--max N` is supplied
+- **THEN** the system stops after N sent likes and reports `max_likes_reached`
+
+#### Scenario: Zero cap stops before any profile
+- **WHEN** the effective cap is `0`
+- **THEN** the system stops before processing any profile and reports `max_likes_reached`
 
 ### Requirement: Dry-run mode
 The system SHALL support a dry-run mode that reads the current profile, reports location qualification with its verdict, cues/evidence, and source, and reports the generated opener without tapping, typing, keys, sends, or otherwise changing profile data. Dry-run MAY use scroll-only gestures to read the full profile. If model adjudication fails during qualification, dry-run SHALL report `qualification_failed` and exit non-zero without sending.

@@ -42,8 +42,9 @@ ls -t ~/hinge-autoamation/artifacts/timer/run-*.log | head -1
 ```
 
 `--no-block` is required: the unit is `Type=oneshot` and can run for up to 30
-minutes, so plain `start` would wait for the whole live run. The service uses
-`HINGE_MAX_LIKES=8` and runs live (real likes/comments), not a dry run.
+minutes, so plain `start` would wait for the whole live run. The service runs
+live (real likes/comments), not a dry run, and with no `HINGE_MAX_LIKES` cap by
+default, so it continues until Hinge's like/subscription limit.
 
 ## 3. Confirm startup
 
@@ -60,7 +61,8 @@ echo "$log"; tail -25 "$log"
 Startup is confirmed when the log shows emulator boot/Discover (`Emulator
 device is`, `Hinge Discover ready`) or `hinge_auto` running. The run continues
 detached after that; report the start time, max likes (`8`), status, and log
-path, and do not wait for the whole run to finish.
+path, and do not wait for the whole run to finish. Report the cap as unlimited
+unless the service environment explicitly sets `HINGE_MAX_LIKES`.
 
 If the log shows a startup failure (for example `Login required`, `hinge_auto
 exited` non-zero, or an adb error), report the log tail and the VM's

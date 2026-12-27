@@ -12,11 +12,14 @@ python3 -m hinge_auto --inspect-profile --config config.json
 # Dry run: extract, rank, generate opener, no taps/sends
 python3 -m hinge_auto --dry-run --config config.json
 
-# Live run (start small with --max 1)
+# Live run: continues until Hinge's like/subscription limit (default no cap)
+python3 -m hinge_auto --config config.json
+
+# Live run with an explicit small cap (use --dry-run first)
 python3 -m hinge_auto --config config.json --max 1
 
 # Live run with extra diagnostic screenshots/node snapshots/event log
-python3 -m hinge_auto --debug --config config.json --max 1
+python3 -m hinge_auto --debug --config config.json
 ```
 
 See [Requirements](#requirements) and [Usage](#usage) below.
@@ -37,9 +40,9 @@ upsell sheet, the tool taps only `Send Like anyway`.
 
 > **Risk warning:** automated activity violates Hinge's Terms of Service and
 > can lead to account restriction or loss. The tool sends real likes and
-> comments to real people. Use `--dry-run` first, keep `--max` small, and
-> accept this risk yourself. The tool has no evasion or anti-detection
-> behaviour.
+> comments to real people. Use `--dry-run` first, add `--max N` when you want
+> a supervised cap, and accept this risk yourself. The tool has no evasion or
+> anti-detection behaviour.
 
 ## Requirements
 
@@ -508,7 +511,7 @@ bound to `127.0.0.1`; do not publish it on a public interface.
 | `compatibility.soft` | Required list of non-empty soft compatibility criteria strings sent to the compatibility model; the list may be empty. Missing or non-string/empty entries fail startup. |
 | `openers` | Non-empty list of structured proven opener examples used only as style inspiration for the model-generated opener: each object has `kind` (`text` or `photo`), a non-empty `opener`, and for `text` a non-empty `prompt` plus optional `answer`. Extra/missing fields or unsupported kinds fail startup. Examples are all included in the writer prompt and are never sent directly as comments; no placeholder or template substitution is performed. |
 | `sender` | Required object with the sender's persona and voice context: `gender`, `age`, `city_or_neighbourhood`, `languages`, `job_or_study`, `looking_for`, `interests`, `bio`, `tone`, `emoji`, `use_my_details`, and `never_mention`. Missing or unknown keys and invalid types fail startup. |
-| `max_likes` | Non-negative integer run cap; `--max N` overrides it. The run stops before processing another profile once this many likes are sent. |
+| `max_likes` | Optional non-negative integer run cap; `null` or omitted means no cap, so the run continues until Hinge's free-like/subscription limit. `--max N` overrides it for a single run; `0` stops before processing any profile. |
 | `enable_dnd` | Optional boolean (default `true`). When `true`, temporarily enables total-silence Do Not Disturb after preflight and restores the previous interruption filter when the mode exits; `false` issues no Do Not Disturb commands. |
 | `settle_delay_sec` | Pause after taps/typing before polling for the next screen (default `0.5`). |
 | `timeout_sec` | Maximum wait for an expected screen or profile change (default `10.0`). |
@@ -913,17 +916,17 @@ python3 -m hinge_auto --inspect-profile --config config.json
 # failures are reported and the read-only preview continues.
 python3 -m hinge_auto --dry-run --config config.json
 
-# Dry run with an explicit run cap override
+# Dry run with an explicit run cap override (dry-run remains read-only)
 python3 -m hinge_auto --dry-run --config config.json --max 1
 
-# Live run with a small cap (use --dry-run first)
+# Live run: continues until the free-like/subscription boundary by default
+python3 -m hinge_auto --config config.json
+
+# Live run with an explicit cap override (use --dry-run first)
 python3 -m hinge_auto --config config.json --max 1
 
 # Live run with diagnostic capture (extra screenshots, node snapshots, events)
-python3 -m hinge_auto --debug --config config.json --max 1
-
-# Longer live run to the free-like/subscription boundary
-python3 -m hinge_auto --config config.json --max 20
+python3 -m hinge_auto --debug --config config.json
 ```
 
 Both read-only modes use the full-profile scroll extraction described above.
@@ -1260,8 +1263,9 @@ Observed UI states and final selector notes:
   an `AdbError` rather than acting on stale XML.
 
 Selectors are now verified against real Hinge screens, so live runs can use
-the normal commands above. Keep `--dry-run` first and `--max` small; the Terms
-of Service / account-restriction risk still applies.
+the normal commands above. Use `--dry-run` first and pass `--max N` when you
+want a supervised cap; the Terms of Service / account-restriction risk still
+applies.
 
 ## Dockerized emulator deployment on the Proxmox docker VM
 
@@ -1521,7 +1525,9 @@ The runner is used both manually and by systemd. It:
    cold-launches onto the paywall; normally the previous run's paywall screen is
    gone because the container/emulator is shut down and cold-booted each day.
 7. Ensures `opencode service start` is running, then executes
-   `python3 -m hinge_auto --config ... --max ...`.
+   `python3 -m hinge_auto --config ...` (adding `--max ...` only when
+   `HINGE_MAX_LIKES` is explicitly set). With the default unset environment, the
+   live run continues until Hinge's limit prompt.
 8. On exit, gracefully kills the emulator (`adb emu kill`) and removes the
    container. Failure and login-required screenshots and run logs are written
    to `artifacts/timer/`.
@@ -1632,7 +1638,7 @@ Environment variables understood by the runner:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `HINGE_MAX_LIKES` | `8` | Passed as `--max` to live runs |
+| `HINGE_MAX_LIKES` | unset | Optional explicit `--max` cap passed to live runs; unset means continue until the Hinge limit prompt |
 | `HINGE_DRY_RUN` | `0` | `1` runs `--dry-run` (read-only) instead of live |
 | `HINGE_NTFY_URL` | unset | Runtime-only authenticated `ntfy://user:password@host[:port]/topic` (env or mode-600 `~/.config/hinge-autoamation/ntfy.env`; never argv/repo) |
 | `HINGE_DASHBOARD_URL` | `https://hinge.lainchan.cc/` | Base URL for run-summary dashboard links (env or mode-600 `~/.config/hinge-autoamation/ntfy.env`; environment takes precedence) |
@@ -1710,10 +1716,10 @@ Units are installed at `~/.config/systemd/user/hinge-emulator.service` and
 
 - Schedule: `OnCalendar=*-*-* 20:00:00 Europe/Rome` (19:00 UTC in winter),
   `Persistent=true`.
-- Service: `Type=oneshot`, `TimeoutStartSec=1800`, `HINGE_MAX_LIKES=8`,
-  `EMULATOR_CORES=4`, `EMULATOR_GPU=swiftshader_indirect`,
-  `EMULATOR_MEMORY=3072`, PATH including `~/.local/bin`,
-  `~/Applications/platform-tools`, and `/snap/bin`.
+- Service: `Type=oneshot`, `TimeoutStartSec=1800`, no `HINGE_MAX_LIKES`
+  (continues until Hinge's limit prompt by default), `EMULATOR_CORES=4`,
+  `EMULATOR_GPU=swiftshader_indirect`, `EMULATOR_MEMORY=3072`, PATH including
+  `~/.local/bin`, `~/Applications/platform-tools`, and `/snap/bin`.
 - `Linger=yes` for `simo` (`loginctl enable-linger simo`) so the user timer
   runs without an SSH/login session.
 - The timer is enabled (`systemctl --user enable --now hinge-emulator.timer`).
@@ -1725,7 +1731,7 @@ systemctl --user list-timers hinge-emulator.timer --all
 systemctl --user show hinge-emulator.service -p Environment -p TimeoutStartUSec
 systemctl --user stop hinge-emulator.timer
 systemctl --user disable hinge-emulator.timer
-systemctl --user start hinge-emulator.service   # manual live run (max 8)
+systemctl --user start hinge-emulator.service   # manual live run (until limit)
 tail -40 "$(ls -t ~/hinge-autoamation/artifacts/timer/run-*.log | head -1)"
 ls -t ~/hinge-autoamation/artifacts/run-*.jsonl | head -1
 ```
@@ -1735,7 +1741,7 @@ timer is armed.
 
 ### VM validation (2026-12-23)
 
-- Safe wrapper run with `HINGE_MAX_LIKES=0`: exit 0. Emulator booted in ~41s;
+- Safe wrapper run with explicit `HINGE_MAX_LIKES=0`: exit 0. Emulator booted in ~41s;
   auto-dismissed an Android System UI ANR; Hinge Discover ready; OpenCode
   started; clean `max_likes_reached` stop and container cleanup.
 - Read-only `--dry-run` on the VM: exit 0. Profile “Marysia” qualified

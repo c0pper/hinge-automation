@@ -702,6 +702,80 @@ class CliTests(unittest.TestCase):
             self.assertFalse(path.exists())
             self.assertFalse(path.parent.exists())
 
+    def test_live_run_without_config_cap_stops_at_limit(self):
+        self.config_path = self.write_config(max_likes=None)
+        second = discover_nodes(
+            name="Giulia",
+            topic="La mia domenica",
+            answer="Sono Giulia e amo la cucina.",
+        )
+
+        third = discover_nodes(
+            name="Alex",
+            topic="Weekend plans",
+            answer="I love hiking and coffee on weekends.",
+        )
+
+        class LimitAfterTwoDriver(FakeDriver):
+            def __init__(self):
+                super().__init__(discover_nodes())
+                self.sequence = [second, third]
+                self.on_tap = self._tap
+
+            def _tap(self, driver, node):
+                if states.has_label([node], states.LIKE_PATTERNS):
+                    driver.nodes = composer_nodes()
+                elif states.has_label([node], states.COMPOSER_INPUT_PATTERNS):
+                    driver.nodes = composer_nodes(with_message=True)
+                elif states.has_label([node], states.SEND_PATTERNS):
+                    driver.nodes = send_confirmation_nodes()
+                elif states.has_label([node], states.CONFIRM_SEND_PATTERNS):
+                    driver.nodes = self.sequence.pop(0)
+                elif states.has_label([node], states.SKIP_PATTERN):
+                    driver.nodes = limit_nodes()
+
+        driver = LimitAfterTwoDriver()
+        qualifier = FakeQualifier(
+            results=(
+                FakeQualifier().qualify(None),
+                FakeQualifier().qualify(None),
+                location.QualificationResult(
+                    qualified=False,
+                    source="deterministic",
+                    verdict="not_campania",
+                    reason="No Campania residence cues found.",
+                ),
+            )
+        )
+        code, out, err = self.call_main(
+            ["--config", self.config_path],
+            lambda: driver,
+            qualifier_factory=lambda config: qualifier,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("Stop reason: limit_reached", out)
+        self.assertIn("Likes sent: 2", out)
+        self.assertIn("Skipped: 1", out)
+        self.assertIn("max_likes=unlimited", err)
+        self.assertIn("Live run started | max_likes=unlimited", err)
+        self.assertEqual(len(driver.typed), 2)
+
+    def test_live_run_explicit_max_overrides_unlimited_config(self):
+        self.config_path = self.write_config(max_likes=None)
+        next_profile = discover_nodes(
+            name="Giulia",
+            topic="La mia domenica",
+            answer="Sono Giulia e amo la cucina.",
+        )
+        driver = CliComposerFlowDriver(discover_nodes(), next_profile)
+        code, out, err = self.call_main(
+            ["--max", "1", "--config", self.config_path], lambda: driver
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("Stop reason: max_likes_reached", out)
+        self.assertIn("Likes sent: 1", out)
+        self.assertIn("max_likes=1", err)
+
     def test_dry_run_max_override_does_not_change_dry_run_behavior(self):
         driver = FakeDriver(discover_nodes())
         code, out, err = self.call_main(

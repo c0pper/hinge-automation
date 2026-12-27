@@ -167,7 +167,7 @@
       "references to the automation, ranking, filters, or this tool"
     ]
   },
-  "max_likes": 8,
+  "max_likes": null,
   "enable_dnd": true,
   "settle_delay_sec": 0.5,
   "timeout_sec": 30.0,

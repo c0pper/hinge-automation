@@ -39,6 +39,11 @@ SCROLL_TOP_END = (540, 1700)
 SCROLL_TOP_QUICK_START = SCROLL_TOP_START
 SCROLL_TOP_QUICK_END = SCROLL_TOP_END
 SCROLL_TOP_QUICK_DURATION_MS = 100
+# Extraction may stop at its max_scrolls cap with the selected card's Like
+# control still hidden behind the bottom navigation. Allow a few extra
+# downward scrolls during Like-target lookup to bring that control into the
+# tap-safe area.
+LIKE_TARGET_EXTRA_SCROLLS = 2
 HORIZONTAL_SCROLL_DURATION_MS = 300
 DEFAULT_MAX_HORIZONTAL_SCROLLS = 16
 BASE_SCREEN_WIDTH = 1080
@@ -121,7 +126,7 @@ class Config:
     compatibility: compatibility_mod.CompatibilityConfig = field(
         default_factory=compatibility_mod.CompatibilityConfig
     )
-    max_likes: int = 8
+    max_likes: int | None = None
     settle_delay_sec: float = 0.5
     timeout_sec: float = 10.0
     poll_interval_sec: float = 0.5
@@ -261,8 +266,14 @@ def config_from_dict(data: Any) -> Config:
         raise ConfigError(str(exc)) from exc
 
     max_likes = data.get("max_likes")
-    if isinstance(max_likes, bool) or not isinstance(max_likes, int) or max_likes < 0:
-        raise ConfigError("config.max_likes must be a non-negative integer")
+    if max_likes is not None and (
+        isinstance(max_likes, bool)
+        or not isinstance(max_likes, int)
+        or max_likes < 0
+    ):
+        raise ConfigError(
+            "config.max_likes must be a non-negative integer or null"
+        )
 
     limit_markers = data.get("limit_markers", [])
     if not isinstance(limit_markers, list) or not all(
@@ -1539,8 +1550,8 @@ class Runner:
         self.driver = self._driver_stats if self._driver_stats is not None else driver
         self.config = config
         self.max_likes = config.max_likes if max_likes is None else max_likes
-        if self.max_likes < 0:
-            raise ValueError("max_likes must be >= 0")
+        if self.max_likes is not None and self.max_likes < 0:
+            raise ValueError("max_likes must be >= 0 or None")
         self._sleep = sleep
         self._clock = clock
         self.ranker = ranker if ranker is not None else default_ranker(config)
@@ -1744,7 +1755,7 @@ class Runner:
             self.driver,
             self.config,
             start_nodes=current,
-            max_attempts=self.config.max_scrolls,
+            max_attempts=max(self.config.max_scrolls, 12),
             sleep=self._sleep,
         ):
             current = next_nodes
@@ -1760,7 +1771,9 @@ class Runner:
         empty_scrolls = 0
         previous = signature(current)
         scroll_start, scroll_end = vertical_scroll_points(self.driver)
-        for _ in range(self.config.max_scrolls):
+        for _ in range(
+            self.config.max_scrolls + LIKE_TARGET_EXTRA_SCROLLS
+        ):
             state = states.classify_screen(current, self.config.limit_markers)
             if state != states.DISCOVER_PROFILE:
                 return None, current, state
@@ -1845,8 +1858,11 @@ class Runner:
 
     def run(self) -> RunResult:
         started = self._clock()
+        max_likes_label = (
+            "unlimited" if self.max_likes is None else self.max_likes
+        )
         self._log(
-            f"Live run started | max_likes={self.max_likes} "
+            f"Live run started | max_likes={max_likes_label} "
             f"| qualifier={self.config.qualification.model} "
             f"| compatibility={self.config.compatibility.model} "
             f"| ranker={self.config.ranker_model}"
@@ -1886,7 +1902,10 @@ class Runner:
             # Stop checks run before every action.
             if state == states.LIMIT_PROMPT:
                 return self._stop(result, STOP_LIMIT_REACHED)
-            if result.likes_sent >= self.max_likes:
+            if (
+                self.max_likes is not None
+                and result.likes_sent >= self.max_likes
+            ):
                 return self._stop(result, STOP_MAX_LIKES_REACHED)
             if state != states.DISCOVER_PROFILE:
                 return self._stop(result, STOP_UNKNOWN_SCREEN)

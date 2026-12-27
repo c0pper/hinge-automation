@@ -266,6 +266,36 @@ class RunnerLoginDetectionTests(unittest.TestCase):
             self.assertIn("shell sync", adb_log)
             self.assertLess(adb_log.index("shell sync"), adb_log.index("emu kill"))
 
+    def test_discover_flow_without_max_likes_uses_config_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEmulatorEnvironment(
+                Path(tmp), marker_xml("Like photo")
+            )
+            env = fake.env()
+            env.pop("HINGE_MAX_LIKES", None)
+            result = subprocess.run(
+                [str(RUNNER)],
+                cwd=REPO_DIR,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(
+                result.returncode,
+                0,
+                msg=f"stdout={result.stdout}\nstderr={result.stderr}",
+            )
+            called = (fake.state / "hinge_auto_called").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("-m hinge_auto --config", called)
+            self.assertNotIn("--max", called)
+            log_text = next(fake.log_dir.glob("run-*.log")).read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("Running hinge_auto (continue until limit)", log_text)
+
     def test_prepare_sets_adb_keyboard_as_default_ime(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake = FakeEmulatorEnvironment(Path(tmp), marker_xml("Like photo"))

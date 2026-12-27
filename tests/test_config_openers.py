@@ -112,6 +112,37 @@ class ConfigDndTests(unittest.TestCase):
         self.assertTrue(runner.config_from_dict(data).enable_dnd)
 
 
+class ConfigMaxLikesTests(unittest.TestCase):
+    def test_missing_or_null_max_likes_means_unlimited(self):
+        data = base_config()
+        data.pop("max_likes")
+        self.assertIsNone(runner.config_from_dict(data).max_likes)
+        data["max_likes"] = None
+        self.assertIsNone(runner.config_from_dict(data).max_likes)
+
+    def test_max_likes_accepts_non_negative_integer(self):
+        data = base_config()
+        for value in (0, 1, 8):
+            with self.subTest(value=value):
+                data["max_likes"] = value
+                self.assertEqual(
+                    runner.config_from_dict(data).max_likes, value
+                )
+
+    def test_invalid_max_likes_rejected(self):
+        for bad in (-1, 1.5, "3", True, []):
+            with self.subTest(bad=bad):
+                data = base_config()
+                data["max_likes"] = bad
+                with self.assertRaises(runner.ConfigError):
+                    runner.config_from_dict(data)
+
+    def test_shipped_config_has_no_default_like_cap(self):
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertIsNone(data.get("max_likes"))
+        self.assertIsNone(runner.config_from_dict(data).max_likes)
+
+
 class ConfigOpenerTests(unittest.TestCase):
     def test_configured_openers_match_curated_readme_provenance(self):
         examples = configured_openers()

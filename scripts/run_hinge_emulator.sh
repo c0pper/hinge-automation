@@ -4,7 +4,7 @@ set -uo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG="${HINGE_CONFIG:-$REPO_DIR/config.json}"
-MAX_LIKES="${HINGE_MAX_LIKES:-8}"
+MAX_LIKES="${HINGE_MAX_LIKES:-}"
 
 # shellcheck source=scripts/emulator_lib.sh
 source "$REPO_DIR/scripts/emulator_lib.sh"
@@ -93,9 +93,12 @@ cd "$REPO_DIR"
 if [ "${HINGE_DRY_RUN:-0}" = "1" ]; then
     emulator_log "Running hinge_auto --dry-run (read-only)"
     python3 -m hinge_auto --dry-run --config "$CONFIG" >>"$LOG_FILE" 2>&1
-else
+elif [ -n "$MAX_LIKES" ]; then
     emulator_log "Running hinge_auto --max $MAX_LIKES"
     python3 -m hinge_auto --config "$CONFIG" --max "$MAX_LIKES" >>"$LOG_FILE" 2>&1
+else
+    emulator_log "Running hinge_auto (continue until limit)"
+    python3 -m hinge_auto --config "$CONFIG" >>"$LOG_FILE" 2>&1
 fi
 code=$?
 if [ "$code" -ne 0 ]; then
