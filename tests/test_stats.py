@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from hinge_auto import stats
+from hinge_auto.profile_browser import ProfileBrowser
 
 
 NOW = datetime(2026, 12, 24, 12, 20, 0)
@@ -24,6 +25,7 @@ def profile_record(
     complete: bool = True,
     opener: str | None = "Ciao!",
     vitals: list[dict[str, str]] | None = None,
+    compatibility: dict | None = None,
 ) -> dict:
     qualification = None
     if verdict is not None:
@@ -48,7 +50,7 @@ def profile_record(
             "topic": "Photo",
             "photo_description": "A photo",
         }
-    return {
+    record = {
         "record": "profile",
         "sequence": sequence,
         "profile_name": name,
@@ -65,6 +67,9 @@ def profile_record(
         "opener": opener,
         "status": status,
     }
+    if compatibility is not None:
+        record["compatibility"] = compatibility
+    return record
 
 
 def run_record(
@@ -193,6 +198,33 @@ class StatsScanTests(unittest.TestCase):
         self.assertEqual(run["profile_counts"]["likes_sent"], 2)
         self.assertFalse(run["summary_mismatch"])
 
+    def test_existing_imperial_heights_are_normalized_for_display(self) -> None:
+        write_log(
+            self.artifacts,
+            "20261223-120000-000000",
+            [
+                profile_record(
+                    1,
+                    "Fabrizia",
+                    vitals=[
+                        {"label": "Height", "value": "5 feet 4 inches"},
+                        {"label": "Height", "value": "tall"},
+                    ],
+                )
+            ],
+        )
+        scanner = stats.StatsScanner(self.artifacts)
+
+        run = scanner.scan(now=NOW)[0]
+
+        self.assertEqual(
+            run["profiles"][0]["vitals"],
+            [
+                {"label": "Height", "value": "163 cm"},
+                {"label": "Height", "value": "tall"},
+            ],
+        )
+
     def test_in_progress_run_uses_now_for_elapsed_duration(self):
         write_log(
             self.artifacts,
@@ -267,6 +299,77 @@ class StatsScanTests(unittest.TestCase):
         self.assertEqual(order[0]["answer"], "Selected answer")
         self.assertEqual(order[1]["answer"], "Other answer")
         self.assertEqual(order[2]["options"], ["Choice A", "Choice B"])
+
+    def test_profile_prompts_are_preserved_and_legacy_records_default_empty(self):
+        record = profile_record(
+            1,
+            "Sofia",
+            status="skipped",
+            prompt_kind=None,
+            opener=None,
+            compatibility={
+                "source": "model",
+                "verdict": "incompatible",
+                "evidence": ["Mismatch"],
+                "reason": "Not a fit.",
+            },
+        )
+        record["ranking"] = None
+        record["selected_prompt"] = None
+        record["prompts"] = [
+            {
+                "kind": "text",
+                "topic": "Weekend plans",
+                "answer": "Hiking and coffee.",
+            },
+            {
+                "kind": "option",
+                "topic": "Pick one",
+                "options": ["A", "B"],
+            },
+            {"kind": "photo", "topic": "Sunset"},
+        ]
+        legacy = profile_record(2, "Legacy")
+        write_log(
+            self.artifacts,
+            "20261224-120000-000000",
+            [record, legacy],
+        )
+
+        profiles = stats.StatsScanner(self.artifacts).scan(now=NOW)[0]["profiles"]
+
+        self.assertEqual(profiles[0]["prompts"], record["prompts"])
+        self.assertIsNone(profiles[0]["ranking"])
+        self.assertIsNone(profiles[0]["selected_prompt"])
+        self.assertEqual(profiles[1]["prompts"], [])
+
+    def test_duplicate_ranking_and_prompt_entries_are_collapsed(self):
+        record = profile_record(1, "Raffaella", prompt_kind=None)
+        repeated_prompts = [
+            {
+                "kind": "text",
+                "topic": "My simple pleasures.",
+                "answer": "Mangiare, Mare, Tramonto, Famiglia",
+            },
+        ]
+        record["prompts"] = repeated_prompts * 3
+        record["selected_prompt"] = repeated_prompts[0]
+        record["ranking"] = {
+            "order": [
+                {"id": f"p{index}", **repeated_prompts[0]}
+                for index in range(1, 10)
+            ],
+            "reason": "Repeated prompt cards.",
+        }
+        write_log(self.artifacts, "20261224-120000-000000", [record])
+
+        profile = stats.StatsScanner(self.artifacts).scan(now=NOW)[0]["profiles"][0]
+
+        self.assertEqual(len(profile["prompts"]), 1)
+        self.assertEqual(len(profile["ranking"]["order"]), 1)
+        self.assertEqual(
+            profile["ranking"]["order"][0]["topic"], "My simple pleasures."
+        )
 
     def test_aggregate_metrics_and_breakdowns(self):
         write_log(
@@ -544,6 +647,487 @@ class StatsRedactionTests(unittest.TestCase):
             redacted_vitals["redaction"]["omitted_dimensions"], ["Sexuality"]
         )
         self.assertEqual(scanner.get_stats(now=NOW, redact=True)["totals"], scanner.get_stats(now=NOW)["totals"])
+
+    def test_redact_run_clears_profile_photo_reference(self):
+        profile = profile_record(1, "Sofia")
+        profile["photo"] = "profile-photos/run-20261223-120000-000000/1.png"
+        run = stats._build_run(
+            self.artifacts / "run-20261223-120000-000000.jsonl",
+            {"profiles": [profile], "run_record": None},
+            now=NOW,
+        )
+        redacted = stats.redact_run(run)
+        redacted_profile = redacted["profiles"][0]
+        self.assertNotIn("photo", redacted_profile)
+        self.assertNotIn("photo_url", redacted_profile)
+        self.assertEqual(
+            run["profiles"][0]["photo"],
+            "profile-photos/run-20261223-120000-000000/1.png",
+        )
+
+
+class ProfilePhotoStatsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.artifacts = self.root / "artifacts"
+        self.artifacts.mkdir()
+
+    def test_normalize_profile_preserves_optional_photo_only_when_valid(self):
+        with_photo = profile_record(1, "Sofia")
+        with_photo["photo"] = "profile-photos/run-x/1.png"
+        normalized = stats._normalize_profile(with_photo)
+        self.assertEqual(
+            normalized["photo"], "profile-photos/run-x/1.png"
+        )
+        without = stats._normalize_profile(profile_record(2, "Alex"))
+        self.assertNotIn("photo", without)
+        for bad in ("", "   ", None, 42, ["x"]):
+            with self.subTest(photo=bad):
+                record = profile_record(3, "Marco")
+                record["photo"] = bad
+                self.assertNotIn("photo", stats._normalize_profile(record))
+
+    def test_scan_preserves_photo_reference(self):
+        record = profile_record(1, "Sofia")
+        record["photo"] = "profile-photos/run-20261223-120000-000001/1.png"
+        write_log(
+            self.artifacts,
+            "20261223-120000-000001",
+            [
+                record,
+                run_record(
+                    profiles_seen=1,
+                    qualified=1,
+                    skipped=0,
+                    likes_sent=1,
+                    stop_reason="max_likes_reached",
+                    stop_ts="20261223-120100-000000",
+                ),
+            ],
+        )
+        run = stats.StatsScanner(self.artifacts).scan(now=NOW)[0]
+        self.assertEqual(
+            run["profiles"][0]["photo"],
+            "profile-photos/run-20261223-120000-000001/1.png",
+        )
+
+    def test_resolve_profile_photo_accepts_existing_relative_file(self):
+        target = self.artifacts / "profile-photos" / "run-x" / "1.png"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"png")
+        resolved = stats.resolve_profile_photo(
+            self.artifacts, "profile-photos/run-x/1.png"
+        )
+        self.assertEqual(resolved, target.resolve())
+
+    def test_resolve_profile_photo_rejects_missing_and_invalid_paths(self):
+        outside = self.root / "outside.png"
+        outside.write_bytes(b"secret")
+        target = self.artifacts / "profile-photos" / "run-x" / "1.png"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"png")
+        symlink = self.artifacts / "profile-photos" / "escape.png"
+        symlink.symlink_to(outside)
+        for bad in (
+            None,
+            "",
+            "   ",
+            "profile-photos/missing.png",
+            str(target),
+            str(outside),
+            "../outside.png",
+            "profile-photos/../../outside.png",
+            "profile-photos/escape.png",
+            "profile-photos",
+            "profile-photos/run-x/1.png\x00trailing",
+        ):
+            with self.subTest(photo=bad):
+                self.assertIsNone(
+                    stats.resolve_profile_photo(self.artifacts, bad)
+                )
+
+
+class CompatibilityStatsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.artifacts = Path(self.tmp.name) / "artifacts"
+        self.artifacts.mkdir()
+
+    def test_compatibility_normalization_full_partial_and_missing(self):
+        full = {
+            "source": "model",
+            "verdict": "compatible",
+            "evidence": ["Shared city", "Shared interests"],
+            "reason": "Aligned enough.",
+        }
+        self.assertEqual(
+            stats._normalize_compatibility(full),
+            {
+                "source": "model",
+                "verdict": "compatible",
+                "evidence": ["Shared city", "Shared interests"],
+                "reason": "Aligned enough.",
+            },
+        )
+        self.assertEqual(
+            stats._normalize_compatibility(
+                {"source": "hard_rule", "verdict": "incompatible"}
+            ),
+            {
+                "source": "hard_rule",
+                "verdict": "incompatible",
+                "evidence": [],
+                "reason": "",
+            },
+        )
+        for missing in (None, {}, [], "compatible"):
+            if missing == {}:
+                self.assertEqual(
+                    stats._normalize_compatibility(missing),
+                    {
+                        "source": "",
+                        "verdict": "",
+                        "evidence": [],
+                        "reason": "",
+                    },
+                )
+            else:
+                self.assertIsNone(stats._normalize_compatibility(missing))
+
+        legacy = stats._normalize_profile(profile_record(1, "Legacy"))
+        self.assertIsNone(legacy["compatibility"])
+        with_compat = stats._normalize_profile(
+            profile_record(2, "Modeled", compatibility=full)
+        )
+        self.assertEqual(with_compat["compatibility"], full)
+
+    def test_compatibility_breakdowns_include_legacy_not_reached(self):
+        write_log(
+            self.artifacts,
+            "20261223-120000-000000",
+            [
+                profile_record(
+                    1,
+                    "Compatible",
+                    compatibility={
+                        "source": "model",
+                        "verdict": "compatible",
+                        "evidence": ["Shared city"],
+                        "reason": "Aligned.",
+                    },
+                ),
+                profile_record(
+                    2,
+                    "HardSkip",
+                    compatibility={
+                        "source": "hard_rule",
+                        "verdict": "incompatible",
+                        "evidence": ["Drugs: Yes"],
+                        "reason": "Hard rule.",
+                    },
+                ),
+                profile_record(3, "Legacy"),
+                profile_record(
+                    4,
+                    "Unclear",
+                    compatibility={
+                        "source": "model",
+                        "verdict": "unclear",
+                        "evidence": ["Sparse"],
+                        "reason": "Undecided.",
+                    },
+                ),
+                run_record(
+                    profiles_seen=4,
+                    qualified=4,
+                    skipped=1,
+                    likes_sent=2,
+                    stop_reason="max_likes_reached",
+                    stop_ts="20261223-120100-000000",
+                ),
+            ],
+        )
+        scanner = stats.StatsScanner(self.artifacts)
+        data = scanner.get_stats(now=NOW)
+        self.assertEqual(
+            data["breakdowns"]["compatibility_verdicts"],
+            {
+                "compatible": 1,
+                "incompatible": 1,
+                "not_reached": 1,
+                "unclear": 1,
+            },
+        )
+        self.assertEqual(
+            data["breakdowns"]["compatibility_sources"],
+            {"hard_rule": 1, "model": 2, "not_reached": 1},
+        )
+        redacted = scanner.get_stats(now=NOW, redact=True)
+        self.assertEqual(
+            redacted["breakdowns"]["compatibility_verdicts"],
+            data["breakdowns"]["compatibility_verdicts"],
+        )
+        self.assertEqual(
+            redacted["breakdowns"]["compatibility_sources"],
+            data["breakdowns"]["compatibility_sources"],
+        )
+
+    def test_redaction_keeps_compatibility_verdict_source_and_hides_prose(self):
+        write_log(
+            self.artifacts,
+            "20261223-120000-000000",
+            [
+                profile_record(
+                    1,
+                    "Sofia",
+                    compatibility={
+                        "source": "model",
+                        "verdict": "compatible",
+                        "evidence": ["Private profile detail"],
+                        "reason": "Private reason text",
+                    },
+                ),
+                run_record(
+                    profiles_seen=1,
+                    qualified=1,
+                    skipped=0,
+                    likes_sent=1,
+                    stop_reason="max_likes_reached",
+                    stop_ts="20261223-120100-000000",
+                ),
+            ],
+        )
+        scanner = stats.StatsScanner(self.artifacts)
+        run = scanner.get_run("run-20261223-120000-000000", now=NOW)
+        original = run["profiles"][0]["compatibility"]
+        self.assertEqual(original["evidence"], ["Private profile detail"])
+        self.assertEqual(original["reason"], "Private reason text")
+
+        redacted = stats.redact_run(run)
+        compat = redacted["profiles"][0]["compatibility"]
+        self.assertEqual(compat, {"source": "model", "verdict": "compatible"})
+        serialized = json.dumps(redacted, ensure_ascii=False)
+        self.assertNotIn("Private profile detail", serialized)
+        self.assertNotIn("Private reason text", serialized)
+        self.assertEqual(
+            run["profiles"][0]["compatibility"]["evidence"],
+            ["Private profile detail"],
+        )
+        normalized_legacy = stats._normalize_profile(profile_record(2, "Legacy"))
+        self.assertIsNone(stats.redact_profile(normalized_legacy)["compatibility"])
+
+
+class StatsDeleteTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.artifacts = self.root / "artifacts"
+        self.artifacts.mkdir()
+
+    def _make_completed_run(
+        self,
+        stamp: str,
+        *,
+        screenshot: bool = True,
+        photos: bool = True,
+        screenshot_path: str | None = None,
+    ) -> tuple[Path, Path | None, Path | None]:
+        run_id = f"run-{stamp}"
+        profile = profile_record(1, "Sofia")
+        if photos:
+            profile["photo"] = f"profile-photos/{run_id}/1.png"
+        record = run_record(
+            profiles_seen=1,
+            qualified=1,
+            skipped=0,
+            likes_sent=1,
+            stop_reason="max_likes_reached",
+            stop_ts=stamp,
+        )
+        if screenshot_path is not None:
+            record["screenshot_path"] = screenshot_path
+        log_path = write_log(self.artifacts, stamp, [profile, record])
+        shot_path = None
+        if screenshot:
+            shot_path = (
+                self.artifacts / f"stop-max_likes_reached-{stamp}.png"
+            )
+            shot_path.write_bytes(b"stop-png")
+        photo_dir = None
+        if photos:
+            photo_dir = self.artifacts / "profile-photos" / run_id
+            photo_dir.mkdir(parents=True)
+            (photo_dir / "1.png").write_bytes(b"profile-png")
+        return log_path, shot_path, photo_dir
+
+    def test_delete_run_removes_owned_artifacts_and_preserves_others(self):
+        stamp = "20261223-120000-000000"
+        run_id = f"run-{stamp}"
+        log_path, shot_path, photo_dir = self._make_completed_run(stamp)
+        other_log, other_shot, other_photo = self._make_completed_run(
+            "20261223-130000-000000"
+        )
+        preserved = {
+            self.artifacts / "model-cache" / "v1" / "ranking" / "a.json": b"cache",
+            self.artifacts / "debug" / stamp / "events.jsonl": b"debug",
+            self.artifacts / "timer" / "run-1.log": b"timer",
+            self.artifacts / "notes.txt": b"notes",
+        }
+        for path, data in preserved.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+        scanner = stats.StatsScanner(self.artifacts)
+        browser = ProfileBrowser(scanner)
+        self.assertEqual(len(scanner.scan(now=NOW)), 2)
+        self.assertEqual(scanner.get_stats(now=NOW)["totals"]["runs"], 2)
+        self.assertEqual(browser.list_profiles(now=NOW)["total"], 2)
+
+        scanner.delete_run(run_id, now=NOW)
+
+        self.assertFalse(log_path.exists())
+        self.assertIsNotNone(shot_path)
+        self.assertFalse(shot_path.exists())
+        self.assertIsNotNone(photo_dir)
+        self.assertFalse(photo_dir.exists())
+        self.assertTrue(other_log.exists())
+        self.assertIsNotNone(other_shot)
+        self.assertTrue(other_shot.exists())
+        self.assertIsNotNone(other_photo)
+        self.assertTrue((other_photo / "1.png").exists())
+        for path, data in preserved.items():
+            self.assertTrue(path.exists(), path)
+            self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(
+            [run["run_id"] for run in scanner.scan(now=NOW)],
+            ["run-20261223-130000-000000"],
+        )
+        self.assertIsNone(scanner.get_run(run_id, now=NOW))
+        self.assertEqual(scanner.get_stats(now=NOW)["totals"]["runs"], 1)
+        self.assertEqual(
+            browser.list_profiles(run_id=run_id, now=NOW)["total"], 0
+        )
+        self.assertEqual(browser.list_profiles(now=NOW)["total"], 1)
+        self.assertNotIn(str(self.artifacts / f"{run_id}.jsonl"), scanner._cache)
+
+    def test_delete_run_succeeds_without_optional_artifacts(self):
+        stamp = "20261223-120000-000000"
+        log_path, _, _ = self._make_completed_run(
+            stamp, screenshot=False, photos=False
+        )
+        scanner = stats.StatsScanner(self.artifacts)
+        self.assertEqual(len(scanner.scan(now=NOW)), 1)
+
+        scanner.delete_run(f"run-{stamp}", now=NOW)
+
+        self.assertFalse(log_path.exists())
+        self.assertEqual(scanner.scan(now=NOW), [])
+
+    def test_delete_run_rejects_unknown_malformed_and_in_progress(self):
+        stamp = "20261224-120000-000000"
+        run_id = f"run-{stamp}"
+        log_path = write_log(
+            self.artifacts, stamp, [profile_record(1, "Live")]
+        )
+        photo_dir = self.artifacts / "profile-photos" / run_id
+        photo_dir.mkdir(parents=True)
+        (photo_dir / "1.png").write_bytes(b"profile-png")
+        scanner = stats.StatsScanner(self.artifacts)
+
+        for bad in (
+            "run-20990101-000000-000000",
+            "not-a-run",
+            "../run-20261224-120000-000000",
+            "run-20261224-120000-000000/../escape",
+            "run-2026122-120000-000000",
+        ):
+            with self.subTest(run_id=bad):
+                with self.assertRaises(stats.RunNotFoundError):
+                    scanner.delete_run(bad, now=NOW)
+        self.assertTrue(log_path.exists())
+        self.assertTrue((photo_dir / "1.png").exists())
+
+        with self.assertRaises(stats.RunInProgressError):
+            scanner.delete_run(run_id, now=NOW)
+
+        self.assertTrue(log_path.exists())
+        self.assertTrue((photo_dir / "1.png").exists())
+        self.assertEqual(len(scanner.scan(now=NOW)), 1)
+
+    def test_delete_run_ignores_unsafe_or_non_regular_screenshot_paths(self):
+        outside = self.root / "outside-stop.png"
+        outside.write_bytes(b"secret")
+        stamp = "20261223-120000-000000"
+        for index, bad_path in enumerate(
+            (
+                "../outside-stop.png",
+                str(outside),
+                "artifacts/../outside-stop.png",
+            )
+        ):
+            with self.subTest(screenshot_path=bad_path):
+                case_stamp = f"20261223-12000{index}-000000"
+                log_path, _, photo_dir = self._make_completed_run(
+                    case_stamp,
+                    screenshot=False,
+                    screenshot_path=bad_path,
+                )
+                scanner = stats.StatsScanner(self.artifacts)
+                scanner.delete_run(f"run-{case_stamp}", now=NOW)
+                self.assertFalse(log_path.exists())
+                self.assertIsNotNone(photo_dir)
+                self.assertFalse(photo_dir.exists())
+                self.assertTrue(outside.exists())
+                self.assertEqual(outside.read_bytes(), b"secret")
+
+        symlink_stamp = "20261223-120010-000000"
+        log_path, _, _ = self._make_completed_run(
+            symlink_stamp, screenshot=False
+        )
+        symlink = self.artifacts / f"stop-max_likes_reached-{symlink_stamp}.png"
+        symlink.symlink_to(outside)
+        scanner = stats.StatsScanner(self.artifacts)
+        scanner.delete_run(f"run-{symlink_stamp}", now=NOW)
+        self.assertFalse(log_path.exists())
+        self.assertTrue(outside.exists())
+        self.assertEqual(outside.read_bytes(), b"secret")
+
+        directory_stamp = "20261223-120020-000000"
+        log_path, _, _ = self._make_completed_run(
+            directory_stamp, screenshot=False
+        )
+        directory_target = (
+            self.artifacts / f"stop-max_likes_reached-{directory_stamp}.png"
+        )
+        directory_target.mkdir()
+        scanner = stats.StatsScanner(self.artifacts)
+        scanner.delete_run(f"run-{directory_stamp}", now=NOW)
+        self.assertFalse(log_path.exists())
+        self.assertTrue(directory_target.is_dir())
+
+    def test_delete_run_keeps_log_when_auxiliary_deletion_fails(self):
+        stamp = "20261223-120000-000000"
+        run_id = f"run-{stamp}"
+        log_path, _, photo_dir = self._make_completed_run(stamp)
+        scanner = stats.StatsScanner(self.artifacts)
+        self.assertEqual(len(scanner.scan(now=NOW)), 1)
+
+        with mock.patch(
+            "hinge_auto.stats.shutil.rmtree",
+            side_effect=OSError("boom"),
+        ):
+            with self.assertRaises(stats.RunDeleteFailure):
+                scanner.delete_run(run_id, now=NOW)
+
+        self.assertTrue(log_path.exists())
+        self.assertIsNotNone(photo_dir)
+        self.assertTrue(photo_dir.exists())
+        self.assertIsNotNone(scanner.get_run(run_id, now=NOW))
+        self.assertEqual(scanner.get_stats(now=NOW)["totals"]["runs"], 1)
 
 
 if __name__ == "__main__":

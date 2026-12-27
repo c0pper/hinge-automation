@@ -79,7 +79,19 @@ COOCCURRENCE_PAIRS = (
 )
 
 _AGE_PATTERN = re.compile(r"^\s*(\d{1,3})(?:\s*(?:years?|yrs?))?\s*$", re.I)
-_HEIGHT_PATTERN = re.compile(r"^\s*(\d{2,3})\s*(?:cm)?\s*$", re.I)
+_HEIGHT_CM_PATTERN = re.compile(r"^\s*(\d{2,3}(?:\.\d+)?)\s*(?:cm)?\s*$", re.I)
+_HEIGHT_M_PATTERN = re.compile(r"^\s*(\d(?:\.\d+)?)\s*m\s*$", re.I)
+_FEET_INCHES_PATTERN = re.compile(
+    r"""^\s*(\d{1,2})\s*(?:'|’|′|ft\.?|feet|foot)\s*
+    (?:(?:,?\s*(?:and\s+)?)?(\d{1,2}(?:\.\d+)?)\s*
+    (?:"|”|″|''|in\.?|inch(?:es)?)?)?\s*$""",
+    re.I | re.VERBOSE,
+)
+_INCHES_PATTERN = re.compile(
+    r"""^\s*(\d{2,3}(?:\.\d+)?)\s*
+    (?:"|”|″|''|in\.?|inch(?:es)?)\s*$""",
+    re.I | re.VERBOSE,
+)
 _WORD_PATTERN = re.compile(r"[^\W\d_]{3,}", re.UNICODE)
 
 _JOB_STOPWORDS = frozenset(
@@ -231,15 +243,33 @@ def age_band(age: int) -> str:
     return "50+"
 
 
+def _valid_height_cm(height: float) -> int | None:
+    centimeters = round(height)
+    if 100 <= centimeters <= 250:
+        return centimeters
+    return None
+
+
 def parse_height_cm(value: Any) -> int | None:
-    """Parse a height vital value in centimeters."""
-    match = _HEIGHT_PATTERN.match(_collapse(value))
-    if match is None:
+    """Parse a metric or imperial height vital value into centimeters."""
+    text = _collapse(value)
+    match = _HEIGHT_CM_PATTERN.match(text)
+    if match is not None:
+        return _valid_height_cm(float(match.group(1)))
+    match = _HEIGHT_M_PATTERN.match(text)
+    if match is not None:
+        return _valid_height_cm(float(match.group(1)) * 100)
+    match = _FEET_INCHES_PATTERN.match(text)
+    if match is not None:
+        feet = int(match.group(1))
+        inches = float(match.group(2) or 0)
+        if inches < 12:
+            return _valid_height_cm((feet * 12 + inches) * 2.54)
         return None
-    height = int(match.group(1))
-    if height < 100 or height > 250:
-        return None
-    return height
+    match = _INCHES_PATTERN.match(text)
+    if match is not None:
+        return _valid_height_cm(float(match.group(1)) * 2.54)
+    return None
 
 
 def height_band(height_cm: int) -> str:

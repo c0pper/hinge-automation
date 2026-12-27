@@ -4,6 +4,10 @@ services:
       context: ../..
       dockerfile: docker/dashboard/Dockerfile
     image: hinge-stats-dashboard:latest
+    environment:
+      - HINGE_DASHBOARD_PASSWORD
+      - HINGE_DASHBOARD_SECRET
+      - HINGE_DASHBOARD_ALLOW_HTTP
     ports:
       - "127.0.0.1:8000:8000"
     volumes:

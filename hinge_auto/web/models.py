@@ -4,11 +4,21 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_serializer
 
 
 class HealthResponse(BaseModel):
     status: str
+
+
+class LoginRequest(BaseModel):
+    password: str
+
+
+class SessionResponse(BaseModel):
+    authenticated: bool
+    configured: bool
+    missing: list[str] = Field(default_factory=list)
 
 
 class Vital(BaseModel):
@@ -27,6 +37,25 @@ class Qualification(BaseModel):
     cues: list[str] = Field(default_factory=list)
     evidence: list[str] = Field(default_factory=list)
     reason: str
+
+
+class Compatibility(BaseModel):
+    source: str
+    verdict: str
+    evidence: list[str] | None = None
+    reason: str | None = None
+
+    @model_serializer(mode="plain")
+    def _serialize(self) -> dict[str, object]:
+        data: dict[str, object] = {
+            "source": self.source,
+            "verdict": self.verdict,
+        }
+        if self.evidence is not None:
+            data["evidence"] = self.evidence
+        if self.reason is not None:
+            data["reason"] = self.reason
+        return data
 
 
 class RankingItem(BaseModel):
@@ -51,16 +80,26 @@ class SelectedPrompt(BaseModel):
     photo_description: str | None = None
 
 
+class ProfilePrompt(BaseModel):
+    kind: str
+    topic: str
+    answer: str | None = None
+    options: list[str] = Field(default_factory=list)
+
+
 class ProfileRecord(BaseModel):
     sequence: int
     profile_name: str
     vitals: list[Vital] = Field(default_factory=list)
+    prompts: list[ProfilePrompt] = Field(default_factory=list)
     extraction: Extraction
     qualification: Qualification | None = None
+    compatibility: Compatibility | None = None
     ranking: Ranking | None = None
     selected_prompt: SelectedPrompt | None = None
     opener: str | None = None
     status: str
+    photo_url: str | None = None
 
 
 class RunCounts(BaseModel):
@@ -261,13 +300,62 @@ class Breakdowns(BaseModel):
     stop_reasons: dict[str, int] = Field(default_factory=dict)
     profile_statuses: dict[str, int] = Field(default_factory=dict)
     qualification_verdicts: dict[str, int] = Field(default_factory=dict)
+    compatibility_verdicts: dict[str, int] = Field(default_factory=dict)
+    compatibility_sources: dict[str, int] = Field(default_factory=dict)
     prompt_kinds: dict[str, int] = Field(default_factory=dict)
 
 
 class StatsResponse(BaseModel):
     generated_at: str
+    delete_enabled: bool = False
     totals: Totals
     extraction: ExtractionStats
     vitals: VitalsStats = Field(default_factory=VitalsStats)
     breakdowns: Breakdowns
     runs: list[RunSummary] = Field(default_factory=list)
+
+
+class ProfileRunOption(BaseModel):
+    run_id: str
+    start_time: str | None = None
+
+
+class ProfileFilterOptions(BaseModel):
+    runs: list[ProfileRunOption] = Field(default_factory=list)
+    statuses: list[str] = Field(default_factory=list)
+    verdicts: list[str] = Field(default_factory=list)
+    genders: list[str] = Field(default_factory=list)
+    compatibility_verdicts: list[str] = Field(default_factory=list)
+    compatibility_sources: list[str] = Field(default_factory=list)
+
+
+class ProfileSummary(BaseModel):
+    run_id: str
+    run_start_time: str | None = None
+    run_state: str
+    sequence: int
+    profile_name: str
+    status: str
+    qualification_verdict: str | None = None
+    qualification_source: str | None = None
+    compatibility_verdict: str | None = None
+    compatibility_source: str | None = None
+    extraction: Extraction
+    vitals: list[Vital] = Field(default_factory=list)
+    photo_url: str | None = None
+
+
+class ProfileListResponse(BaseModel):
+    generated_at: str
+    revision: str
+    total: int
+    limit: int
+    next_cursor: str | None = None
+    options: ProfileFilterOptions = Field(default_factory=ProfileFilterOptions)
+    profiles: list[ProfileSummary] = Field(default_factory=list)
+
+
+class ProfileDetailResponse(BaseModel):
+    revision: str
+    run: RunSummary
+    profile: ProfileRecord

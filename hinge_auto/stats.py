@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import shutil
 import threading
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
 
-from hinge_auto.vitals import build_vitals_stats
+from hinge_auto.vital_labels import canonical_vital_label
+from hinge_auto.vitals import build_vitals_stats, parse_height_cm
 
 _RUN_STEM_RE = re.compile(r"^run-(?P<ts>\d{8}-\d{6}-\d{6})$")
 _STOP_NAME_RE = re.compile(
@@ -77,6 +81,37 @@ def _normalize_qualification(raw: Any) -> dict[str, Any] | None:
     }
 
 
+def _normalize_compatibility(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    return {
+        "source": _as_str(raw.get("source")),
+        "verdict": _as_str(raw.get("verdict")),
+        "evidence": _as_str_list(raw.get("evidence")),
+        "reason": _as_str(raw.get("reason")),
+    }
+
+
+def _unique_prompt_entries(
+    entries: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    unique: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for entry in entries:
+        key = (
+            entry.get("kind", ""),
+            entry.get("topic", ""),
+            entry.get("answer", ""),
+            tuple(entry.get("options") or ()),
+            entry.get("photo_description", ""),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(entry)
+    return unique
+
+
 def _normalize_ranking(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -101,7 +136,31 @@ def _normalize_ranking(raw: Any) -> dict[str, Any] | None:
             if isinstance(photo_description, str):
                 entry["photo_description"] = photo_description
             order.append(entry)
-    return {"order": order, "reason": _as_str(raw.get("reason"))}
+    return {
+        "order": _unique_prompt_entries(order),
+        "reason": _as_str(raw.get("reason")),
+    }
+
+
+def _normalize_prompts(raw: Any) -> list[dict[str, Any]]:
+    prompts: list[dict[str, Any]] = []
+    if not isinstance(raw, list):
+        return prompts
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        entry: dict[str, Any] = {
+            "kind": _as_str(item.get("kind")),
+            "topic": _as_str(item.get("topic")),
+        }
+        answer = item.get("answer")
+        if isinstance(answer, str) and answer:
+            entry["answer"] = answer
+        options = _as_str_list(item.get("options"))
+        if options:
+            entry["options"] = options
+        prompts.append(entry)
+    return _unique_prompt_entries(prompts)
 
 
 def _normalize_selected_prompt(raw: Any) -> dict[str, Any] | None:
@@ -127,16 +186,18 @@ def _normalize_profile(record: Mapping[str, Any]) -> dict[str, Any]:
         for vital in raw_vitals:
             if not isinstance(vital, dict):
                 continue
-            vitals.append(
-                {
-                    "label": _as_str(vital.get("label")),
-                    "value": _as_str(vital.get("value")),
-                }
-            )
+            label = _as_str(vital.get("label"))
+            value = _as_str(vital.get("value"))
+            if canonical_vital_label(label) == "Height":
+                height_cm = parse_height_cm(value)
+                if height_cm is not None:
+                    value = f"{height_cm} cm"
+            vitals.append({"label": label, "value": value})
     raw_extraction = record.get("extraction")
     extraction = raw_extraction if isinstance(raw_extraction, dict) else {}
     opener = record.get("opener")
     qualification = _normalize_qualification(record.get("qualification"))
+    compatibility = _normalize_compatibility(record.get("compatibility"))
     ranking = _normalize_ranking(record.get("ranking"))
     selected_prompt = _normalize_selected_prompt(record.get("selected_prompt"))
     if ranking is not None and selected_prompt is not None:
@@ -160,20 +221,159 @@ def _normalize_profile(record: Mapping[str, Any]) -> dict[str, Any]:
                 entry["photo_description"] = selected_prompt[
                     "photo_description"
                 ]
-    return {
+    raw_photo = record.get("photo")
+    photo = (
+        raw_photo.strip()
+        if isinstance(raw_photo, str) and raw_photo.strip()
+        else None
+    )
+    profile = {
         "sequence": _as_int(record.get("sequence")),
         "profile_name": _as_str(record.get("profile_name")),
         "vitals": vitals,
+        "prompts": _normalize_prompts(record.get("prompts")),
         "extraction": {
             "complete": bool(extraction.get("complete", False)),
             "scrolls": _as_int(extraction.get("scrolls")),
         },
         "qualification": qualification,
+        "compatibility": compatibility,
         "ranking": ranking,
         "selected_prompt": selected_prompt,
         "opener": opener if isinstance(opener, str) else None,
         "status": _as_str(record.get("status")) or "unknown",
     }
+    if photo is not None:
+        profile["photo"] = photo
+    return profile
+
+
+def resolve_profile_photo(
+    artifacts_dir: str | Path, photo: Any
+) -> Path | None:
+    """Resolve a recorded thumbnail path safely inside artifacts_dir."""
+    if not isinstance(photo, str) or not photo.strip():
+        return None
+    raw = photo.strip()
+    if "\x00" in raw:
+        return None
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return None
+    if any(part == ".." for part in candidate.parts):
+        return None
+    try:
+        root = Path(artifacts_dir).resolve(strict=False)
+        resolved = (root / candidate).resolve(strict=False)
+        resolved.relative_to(root)
+        if not resolved.is_file() or not os.access(resolved, os.R_OK):
+            return None
+        return resolved
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+class RunDeleteError(Exception):
+    """Base error for a run deletion request."""
+
+
+class RunNotFoundError(RunDeleteError):
+    """The requested run does not exist or its identifier is invalid."""
+
+
+class RunInProgressError(RunDeleteError):
+    """The run has no final run record and cannot be deleted."""
+
+
+class RunDeleteFailure(RunDeleteError):
+    """Deleting a run's artifacts failed."""
+
+
+def _resolve_run_log(artifacts_dir: str | Path, run_id: str) -> Path | None:
+    if not isinstance(run_id, str) or not _RUN_STEM_RE.match(run_id):
+        return None
+    root = Path(artifacts_dir).resolve(strict=False)
+    candidate = root / f"{run_id}.jsonl"
+    try:
+        if candidate.is_symlink() or candidate.parent.resolve(strict=False) != root:
+            return None
+        resolved = candidate.resolve(strict=False)
+        if resolved.parent != root or resolved.name != f"{run_id}.jsonl":
+            return None
+        if not resolved.is_file():
+            return None
+        return resolved
+    except (OSError, RuntimeError):
+        return None
+
+
+def _resolve_stop_screenshot(
+    artifacts_dir: str | Path, screenshot_path: Any
+) -> Path | None:
+    if not isinstance(screenshot_path, str) or not screenshot_path.strip():
+        return None
+    if "\x00" in screenshot_path:
+        return None
+    raw_path = Path(screenshot_path)
+    if any(part == ".." for part in raw_path.parts):
+        return None
+    if not _STOP_NAME_RE.match(raw_path.name):
+        return None
+    root = Path(artifacts_dir).resolve(strict=False)
+    candidates: list[Path] = []
+    if raw_path.is_absolute():
+        candidates.append(raw_path)
+    else:
+        candidates.extend(
+            [
+                root / raw_path,
+                root.parent / raw_path,
+                Path.cwd() / raw_path,
+            ]
+        )
+    for candidate in candidates:
+        try:
+            if candidate.is_symlink():
+                continue
+            if candidate.parent.resolve(strict=False) != root:
+                continue
+            if not candidate.is_file():
+                continue
+            resolved = candidate.resolve(strict=False)
+            if resolved.parent != root or not resolved.is_file():
+                continue
+            return resolved
+        except (OSError, RuntimeError):
+            continue
+    return None
+
+
+def _resolve_profile_photo_dir(
+    artifacts_dir: str | Path, run_id: str
+) -> Path | None:
+    if not isinstance(run_id, str) or not _RUN_STEM_RE.match(run_id):
+        return None
+    root = Path(artifacts_dir).resolve(strict=False)
+    photos_root = root / "profile-photos"
+    candidate = photos_root / run_id
+    try:
+        if photos_root.is_symlink() or not photos_root.is_dir():
+            return None
+        resolved_photos_root = photos_root.resolve(strict=False)
+        if resolved_photos_root != photos_root or resolved_photos_root.parent != root:
+            return None
+        if candidate.is_symlink():
+            return None
+        if candidate.parent.resolve(strict=False) != resolved_photos_root:
+            return None
+        resolved = candidate.resolve(strict=False)
+        if resolved.parent != resolved_photos_root:
+            return None
+        if not resolved.is_relative_to(root) or not resolved.is_dir():
+            return None
+        return resolved
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def _normalize_run_record(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -301,19 +501,29 @@ def summarize_run(run: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in run.items() if key != "profiles"}
 
 
+def redact_profile(profile: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of a profile with its name masked and opener removed."""
+    cleaned = dict(profile)
+    sequence = cleaned.get("sequence")
+    cleaned["profile_name"] = f"Profile {sequence}" if sequence else "Profile"
+    cleaned["opener"] = None
+    cleaned.pop("photo", None)
+    cleaned.pop("photo_url", None)
+    compatibility = cleaned.get("compatibility")
+    if isinstance(compatibility, dict):
+        redacted_compatibility = dict(compatibility)
+        redacted_compatibility.pop("evidence", None)
+        redacted_compatibility.pop("reason", None)
+        cleaned["compatibility"] = redacted_compatibility
+    return cleaned
+
+
 def redact_run(run: Mapping[str, Any]) -> dict[str, Any]:
     """Return a copy of a run with profile names masked and openers removed."""
     redacted = dict(run)
-    profiles: list[dict[str, Any]] = []
-    for profile in run.get("profiles", []):
-        cleaned = dict(profile)
-        sequence = cleaned.get("sequence")
-        cleaned["profile_name"] = (
-            f"Profile {sequence}" if sequence else "Profile"
-        )
-        cleaned["opener"] = None
-        profiles.append(cleaned)
-    redacted["profiles"] = profiles
+    redacted["profiles"] = [
+        redact_profile(profile) for profile in run.get("profiles", [])
+    ]
     return redacted
 
 
@@ -323,48 +533,70 @@ class StatsScanner:
     def __init__(self, artifacts_dir: str | Path) -> None:
         self.artifacts_dir = Path(artifacts_dir)
         self._cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+        self._revision = ""
         self._lock = threading.Lock()
 
-    def scan(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
-        current_now = now if now is not None else datetime.now()
-        with self._lock:
-            if not self.artifacts_dir.is_dir():
-                self._cache.clear()
-                return []
+    def _scan_locked(
+        self, current_now: datetime
+    ) -> tuple[list[dict[str, Any]], str]:
+        if not self.artifacts_dir.is_dir():
+            self._cache.clear()
+            self._revision = hashlib.sha1(b"").hexdigest()
+            return [], self._revision
 
-            paths = sorted(
-                path
-                for path in self.artifacts_dir.glob("run-*.jsonl")
-                if path.is_file()
-            )
-            active_paths: set[str] = set()
-            runs: list[dict[str, Any]] = []
-            for path in paths:
-                key = str(path)
-                try:
-                    stat = path.stat()
-                except OSError:
+        paths = sorted(
+            path
+            for path in self.artifacts_dir.glob("run-*.jsonl")
+            if path.is_file()
+        )
+        active_paths: set[str] = set()
+        state_parts: list[str] = []
+        runs: list[dict[str, Any]] = []
+        for path in paths:
+            key = str(path)
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            fingerprint = (stat.st_mtime_ns, stat.st_size)
+            cached = self._cache.get(key)
+            if cached is not None and cached[0] == fingerprint:
+                parsed = cached[1]
+            else:
+                parsed = _parse_file(path)
+                if parsed is None:
+                    self._cache.pop(key, None)
                     continue
-                fingerprint = (stat.st_mtime_ns, stat.st_size)
-                cached = self._cache.get(key)
-                if cached is not None and cached[0] == fingerprint:
-                    parsed = cached[1]
-                else:
-                    parsed = _parse_file(path)
-                    if parsed is None:
-                        self._cache.pop(key, None)
-                        continue
-                    self._cache[key] = (fingerprint, parsed)
-                active_paths.add(key)
-                runs.append(_build_run(path, parsed, now=current_now))
-            for stale in set(self._cache) - active_paths:
-                self._cache.pop(stale, None)
+                self._cache[key] = (fingerprint, parsed)
+            active_paths.add(key)
+            state_parts.append(
+                f"{path.name}:{fingerprint[0]}:{fingerprint[1]}"
+            )
+            runs.append(_build_run(path, parsed, now=current_now))
+        for stale in set(self._cache) - active_paths:
+            self._cache.pop(stale, None)
+        self._revision = hashlib.sha1(
+            "|".join(sorted(state_parts)).encode("utf-8")
+        ).hexdigest()
 
         runs.sort(
             key=lambda run: (run.get("start_time") or "", run.get("run_id") or ""),
             reverse=True,
         )
+        return runs, self._revision
+
+    def scan(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
+        current_now = now if now is not None else datetime.now()
+        with self._lock:
+            runs, _ = self._scan_locked(current_now)
         return runs
+
+    def snapshot(
+        self, *, now: datetime | None = None
+    ) -> tuple[list[dict[str, Any]], str]:
+        current_now = now if now is not None else datetime.now()
+        with self._lock:
+            return self._scan_locked(current_now)
 
     def list_runs(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
         return [summarize_run(run) for run in self.scan(now=now)]
@@ -376,6 +608,42 @@ class StatsScanner:
             if run["run_id"] == run_id:
                 return run
         return None
+
+    def delete_run(
+        self, run_id: str, *, now: datetime | None = None
+    ) -> None:
+        if not isinstance(run_id, str) or not _RUN_STEM_RE.match(run_id):
+            raise RunNotFoundError(run_id)
+        current_now = now if now is not None else datetime.now()
+        with self._lock:
+            runs, _ = self._scan_locked(current_now)
+            run = next(
+                (item for item in runs if item.get("run_id") == run_id),
+                None,
+            )
+            if run is None:
+                raise RunNotFoundError(run_id)
+            if run.get("state") != "completed":
+                raise RunInProgressError(run_id)
+            log_path = _resolve_run_log(self.artifacts_dir, run_id)
+            if log_path is None:
+                raise RunNotFoundError(run_id)
+            screenshot = _resolve_stop_screenshot(
+                self.artifacts_dir, run.get("screenshot_path")
+            )
+            photo_dir = _resolve_profile_photo_dir(self.artifacts_dir, run_id)
+            try:
+                if screenshot is not None:
+                    screenshot.unlink()
+                if photo_dir is not None:
+                    shutil.rmtree(photo_dir)
+                log_path.unlink()
+            except OSError as exc:
+                raise RunDeleteFailure(str(exc)) from exc
+            self._cache.pop(
+                str(self.artifacts_dir / f"{run_id}.jsonl"), None
+            )
+            self._cache.pop(str(log_path), None)
 
     def get_stats(
         self,
@@ -413,6 +681,8 @@ class StatsScanner:
         verdicts: Counter[str] = Counter()
         prompt_kinds: Counter[str] = Counter()
         stop_reasons: Counter[str] = Counter()
+        compatibility_verdicts: Counter[str] = Counter()
+        compatibility_sources: Counter[str] = Counter()
         for run in runs:
             if run.get("stop_reason"):
                 stop_reasons[run["stop_reason"]] += 1
@@ -425,6 +695,23 @@ class StatsScanner:
                 else None
             )
             verdicts[verdict or "not_reached"] += 1
+            compatibility = profile.get("compatibility")
+            compatibility_verdict = (
+                compatibility.get("verdict")
+                if isinstance(compatibility, dict)
+                else None
+            )
+            compatibility_source = (
+                compatibility.get("source")
+                if isinstance(compatibility, dict)
+                else None
+            )
+            compatibility_verdicts[
+                compatibility_verdict or "not_reached"
+            ] += 1
+            compatibility_sources[
+                compatibility_source or "not_reached"
+            ] += 1
             selected = profile.get("selected_prompt")
             kind = selected.get("kind") if isinstance(selected, dict) else None
             prompt_kinds[kind or "none"] += 1
@@ -472,6 +759,12 @@ class StatsScanner:
                 "stop_reasons": dict(sorted(stop_reasons.items())),
                 "profile_statuses": dict(sorted(statuses.items())),
                 "qualification_verdicts": dict(sorted(verdicts.items())),
+                "compatibility_verdicts": dict(
+                    sorted(compatibility_verdicts.items())
+                ),
+                "compatibility_sources": dict(
+                    sorted(compatibility_sources.items())
+                ),
                 "prompt_kinds": dict(sorted(prompt_kinds.items())),
             },
             "runs": [summarize_run(run) for run in runs],

@@ -80,6 +80,17 @@ class ParsingTests(unittest.TestCase):
         self.assertIsNone(vitals.parse_age("12"))
         self.assertEqual(vitals.parse_height_cm("168 cm"), 168)
         self.assertEqual(vitals.parse_height_cm("170"), 170)
+        self.assertEqual(vitals.parse_height_cm("1.68 m"), 168)
+        self.assertEqual(vitals.parse_height_cm("5 feet 4 inches"), 163)
+        self.assertEqual(vitals.parse_height_cm("5 feet and 4 inches"), 163)
+        self.assertEqual(vitals.parse_height_cm("5 ft 4 in"), 163)
+        self.assertEqual(vitals.parse_height_cm("5'4\""), 163)
+        self.assertEqual(vitals.parse_height_cm("5′4″"), 163)
+        self.assertEqual(vitals.parse_height_cm("5 feet 4"), 163)
+        self.assertEqual(vitals.parse_height_cm("5'"), 152)
+        self.assertEqual(vitals.parse_height_cm("64 inches"), 163)
+        self.assertEqual(vitals.parse_height_cm("64\""), 163)
+        self.assertIsNone(vitals.parse_height_cm("5 feet 12 inches"))
         self.assertIsNone(vitals.parse_height_cm("tall"))
 
         stats = vitals.build_vitals_stats(
@@ -102,6 +113,23 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(stats["quality"]["invalid_values"]["Height"], 1)
         self.assertEqual(stats["age_summary"]["count"], 0)
         self.assertEqual(stats["age_summary"]["unknown"], 1)
+
+    def test_historical_imperial_heights_are_normalized_to_centimeters(self) -> None:
+        stats = vitals.build_vitals_stats(
+            [
+                _profile(1, vitals_list=_vitals(("Height", "5 feet 4 inches"))),
+                _profile(2, vitals_list=_vitals(("Height", "5'11\""))),
+                _profile(3, vitals_list=_vitals(("Height", "66 inches"))),
+            ]
+        )
+        height = stats["distributions"]["Height"]
+        self.assertEqual(_bucket(height, "160-164 cm")["seen"], 1)
+        self.assertEqual(_bucket(height, "180+ cm")["seen"], 1)
+        self.assertEqual(_bucket(height, "165-169 cm")["seen"], 1)
+        self.assertNotIn("unknown", {b["value"] for b in height["buckets"]})
+        self.assertEqual(stats["quality"]["invalid_values"]["Height"], 0)
+        self.assertEqual(stats["height_summary"]["count"], 3)
+        self.assertEqual(stats["height_summary"]["unknown"], 0)
 
     def test_multi_select_values_split_while_jobs_stay_intact(self) -> None:
         self.assertEqual(
