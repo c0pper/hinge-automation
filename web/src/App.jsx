@@ -452,8 +452,8 @@ function RunDetail({ run, redact, onBack, onCopy, deleteEnabled, onDelete }) {
             </p>
           </div>
           <div>
-            <p className="meta-label">Log file</p>
-            <p className="font-mono meta-value">{run.log_file}</p>
+            <p className="meta-label">Run ID / log</p>
+            <p className="font-mono meta-value">{run.log_file || run.run_id}</p>
           </div>
           {run.screenshot_path && (
             <div className="meta-item-wide">
@@ -594,9 +594,10 @@ function DeleteRunDialog({ runId, pending, error, onCancel, onConfirm }) {
         </div>
         <p id="delete-run-description" className="muted delete-dialog-copy">
           <span className="font-mono delete-dialog-run-id">{runId}</span> will
-          be permanently removed with its audit log, recorded stop screenshot,
-          and saved profile thumbnails. Shared model cache, debug traces, timer
-          artifacts, and other runs are not touched. This cannot be undone.
+          be permanently removed with its stored audit records, recorded stop
+          screenshot, and saved profile thumbnails. Shared model cache, debug
+          traces, timer artifacts, and other runs are not touched. This cannot
+          be undone.
         </p>
         {error && (
           <div className="error-banner" role="alert">
@@ -1711,8 +1712,8 @@ function Dashboard({ theme, onToggleTheme, onLogout }) {
               </span>
               <h2 className="font-display state-title">No runs found yet</h2>
               <p className="muted">
-                No <code>run-*.jsonl</code> logs were found in the artifacts
-                directory. New runs will appear here automatically.
+                No stored runs were found in the artifacts database. New runs
+                will appear here automatically.
               </p>
             </div>
           ) : stats ? (

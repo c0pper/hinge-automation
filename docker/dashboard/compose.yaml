@@ -8,10 +8,11 @@ services:
       - HINGE_DASHBOARD_PASSWORD
       - HINGE_DASHBOARD_SECRET
       - HINGE_DASHBOARD_ALLOW_HTTP
+    user: "${HINGE_DASHBOARD_UID:-1000}:${HINGE_DASHBOARD_GID:-1000}"
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
-      - ../../artifacts:/artifacts:ro
+      - ../../artifacts:/artifacts:rw
     healthcheck:
       test:
         - CMD

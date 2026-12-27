@@ -5,6 +5,7 @@ import io
 import json
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -17,51 +18,80 @@ class AuditLogWriterTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.artifacts_dir = Path(self.tmp.name) / "artifacts"
 
-    def test_writes_multiple_records_as_utf8_json_lines(self):
+    @staticmethod
+    def profile_payload(status: str = "sent") -> dict:
+        return {
+            "record": "profile",
+            "sequence": 1,
+            "profile_name": "Sofia",
+            "vitals": [{"label": "Age", "value": "28"}],
+            "prompts": [],
+            "extraction": {"complete": True, "scrolls": 2},
+            "qualification": None,
+            "compatibility": None,
+            "ranking": None,
+            "selected_prompt": None,
+            "opener": "perché",
+            "status": status,
+        }
+
+    @staticmethod
+    def run_payload() -> dict:
+        return {
+            "record": "run",
+            "profiles_seen": 1,
+            "qualified": 1,
+            "skipped": 0,
+            "likes_sent": 1,
+            "stop_reason": "max_likes_reached",
+            "screenshot_path": None,
+        }
+
+    def test_writes_profile_and_run_records_to_database_atomically(self):
         writer = audit_log.AuditLogWriter(
             self.artifacts_dir, timestamp="20261223-120000-123456"
         )
         self.assertEqual(
-            writer.target_path,
-            str(self.artifacts_dir / "run-20261223-120000-123456.jsonl"),
+            writer.run_id, "run-20261223-120000-123456"
+        )
+        self.assertEqual(
+            writer.database_path, str(self.artifacts_dir / "hinge.db")
         )
         self.assertFalse(self.artifacts_dir.exists())
+        self.assertFalse(writer.written)
 
-        self.assertTrue(
-            writer.write({"record": "profile", "sequence": 1, "name": "Sofia"})
-        )
-        with open(writer.path, encoding="utf-8") as handle:
-            lines = handle.read().splitlines()
-        self.assertEqual(len(lines), 1)
-        self.assertEqual(
-            json.loads(lines[0]),
-            {"record": "profile", "sequence": 1, "name": "Sofia"},
-        )
-
-        self.assertTrue(writer.write({"record": "run", "note": "perché"}))
+        self.assertTrue(writer.write(self.profile_payload()))
+        self.assertTrue(writer.write(self.run_payload()))
         writer.close()
-        content = Path(writer.path).read_text(encoding="utf-8")
-        lines = content.splitlines()
-        self.assertEqual(len(lines), 2)
-        self.assertEqual(
-            json.loads(lines[1]), {"record": "run", "note": "perché"}
-        )
-        self.assertIn("perché", content)
-        self.assertNotIn("\\u00e9", content)
 
-    def test_path_is_exposed_only_after_first_successful_write(self):
+        self.assertTrue(writer.written)
+        self.assertEqual(list(self.artifacts_dir.glob("run-*.jsonl")), [])
+        self.assertTrue((self.artifacts_dir / "hinge.db").exists())
+        from hinge_auto import stats
+
+        run = stats.StatsScanner(self.artifacts_dir).get_run(
+            "run-20261223-120000-123456",
+            now=datetime(2026, 12, 23, 12, 1, 0),
+        )
+        self.assertIsNotNone(run)
+        assert run is not None
+        self.assertEqual(run["state"], "completed")
+        self.assertEqual(run["summary"]["likes_sent"], 1)
+        self.assertEqual(run["profiles"][0]["profile_name"], "Sofia")
+        self.assertEqual(run["profiles"][0]["opener"], "perché")
+
+    def test_written_is_exposed_only_after_first_successful_write(self):
         writer = audit_log.AuditLogWriter(
             self.artifacts_dir, timestamp="20261223-120000-000001"
         )
-        self.assertIsNone(writer.path)
+        self.assertFalse(writer.written)
         self.assertFalse(self.artifacts_dir.exists())
 
-        self.assertTrue(writer.write({"record": "run"}))
-        self.assertEqual(
-            writer.path,
-            str(self.artifacts_dir / "run-20261223-120000-000001.jsonl"),
+        self.assertTrue(writer.write(self.run_payload()))
+        self.assertTrue(writer.written)
+        self.assertTrue(
+            Path(writer.database_path).exists()
         )
-        self.assertTrue(Path(writer.path).exists())
         writer.close()
 
     def test_failure_warns_to_stderr_at_most_once_without_raising(self):
@@ -71,11 +101,10 @@ class AuditLogWriterTests(unittest.TestCase):
             self.artifacts_dir, timestamp="20261223-120000-000002"
         )
         with contextlib.redirect_stderr(stderr):
-            self.assertFalse(writer.write({"record": "one"}))
-            self.assertFalse(writer.write({"record": "two"}))
+            self.assertFalse(writer.write(self.profile_payload()))
+            self.assertFalse(writer.write(self.run_payload()))
         self.assertEqual(stderr.getvalue().count("warning:"), 1)
-        self.assertIsNone(writer.path)
-        self.assertFalse(Path(writer.target_path).exists())
+        self.assertFalse(writer.written)
 
     def test_open_failure_warns_once_and_stops_further_attempts(self):
         warnings: list[str] = []
@@ -91,12 +120,16 @@ class AuditLogWriterTests(unittest.TestCase):
             warn=warnings.append,
         )
         with mock.patch("builtins.open", side_effect=failing_open):
-            self.assertFalse(writer.write({"record": "one"}))
-            self.assertFalse(writer.write({"record": "two"}))
-        self.assertEqual(len(calls), 1)
+            with mock.patch(
+                "hinge_auto.db.open_database",
+                side_effect=OSError("disk full"),
+            ) as open_database:
+                self.assertFalse(writer.write(self.profile_payload()))
+                self.assertFalse(writer.write(self.run_payload()))
+        self.assertEqual(open_database.call_count, 1)
         self.assertEqual(len(warnings), 1)
-        self.assertIsNone(writer.path)
-        self.assertFalse(Path(writer.target_path).exists())
+        self.assertFalse(writer.written)
+        self.assertFalse(self.artifacts_dir.exists())
 
     def test_serialization_failure_disables_before_creating_file(self):
         warnings: list[str] = []
@@ -106,9 +139,9 @@ class AuditLogWriterTests(unittest.TestCase):
             warn=warnings.append,
         )
         self.assertFalse(writer.write({"record": "bad", "value": object()}))
-        self.assertFalse(writer.write({"record": "valid"}))
+        self.assertFalse(writer.write(self.profile_payload()))
         self.assertEqual(len(warnings), 1)
-        self.assertIsNone(writer.path)
+        self.assertFalse(writer.written)
         self.assertFalse(self.artifacts_dir.exists())
 
 

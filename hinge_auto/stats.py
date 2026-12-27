@@ -1,8 +1,7 @@
-"""Read-only stats aggregation over live-run JSONL audit artifacts."""
+"""Read-only stats aggregation over SQLite live-run audit artifacts."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -13,6 +12,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
 
+from hinge_auto import db as db_mod
+from hinge_auto import storage
 from hinge_auto.vital_labels import canonical_vital_label
 from hinge_auto.vitals import build_vitals_stats, parse_height_cm
 
@@ -28,6 +29,15 @@ def _parse_timestamp(text: Any) -> datetime | None:
         return None
     try:
         return datetime.strptime(text, _TIMESTAMP_FORMAT)
+    except ValueError:
+        return None
+
+
+def _parse_iso_timestamp(text: Any) -> datetime | None:
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        return datetime.fromisoformat(text)
     except ValueError:
         return None
 
@@ -528,62 +538,107 @@ def redact_run(run: Mapping[str, Any]) -> dict[str, Any]:
 
 
 class StatsScanner:
-    """Scan audit logs with a process-local mtime/size parse cache."""
+    """DATABASE-backed scanner preserving the live-run stats API."""
 
-    def __init__(self, artifacts_dir: str | Path) -> None:
+    def __init__(
+        self,
+        artifacts_dir: str | Path,
+        *,
+        db_path: str | Path | None = None,
+    ) -> None:
         self.artifacts_dir = Path(artifacts_dir)
+        self.db_path = db_mod.resolve_db_path(self.artifacts_dir, db_path)
         self._cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
         self._revision = ""
         self._lock = threading.Lock()
 
-    def _scan_locked(
+    def _load_database(
         self, current_now: datetime
     ) -> tuple[list[dict[str, Any]], str]:
-        if not self.artifacts_dir.is_dir():
-            self._cache.clear()
-            self._revision = hashlib.sha1(b"").hexdigest()
-            return [], self._revision
-
-        paths = sorted(
-            path
-            for path in self.artifacts_dir.glob("run-*.jsonl")
-            if path.is_file()
+        conn = db_mod.open_database(
+            self.db_path, create=False, readonly=True
         )
-        active_paths: set[str] = set()
-        state_parts: list[str] = []
+        if conn is None:
+            return [], "rev-missing"
+        try:
+            with db_mod.read_transaction(conn):
+                revision = db_mod.current_revision(conn)
+                run_rows = storage.fetch_run_rows(conn)
+                profiles_by_run = storage.fetch_profiles_by_run(conn)
+        finally:
+            conn.close()
         runs: list[dict[str, Any]] = []
-        for path in paths:
-            key = str(path)
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
-            fingerprint = (stat.st_mtime_ns, stat.st_size)
-            cached = self._cache.get(key)
-            if cached is not None and cached[0] == fingerprint:
-                parsed = cached[1]
-            else:
-                parsed = _parse_file(path)
-                if parsed is None:
-                    self._cache.pop(key, None)
-                    continue
-                self._cache[key] = (fingerprint, parsed)
-            active_paths.add(key)
-            state_parts.append(
-                f"{path.name}:{fingerprint[0]}:{fingerprint[1]}"
+        for row in run_rows:
+            run_id = row["run_id"]
+            profiles = sorted(
+                profiles_by_run.get(run_id, []),
+                key=lambda profile: profile.get("sequence", 0),
             )
-            runs.append(_build_run(path, parsed, now=current_now))
-        for stale in set(self._cache) - active_paths:
-            self._cache.pop(stale, None)
-        self._revision = hashlib.sha1(
-            "|".join(sorted(state_parts)).encode("utf-8")
-        ).hexdigest()
-
+            start_time = row["start_time"]
+            stop_time = row["stop_time"]
+            state = row["state"]
+            stop_reason = row["stop_reason"]
+            screenshot_path = row["screenshot_path"]
+            log_path = row["log_path"]
+            start = _parse_iso_timestamp(start_time)
+            stop = _parse_iso_timestamp(stop_time)
+            if state == "completed":
+                summary = {
+                    "profiles_seen": _as_int(row["profiles_seen"]),
+                    "qualified": _as_int(row["qualified"]),
+                    "skipped": _as_int(row["skipped"]),
+                    "likes_sent": _as_int(row["likes_sent"]),
+                }
+                if start is not None and stop is not None:
+                    duration = max(0.0, (stop - start).total_seconds())
+                else:
+                    duration = None
+            else:
+                state = "in_progress"
+                summary = None
+                stop_time = None
+                stop_reason = None
+                duration = (
+                    max(0.0, (current_now - start).total_seconds())
+                    if start is not None
+                    else None
+                )
+            counts = _profile_counts(profiles)
+            summary_mismatch = summary is not None and summary != counts
+            log_file = (
+                Path(log_path).name
+                if isinstance(log_path, str) and log_path
+                else None
+            )
+            runs.append(
+                {
+                    "run_id": run_id,
+                    "log_file": log_file,
+                    "start_time": start_time,
+                    "stop_time": stop_time,
+                    "duration_seconds": duration,
+                    "state": state,
+                    "stop_reason": stop_reason,
+                    "summary": summary,
+                    "screenshot_path": screenshot_path,
+                    "log_path": log_path,
+                    "profile_counts": counts,
+                    "summary_mismatch": summary_mismatch,
+                    "profiles": profiles,
+                }
+            )
         runs.sort(
             key=lambda run: (run.get("start_time") or "", run.get("run_id") or ""),
             reverse=True,
         )
-        return runs, self._revision
+        return runs, revision
+
+    def _scan_locked(
+        self, current_now: datetime
+    ) -> tuple[list[dict[str, Any]], str]:
+        runs, revision = self._load_database(current_now)
+        self._revision = revision
+        return runs, revision
 
     def scan(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
         current_now = now if now is not None else datetime.now()
@@ -612,24 +667,24 @@ class StatsScanner:
     def delete_run(
         self, run_id: str, *, now: datetime | None = None
     ) -> None:
+        del now
         if not isinstance(run_id, str) or not _RUN_STEM_RE.match(run_id):
             raise RunNotFoundError(run_id)
-        current_now = now if now is not None else datetime.now()
-        with self._lock:
-            runs, _ = self._scan_locked(current_now)
-            run = next(
-                (item for item in runs if item.get("run_id") == run_id),
-                None,
-            )
-            if run is None:
+        conn = db_mod.open_database(self.db_path, create=False, readonly=False)
+        if conn is None:
+            raise RunNotFoundError(run_id)
+        try:
+            with db_mod.read_transaction(conn):
+                row = conn.execute(
+                    "SELECT state, screenshot_path FROM runs WHERE run_id = ?",
+                    (run_id,),
+                ).fetchone()
+            if row is None:
                 raise RunNotFoundError(run_id)
-            if run.get("state") != "completed":
+            if row["state"] != "completed":
                 raise RunInProgressError(run_id)
-            log_path = _resolve_run_log(self.artifacts_dir, run_id)
-            if log_path is None:
-                raise RunNotFoundError(run_id)
             screenshot = _resolve_stop_screenshot(
-                self.artifacts_dir, run.get("screenshot_path")
+                self.artifacts_dir, row["screenshot_path"]
             )
             photo_dir = _resolve_profile_photo_dir(self.artifacts_dir, run_id)
             try:
@@ -637,13 +692,16 @@ class StatsScanner:
                     screenshot.unlink()
                 if photo_dir is not None:
                     shutil.rmtree(photo_dir)
-                log_path.unlink()
             except OSError as exc:
                 raise RunDeleteFailure(str(exc)) from exc
-            self._cache.pop(
-                str(self.artifacts_dir / f"{run_id}.jsonl"), None
-            )
-            self._cache.pop(str(log_path), None)
+            try:
+                with db_mod.transaction(conn):
+                    storage.delete_run_rows(conn, run_id)
+                    db_mod.bump_revision(conn)
+            except Exception as exc:
+                raise RunDeleteFailure(str(exc)) from exc
+        finally:
+            conn.close()
 
     def get_stats(
         self,

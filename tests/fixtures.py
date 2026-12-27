@@ -451,19 +451,28 @@ class FakeRanker:
 class FakeAuditWriter:
     """In-memory audit writer implementing the live-run writer interface."""
 
-    def __init__(self, target_path: str = "artifacts/run-fake.jsonl") -> None:
-        self._target_path = target_path
+    def __init__(
+        self,
+        run_id: str = "run-fake",
+        database_path: str = "artifacts/hinge.db",
+    ) -> None:
+        self._run_id = run_id
+        self._database_path = database_path
         self.records: list[dict] = []
         self.write_calls = 0
         self.closed = False
 
     @property
-    def target_path(self) -> str:
-        return self._target_path
+    def run_id(self) -> str:
+        return self._run_id
 
     @property
-    def path(self) -> str | None:
-        return self._target_path if self.records else None
+    def database_path(self) -> str:
+        return self._database_path
+
+    @property
+    def written(self) -> bool:
+        return bool(self.records)
 
     def write(self, record) -> bool:
         self.write_calls += 1

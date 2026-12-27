@@ -1,27 +1,32 @@
-"""Best-effort per-run JSONL audit logging for live runs."""
+"""Best-effort SQLite audit logging for live runs."""
 
 from __future__ import annotations
 
-import json
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
+from hinge_auto import db as db_mod
 from hinge_auto import profile as profile_mod
 from hinge_auto import ranker as ranker_mod
+from hinge_auto import storage
 
 
 class AuditWriter(Protocol):
     """Interface used by the runner to write audit records."""
 
     @property
-    def target_path(self) -> str:  # pragma: no cover - protocol declaration
+    def run_id(self) -> str:  # pragma: no cover - protocol declaration
         ...
 
     @property
-    def path(self) -> str | None:  # pragma: no cover - protocol declaration
+    def database_path(self) -> str:  # pragma: no cover - protocol declaration
+        ...
+
+    @property
+    def written(self) -> bool:  # pragma: no cover - protocol declaration
         ...
 
     def write(self, record: Mapping[str, Any]) -> bool:  # pragma: no cover
@@ -32,7 +37,7 @@ class AuditWriter(Protocol):
 
 
 class AuditLogWriter:
-    """Append-only JSONL writer that disables itself on the first failure."""
+    """Best-effort transactional SQLite audit writer that disables on failure."""
 
     def __init__(
         self,
@@ -40,22 +45,28 @@ class AuditLogWriter:
         *,
         timestamp: str | None = None,
         warn: Callable[[str], None] | None = None,
+        db_path: str | Path | None = None,
     ) -> None:
         if timestamp is None:
             timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        self._target = Path(artifacts_dir) / f"run-{timestamp}.jsonl"
-        self._handle: Any | None = None
+        self._run_id = db_mod.run_id_for_timestamp(timestamp)
+        self._database_path = db_mod.resolve_db_path(artifacts_dir, db_path)
+        self._conn: Any | None = None
         self._disabled = False
         self._written = False
         self._warn = warn
 
     @property
-    def target_path(self) -> str:
-        return str(self._target)
+    def run_id(self) -> str:
+        return self._run_id
 
     @property
-    def path(self) -> str | None:
-        return str(self._target) if self._written else None
+    def database_path(self) -> str:
+        return str(self._database_path)
+
+    @property
+    def written(self) -> bool:
+        return self._written
 
     def _warn_once(self, message: str) -> None:
         if self._warn is not None:
@@ -63,32 +74,53 @@ class AuditLogWriter:
         else:
             print(message, file=sys.stderr)
 
+    def _ensure_connection(self) -> Any:
+        if self._conn is None:
+            self._conn = db_mod.open_database(self._database_path, create=True)
+        return self._conn
+
     def write(self, record: Mapping[str, Any]) -> bool:
         if self._disabled:
             return False
         try:
-            line = json.dumps(dict(record), ensure_ascii=False) + "\n"
-            self._target.parent.mkdir(parents=True, exist_ok=True)
-            if self._handle is None:
-                self._handle = open(self._target, "a", encoding="utf-8")
-            self._handle.write(line)
-            self._handle.flush()
+            from hinge_auto import stats
+
+            payload = dict(record)
+            kind = payload.get("record")
+            if kind == "profile":
+                normalized = stats._normalize_profile(payload)
+            elif kind == "run":
+                normalized = stats._normalize_run_record(payload)
+            else:
+                raise ValueError(f"unsupported audit record kind: {kind!r}")
+            conn = self._ensure_connection()
+            with db_mod.transaction(conn):
+                if kind == "profile":
+                    changed = storage.insert_profile(
+                        conn, self._run_id, normalized, ignore=True
+                    )
+                else:
+                    changed = storage.insert_run_record(
+                        conn, self._run_id, normalized, ignore=False
+                    )
+                if changed:
+                    db_mod.bump_revision(conn)
         except Exception as exc:
             self._disabled = True
             self._close_handle()
             self._warn_once(
-                f"warning: audit log disabled ({self._target}): {exc}"
+                f"warning: audit log disabled ({self._database_path}): {exc}"
             )
             return False
         self._written = True
         return True
 
     def _close_handle(self) -> None:
-        handle = self._handle
-        self._handle = None
-        if handle is not None:
+        conn = self._conn
+        self._conn = None
+        if conn is not None:
             try:
-                handle.close()
+                conn.close()
             except Exception:
                 pass
 
@@ -253,10 +285,10 @@ def build_run_record(
     likes_sent: int,
     stop_reason: str,
     screenshot_path: str | None,
-    log_path: str | None,
+    log_path: str | None = None,
 ) -> dict[str, Any]:
     """Create the final summary record for one live run."""
-    return {
+    record: dict[str, Any] = {
         "record": "run",
         "profiles_seen": profiles_seen,
         "qualified": qualified,
@@ -264,5 +296,7 @@ def build_run_record(
         "likes_sent": likes_sent,
         "stop_reason": stop_reason,
         "screenshot_path": screenshot_path,
-        "log_path": log_path,
     }
+    if log_path is not None:
+        record["log_path"] = log_path
+    return record

@@ -82,6 +82,7 @@ class RunSummary:
     likes_sent: int
     clean: bool
     log_path: str | None = None
+    run_id: str | None = None
     host: str | None = None
     compatibility_failures: tuple[str, ...] = ()
 
@@ -525,7 +526,10 @@ def send_run_summary(
         return False
     try:
         dashboard_url = load_dashboard_url(env, env_path, warn=warn)
-        run_id = run_id_from_log_path(summary.log_path)
+        if isinstance(summary.run_id, str) and _RUN_ID_RE.match(summary.run_id):
+            run_id = summary.run_id
+        else:
+            run_id = run_id_from_log_path(summary.log_path)
         dashboard_link = build_dashboard_link(dashboard_url, run_id)
         message = build_summary_message(
             summary, dashboard_link=dashboard_link

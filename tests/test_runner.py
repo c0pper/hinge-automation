@@ -10,6 +10,7 @@ from pathlib import Path
 from hinge_auto import compatibility
 from hinge_auto import location
 from hinge_auto import ranker as ranker_mod
+from hinge_auto import db as db_mod
 from hinge_auto import result_cache, runner, states
 from hinge_auto.ui import Node
 from tests.fixtures import (
@@ -1019,7 +1020,9 @@ class RunnerTests(unittest.TestCase):
             driver, config, ranker=FakeRanker(), audit_writer=writer
         )
         self.assertEqual(result.stop_reason, runner.STOP_MAX_LIKES_REACHED)
-        self.assertEqual(result.log_path, writer.target_path)
+        self.assertEqual(result.run_id, writer.run_id)
+        self.assertEqual(result.audit_db_path, writer.database_path)
+        self.assertIsNone(result.log_path)
         self.assertTrue(writer.closed)
         self.assertEqual(
             [record["record"] for record in writer.records], ["profile", "run"]
@@ -1087,7 +1090,6 @@ class RunnerTests(unittest.TestCase):
                 "likes_sent": 1,
                 "stop_reason": runner.STOP_MAX_LIKES_REACHED,
                 "screenshot_path": result.screenshot_path,
-                "log_path": writer.target_path,
             },
         )
 
@@ -1130,7 +1132,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(run_record["skipped"], 1)
         self.assertEqual(run_record["likes_sent"], 0)
         self.assertEqual(run_record["screenshot_path"], result.screenshot_path)
-        self.assertEqual(run_record["log_path"], writer.target_path)
+        self.assertNotIn("log_path", run_record)
 
     def test_audit_records_skip_unconfirmed_failure_stop(self):
         driver = FakeDriver(
@@ -1256,11 +1258,10 @@ class RunnerTests(unittest.TestCase):
                 "likes_sent": 0,
                 "stop_reason": runner.STOP_LIMIT_REACHED,
                 "screenshot_path": result.screenshot_path,
-                "log_path": writer.target_path,
             },
         )
 
-    def test_default_audit_writer_creates_run_file_in_temp_artifacts(self):
+    def test_default_audit_writer_creates_database_record_in_temp_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:
             artifacts_dir = Path(tmp) / "artifacts"
             config = make_config(artifacts_dir=str(artifacts_dir))
@@ -1276,23 +1277,26 @@ class RunnerTests(unittest.TestCase):
                 compatibility=FakeCompatibilityEvaluator(),
             )
             self.assertEqual(result.stop_reason, runner.STOP_LIMIT_REACHED)
-            files = list(artifacts_dir.glob("run-*.jsonl"))
-            self.assertEqual(len(files), 1)
-            self.assertEqual(result.log_path, str(files[0]))
+            self.assertEqual(list(artifacts_dir.glob("run-*.jsonl")), [])
+            self.assertIsNotNone(result.run_id)
             self.assertRegex(
-                files[0].name, r"^run-\d{8}-\d{6}-\d{6}\.jsonl$"
+                result.run_id, r"^run-\d{8}-\d{6}-\d{6}$"
             )
-            records = [
-                json.loads(line)
-                for line in files[0].read_text(encoding="utf-8").splitlines()
-            ]
-            self.assertEqual(len(records), 1)
-            self.assertEqual(records[0]["record"], "run")
-            self.assertEqual(records[0]["stop_reason"], "limit_reached")
-            self.assertEqual(records[0]["log_path"], str(files[0]))
             self.assertEqual(
-                records[0]["screenshot_path"], result.screenshot_path
+                result.audit_db_path, str(artifacts_dir / "hinge.db")
             )
+            self.assertTrue((artifacts_dir / "hinge.db").is_file())
+            self.assertIsNone(result.log_path)
+            from hinge_auto import stats
+
+            stored = stats.StatsScanner(artifacts_dir).get_run(result.run_id)
+            self.assertIsNotNone(stored)
+            assert stored is not None
+            self.assertEqual(stored["stop_reason"], "limit_reached")
+            self.assertEqual(
+                stored["screenshot_path"], result.screenshot_path
+            )
+            self.assertEqual(stored["profiles"], [])
 
     def test_audit_log_failure_does_not_alter_run(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1326,25 +1330,39 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(result.qualified, 1)
             self.assertEqual(result.likes_sent, 1)
             self.assertIsNone(result.log_path)
+            self.assertIsNone(result.run_id)
+            self.assertIsNone(result.audit_db_path)
             self.assertNotIn("Log:", result.format_summary())
+            self.assertNotIn("Run ID:", result.format_summary())
+            self.assertNotIn("Audit DB:", result.format_summary())
             self.assertEqual(stderr.getvalue().count("warning:"), 1)
             self.assertEqual(
                 driver.typed,
                 ["Opener generato per Sofia: Il mio posto preferito"],
             )
 
-    def test_summary_includes_log_path_only_when_written(self):
+    def test_summary_includes_run_identity_only_when_written(self):
         with_log = runner.RunResult(
             profiles_seen=1,
             qualified=1,
             likes_sent=1,
             stop_reason=runner.STOP_MAX_LIKES_REACHED,
             screenshot_path="artifacts/stop.png",
+            run_id="run-20261223-120000-000001",
+            audit_db_path="artifacts/hinge.db",
+        )
+        summary = with_log.format_summary()
+        self.assertIn("Run ID: run-20261223-120000-000001", summary)
+        self.assertIn("Audit DB: artifacts/hinge.db", summary)
+        legacy = runner.RunResult(
+            profiles_seen=1,
+            stop_reason=runner.STOP_LIMIT_REACHED,
+            screenshot_path="artifacts/stop.png",
             log_path="artifacts/run-20261223-120000-000001.jsonl",
         )
         self.assertIn(
             "Log: artifacts/run-20261223-120000-000001.jsonl",
-            with_log.format_summary(),
+            legacy.format_summary(),
         )
         without_log = runner.RunResult(
             profiles_seen=0,
@@ -1352,6 +1370,8 @@ class RunnerTests(unittest.TestCase):
             screenshot_path="artifacts/stop.png",
         )
         self.assertNotIn("Log:", without_log.format_summary())
+        self.assertNotIn("Run ID:", without_log.format_summary())
+        self.assertNotIn("Audit DB:", without_log.format_summary())
 
     def test_summary_includes_counts_reason_and_screenshot(self):
         result = runner.RunResult(
@@ -1837,12 +1857,24 @@ class CachedRunIntegrationTests(unittest.TestCase):
             model=config.ranker_model,
         )
 
-    def cache_files(self, artifacts_dir: str) -> tuple[list[Path], list[Path]]:
-        root = Path(artifacts_dir) / "model-cache" / "v1"
-        return (
-            list((root / "ranking").glob("*.json")),
-            list((root / "opener").glob("*.json")),
-        )
+    def cache_files(self, artifacts_dir: str) -> tuple[list[str], list[str]]:
+        path = db_mod.resolve_db_path(Path(artifacts_dir))
+        conn = db_mod.open_database(path, create=False, readonly=True)
+        if conn is None:
+            return [], []
+        try:
+            def keys(kind: str) -> list[str]:
+                return [
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT key FROM model_cache WHERE kind = ? ORDER BY key",
+                        (kind,),
+                    )
+                ]
+
+            return keys("ranking"), keys("opener")
+        finally:
+            conn.close()
 
     def test_default_ranker_uses_artifacts_dir_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1856,11 +1888,10 @@ class CachedRunIntegrationTests(unittest.TestCase):
             self.assertIsInstance(wrapped.inner, ranker_mod.ProfileRanker)
             self.assertEqual(wrapped.model, "opencode-go/test-model")
             self.assertEqual(
-                wrapped.cache.root,
-                artifacts
-                / "model-cache"
-                / f"v{result_cache.CACHE_SCHEMA_VERSION}",
+                wrapped.cache.db_path,
+                artifacts / "hinge.db",
             )
+            self.assertFalse((artifacts / "model-cache").exists())
 
     def test_dry_run_then_live_run_reuses_cached_results(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2144,9 +2175,7 @@ class ProfilePhotoRunnerTests(unittest.TestCase):
         driver = PngComposerFlowDriver(
             discover_nodes(extra=[profile_photo_node()]), next_profile
         )
-        writer = FakeAuditWriter(
-            str(self.artifacts / "run-20261224-120000-000000.jsonl")
-        )
+        writer = FakeAuditWriter("run-20261224-120000-000000")
         result, _ = self.run_with_clock(
             driver, self.config(), audit_writer=writer
         )

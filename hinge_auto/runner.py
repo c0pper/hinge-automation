@@ -1499,6 +1499,8 @@ class RunResult:
     stop_reason: str = ""
     screenshot_path: str | None = None
     log_path: str | None = None
+    run_id: str | None = None
+    audit_db_path: str | None = None
     compatibility_failures: list[str] = field(default_factory=list)
 
     def format_summary(self) -> str:
@@ -1521,6 +1523,10 @@ class RunResult:
                 f"{compatibility_mod.format_failure_kinds(self.compatibility_failures)}"
             )
         lines.append(f"Screenshot: {self.screenshot_path or '(none)'}")
+        if self.run_id:
+            lines.append(f"Run ID: {self.run_id}")
+        if self.audit_db_path:
+            lines.append(f"Audit DB: {self.audit_db_path}")
         if self.log_path:
             lines.append(f"Log: {self.log_path}")
         return "\n".join(lines)
@@ -1610,10 +1616,9 @@ class Runner:
         if not extraction.profile_photo_png:
             return None
         try:
-            run_id = Path(self.audit_writer.target_path).stem
             return profile_photo_mod.save_thumbnail(
                 self.config.artifacts_dir,
-                run_id,
+                self.audit_writer.run_id,
                 sequence,
                 extraction.profile_photo_png,
             )
@@ -1645,10 +1650,12 @@ class Runner:
                 likes_sent=result.likes_sent,
                 stop_reason=result.stop_reason,
                 screenshot_path=result.screenshot_path,
-                log_path=self.audit_writer.target_path,
             )
         )
-        result.log_path = self.audit_writer.path
+        if getattr(self.audit_writer, "written", False):
+            result.run_id = self.audit_writer.run_id
+            result.audit_db_path = self.audit_writer.database_path
+        result.log_path = None
         return result
 
     def _wait_for_composer(self) -> tuple[str, list[ui.Node]]:

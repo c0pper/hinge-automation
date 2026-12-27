@@ -7,8 +7,10 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
-from hinge_auto import stats
+from hinge_auto import db as db_mod
+from hinge_auto import importer, stats, storage
 from hinge_auto.profile_browser import ProfileBrowser
+from tests import db_fixtures
 
 
 NOW = datetime(2026, 12, 24, 12, 20, 0)
@@ -96,13 +98,22 @@ def run_record(
     }
 
 
-def write_log(directory: Path, stamp: str, records: list[dict | str]) -> Path:
+def write_legacy_log(
+    directory: Path, stamp: str, records: list[dict | str]
+) -> Path:
     path = directory / f"run-{stamp}.jsonl"
     lines = [
         record if isinstance(record, str) else json.dumps(record, ensure_ascii=False)
         for record in records
     ]
     path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return path
+
+
+def write_log(directory: Path, stamp: str, records: list[dict | str]) -> Path:
+    """Write a legacy JSONL fixture and import it into the artifact DB."""
+    path = write_legacy_log(directory, stamp, records)
+    importer.import_artifacts(directory)
     return path
 
 
@@ -160,9 +171,13 @@ class StatsScanTests(unittest.TestCase):
         )
 
     def test_unreadable_path_parse_failure_is_skipped(self):
-        write_log(self.artifacts, "20261223-120000-000001", [profile_record(1, "A")])
-        with mock.patch("hinge_auto.stats._parse_file", return_value=None):
-            self.assertEqual(stats.StatsScanner(self.artifacts).scan(now=NOW), [])
+        write_legacy_log(
+            self.artifacts, "20261223-120000-000001", ["not json"]
+        )
+        importer.import_artifacts(self.artifacts)
+        self.assertEqual(
+            stats.StatsScanner(self.artifacts).scan(now=NOW), []
+        )
 
     def test_completed_run_metadata_and_profile_order(self):
         write_log(
@@ -541,8 +556,8 @@ class StatsCacheTests(unittest.TestCase):
         self.artifacts = Path(self.tmp.name) / "artifacts"
         self.artifacts.mkdir()
 
-    def test_reuses_unchanged_files_and_invalidates_on_append_add_delete(self):
-        first = write_log(
+    def test_revision_changes_on_add_update_and_delete(self):
+        write_log(
             self.artifacts,
             "20261223-120000-000000",
             [
@@ -559,34 +574,39 @@ class StatsCacheTests(unittest.TestCase):
         )
         scanner = stats.StatsScanner(self.artifacts)
 
-        with mock.patch(
-            "hinge_auto.stats._parse_file", wraps=stats._parse_file
-        ) as parse:
-            self.assertEqual(len(scanner.scan(now=NOW)), 1)
-            self.assertEqual(parse.call_count, 1)
+        runs, first_revision = scanner.snapshot(now=NOW)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(len(runs[0]["profiles"]), 1)
 
-            self.assertEqual(len(scanner.scan(now=NOW)), 1)
-            self.assertEqual(parse.call_count, 1)
+        again, second_revision = scanner.snapshot(now=NOW)
+        self.assertEqual(second_revision, first_revision)
 
-            with first.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(profile_record(2, "Appended")) + "\n")
-            run = scanner.scan(now=NOW)[0]
-            self.assertEqual(parse.call_count, 2)
-            self.assertEqual(len(run["profiles"]), 2)
+        db_fixtures.seed_records(
+            self.artifacts,
+            "20261223-120000-000000",
+            [profile_record(2, "Appended")],
+        )
+        runs, third_revision = scanner.snapshot(now=NOW)
+        self.assertNotEqual(third_revision, first_revision)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(len(runs[0]["profiles"]), 2)
 
-            write_log(
-                self.artifacts,
-                "20261224-120000-000000",
-                [profile_record(1, "New")],
-            )
-            self.assertEqual(len(scanner.scan(now=NOW)), 2)
-            self.assertEqual(parse.call_count, 3)
+        db_fixtures.seed_records(
+            self.artifacts,
+            "20261224-120000-000000",
+            [profile_record(1, "New")],
+        )
+        runs, fourth_revision = scanner.snapshot(now=NOW)
+        self.assertNotEqual(fourth_revision, third_revision)
+        self.assertEqual(len(runs), 2)
 
-            first.unlink()
-            runs = scanner.scan(now=NOW)
-            self.assertEqual([r["run_id"] for r in runs], ["run-20261224-120000-000000"])
-            self.assertEqual(parse.call_count, 3)
-            self.assertEqual(list(scanner._cache), [str(self.artifacts / "run-20261224-120000-000000.jsonl")])
+        scanner.delete_run("run-20261223-120000-000000", now=NOW)
+        runs, fifth_revision = scanner.snapshot(now=NOW)
+        self.assertNotEqual(fifth_revision, fourth_revision)
+        self.assertEqual(
+            [r["run_id"] for r in runs],
+            ["run-20261224-120000-000000"],
+        )
 
 
 class StatsRedactionTests(unittest.TestCase):
@@ -989,7 +1009,7 @@ class StatsDeleteTests(unittest.TestCase):
 
         scanner.delete_run(run_id, now=NOW)
 
-        self.assertFalse(log_path.exists())
+        self.assertTrue(log_path.exists())
         self.assertIsNotNone(shot_path)
         self.assertFalse(shot_path.exists())
         self.assertIsNotNone(photo_dir)
@@ -1012,7 +1032,6 @@ class StatsDeleteTests(unittest.TestCase):
             browser.list_profiles(run_id=run_id, now=NOW)["total"], 0
         )
         self.assertEqual(browser.list_profiles(now=NOW)["total"], 1)
-        self.assertNotIn(str(self.artifacts / f"{run_id}.jsonl"), scanner._cache)
 
     def test_delete_run_succeeds_without_optional_artifacts(self):
         stamp = "20261223-120000-000000"
@@ -1024,7 +1043,7 @@ class StatsDeleteTests(unittest.TestCase):
 
         scanner.delete_run(f"run-{stamp}", now=NOW)
 
-        self.assertFalse(log_path.exists())
+        self.assertTrue(log_path.exists())
         self.assertEqual(scanner.scan(now=NOW), [])
 
     def test_delete_run_rejects_unknown_malformed_and_in_progress(self):
@@ -1078,7 +1097,7 @@ class StatsDeleteTests(unittest.TestCase):
                 )
                 scanner = stats.StatsScanner(self.artifacts)
                 scanner.delete_run(f"run-{case_stamp}", now=NOW)
-                self.assertFalse(log_path.exists())
+                self.assertTrue(log_path.exists())
                 self.assertIsNotNone(photo_dir)
                 self.assertFalse(photo_dir.exists())
                 self.assertTrue(outside.exists())
@@ -1092,7 +1111,7 @@ class StatsDeleteTests(unittest.TestCase):
         symlink.symlink_to(outside)
         scanner = stats.StatsScanner(self.artifacts)
         scanner.delete_run(f"run-{symlink_stamp}", now=NOW)
-        self.assertFalse(log_path.exists())
+        self.assertTrue(log_path.exists())
         self.assertTrue(outside.exists())
         self.assertEqual(outside.read_bytes(), b"secret")
 
@@ -1106,10 +1125,10 @@ class StatsDeleteTests(unittest.TestCase):
         directory_target.mkdir()
         scanner = stats.StatsScanner(self.artifacts)
         scanner.delete_run(f"run-{directory_stamp}", now=NOW)
-        self.assertFalse(log_path.exists())
+        self.assertTrue(log_path.exists())
         self.assertTrue(directory_target.is_dir())
 
-    def test_delete_run_keeps_log_when_auxiliary_deletion_fails(self):
+    def test_delete_run_keeps_run_when_auxiliary_deletion_fails(self):
         stamp = "20261223-120000-000000"
         run_id = f"run-{stamp}"
         log_path, _, photo_dir = self._make_completed_run(stamp)

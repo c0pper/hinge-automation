@@ -17,6 +17,7 @@ from hinge_auto import (
     result_cache,
     runner,
     states,
+    stats,
     ui,
 )
 from tests.fixtures import (
@@ -234,6 +235,9 @@ class CliTests(unittest.TestCase):
         self.assertEqual(
             list((Path(self.tmp.name) / "artifacts").glob("run-*.jsonl")), []
         )
+        self.assertFalse(
+            (Path(self.tmp.name) / "artifacts" / "hinge.db").exists()
+        )
 
     def test_dry_run_reports_not_qualified(self):
         driver = FakeDriver(
@@ -334,24 +338,32 @@ class CliTests(unittest.TestCase):
         self.assertIn("actions: dumps=", err)
         self.assertIn("Do Not Disturb", err)
         self.assertEqual(len(driver.screenshots), 1)
-        log_line = next(
-            line for line in out.splitlines() if line.startswith("Log: ")
+        run_line = next(
+            line for line in out.splitlines() if line.startswith("Run ID: ")
         )
-        log_path = Path(log_line.split("Log: ", 1)[1].strip())
-        self.assertTrue(log_path.exists())
+        run_id = run_line.split("Run ID: ", 1)[1].strip()
+        db_line = next(
+            line for line in out.splitlines() if line.startswith("Audit DB: ")
+        )
+        db_path = Path(db_line.split("Audit DB: ", 1)[1].strip())
         self.assertEqual(
-            log_path.parent, Path(self.tmp.name) / "artifacts"
+            db_path, Path(self.tmp.name) / "artifacts" / "hinge.db"
         )
-        self.assertRegex(log_path.name, r"^run-\d{8}-\d{6}-\d{6}\.jsonl$")
-        records = [
-            json.loads(line)
-            for line in log_path.read_text(encoding="utf-8").splitlines()
-        ]
+        self.assertTrue(db_path.exists())
+        self.assertRegex(run_id, r"^run-\d{8}-\d{6}-\d{6}$")
         self.assertEqual(
-            [record["record"] for record in records], ["profile", "run"]
+            list((Path(self.tmp.name) / "artifacts").glob("run-*.jsonl")),
+            [],
         )
-        self.assertEqual(records[-1]["log_path"], str(log_path))
-        self.assertEqual(records[-1]["stop_reason"], "limit_reached")
+        record = stats.StatsScanner(
+            Path(self.tmp.name) / "artifacts"
+        ).get_run(run_id)
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(
+            [profile["status"] for profile in record["profiles"]], ["skipped"]
+        )
+        self.assertEqual(record["stop_reason"], "limit_reached")
 
     def test_debug_flag_saves_extra_screenshots_nodes_and_events(self):
         driver = self.live_limit_driver(driver_cls=WritingFakeDriver)
@@ -1194,18 +1206,17 @@ class CliTests(unittest.TestCase):
         self.assertEqual(live_driver.typed, [opener])
         self.assertEqual(len(inner.calls), 1)
         self.assertEqual(len(inner.opener_calls), 2)
-        log_line = next(
-            line for line in out.splitlines() if line.startswith("Log: ")
+        run_line = next(
+            line for line in out.splitlines() if line.startswith("Run ID: ")
         )
-        log_path = Path(log_line.split("Log: ", 1)[1].strip())
-        records = [
-            json.loads(line)
-            for line in log_path.read_text(encoding="utf-8").splitlines()
-        ]
-        self.assertEqual(
-            [record["record"] for record in records], ["profile", "run"]
-        )
-        profile_record = records[0]
+        run_id = run_line.split("Run ID: ", 1)[1].strip()
+        stored = stats.StatsScanner(
+            Path(self.tmp.name) / "artifacts"
+        ).get_run(run_id)
+        self.assertIsNotNone(stored)
+        assert stored is not None
+        self.assertEqual(len(stored["profiles"]), 1)
+        profile_record = stored["profiles"][0]
         self.assertEqual(profile_record["status"], "sent")
         self.assertEqual(profile_record["opener"], opener)
         self.assertEqual(
@@ -1240,10 +1251,10 @@ class CliTests(unittest.TestCase):
         self.assertEqual(summary.qualified, 0)
         self.assertEqual(summary.skipped, 1)
         self.assertEqual(summary.likes_sent, 0)
-        self.assertIsNotNone(summary.log_path)
+        self.assertIsNone(summary.log_path)
+        self.assertIsNotNone(summary.run_id)
         self.assertRegex(
-            Path(summary.log_path).name,
-            r"^run-\d{8}-\d{6}-\d{6}\.jsonl$",
+            summary.run_id, r"^run-\d{8}-\d{6}-\d{6}$"
         )
 
     def test_live_run_sends_clean_summary_for_max_likes_reached(self):
@@ -1294,7 +1305,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(summary.stop_reason, "qualification_failed")
         self.assertFalse(summary.clean)
         self.assertEqual(summary.likes_sent, 0)
-        self.assertIsNotNone(summary.log_path)
+        self.assertIsNone(summary.log_path)
+        self.assertIsNotNone(summary.run_id)
 
     def test_dry_run_and_inspect_send_no_summary_notification(self):
         for label, argv in (
@@ -1396,6 +1408,95 @@ class CliTests(unittest.TestCase):
         self.assertIn("Stop reason: limit_reached", out)
         self.assertIn("ntfy: run summary notification failed", err)
         self.assertNotIn("secretpass", err)
+
+    def test_migrate_artifacts_command_imports_legacy_logs_and_cache(self):
+        legacy_dir = Path(self.tmp.name) / "legacy"
+        legacy_dir.mkdir()
+        stamp = "20261223-120000-000000"
+        log_path = legacy_dir / f"run-{stamp}.jsonl"
+        records = [
+            {
+                "record": "profile",
+                "sequence": 1,
+                "profile_name": "Sofia",
+                "vitals": [],
+                "prompts": [],
+                "extraction": {"complete": True, "scrolls": 1},
+                "qualification": None,
+                "compatibility": None,
+                "ranking": None,
+                "selected_prompt": None,
+                "opener": "Ciao",
+                "status": "sent",
+            },
+            {
+                "record": "run",
+                "profiles_seen": 1,
+                "qualified": 1,
+                "skipped": 0,
+                "likes_sent": 1,
+                "stop_reason": "max_likes_reached",
+                "screenshot_path": None,
+            },
+        ]
+        log_path.write_text(
+            "\n".join(json.dumps(record) for record in records) + "\n",
+            encoding="utf-8",
+        )
+        cache_dir = legacy_dir / "model-cache" / "v1" / "opener"
+        cache_dir.mkdir(parents=True)
+        cache_key = "a" * 64
+        (cache_dir / f"{cache_key}.json").write_text(
+            json.dumps({"opener": "Cached"}), encoding="utf-8"
+        )
+        original_log = log_path.read_bytes()
+        original_mtime = log_path.stat().st_mtime_ns
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                ["migrate-artifacts", "--artifacts-dir", str(legacy_dir)]
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+        summary = stdout.getvalue()
+        self.assertIn("Imported runs: 1", summary)
+        self.assertIn("profiles: 1", summary)
+        self.assertIn("cache entries: 1", summary)
+        self.assertIn("skipped: 0", summary)
+        self.assertIn(str(legacy_dir / "hinge.db"), summary)
+        self.assertTrue((legacy_dir / "hinge.db").is_file())
+        self.assertEqual(log_path.read_bytes(), original_log)
+        self.assertEqual(log_path.stat().st_mtime_ns, original_mtime)
+
+    def test_migrate_artifacts_uses_config_artifacts_dir_and_db_override(self):
+        config_artifacts = Path(self.tmp.name) / "artifacts"
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                ["migrate-artifacts", "--config", self.config_path]
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertTrue((config_artifacts / "hinge.db").is_file())
+
+        legacy_dir = Path(self.tmp.name) / "legacy-db-override"
+        legacy_dir.mkdir()
+        custom_db = Path(self.tmp.name) / "custom" / "artifacts.db"
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                [
+                    "migrate-artifacts",
+                    "--artifacts-dir",
+                    str(legacy_dir),
+                    "--db-path",
+                    str(custom_db),
+                ]
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertTrue(custom_db.is_file())
+        self.assertFalse((legacy_dir / "hinge.db").exists())
 
 
 if __name__ == "__main__":

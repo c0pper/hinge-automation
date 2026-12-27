@@ -20,6 +20,63 @@ from tests.fixtures import (
 )
 
 
+from hinge_auto import db as db_mod, storage
+
+
+def _connect(artifacts: Path):
+    conn = db_mod.open_database(
+        db_mod.resolve_db_path(artifacts), create=False, readonly=False
+    )
+    return conn
+
+
+def _cache_keys(artifacts: Path, kind: str) -> list[str]:
+    conn = _connect(artifacts)
+    if conn is None:
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT key FROM model_cache WHERE kind = ? ORDER BY key", (kind,)
+        ).fetchall()
+        return [row[0] for row in rows]
+    finally:
+        conn.close()
+
+
+def _cache_payload(artifacts: Path, kind: str, key: str):
+    conn = _connect(artifacts)
+    if conn is None:
+        return None
+    try:
+        return storage.cache_payload(conn, kind, key)
+    finally:
+        conn.close()
+
+
+def _seed_db_payload(artifacts: Path, kind: str, key: str, payload) -> None:
+    artifacts.mkdir(parents=True, exist_ok=True)
+    conn = db_mod.open_database(db_mod.resolve_db_path(artifacts), create=True)
+    assert conn is not None
+    try:
+        with db_mod.transaction(conn):
+            storage.store_cache_entry(conn, kind, key, payload)
+    finally:
+        conn.close()
+
+
+def _overwrite_payload_raw(artifacts: Path, kind: str, key: str, raw: str) -> None:
+    conn = _connect(artifacts)
+    assert conn is not None
+    try:
+        with db_mod.transaction(conn):
+            conn.execute(
+                "UPDATE model_cache SET payload_json = ? WHERE kind = ? AND key = ?",
+                (raw, kind, key),
+            )
+    finally:
+        conn.close()
+
+
 def sample_profile(photo_path: str = "/tmp/photo-1.png") -> profile_mod.Profile:
     nodes = scroll_snapshot(
         [
@@ -270,15 +327,7 @@ class ModelResultCacheTests(unittest.TestCase):
         self.assertTrue(self.cache.store_ranking(self.ranking_key, result))
         loaded = self.cache.load_ranking(self.ranking_key, self.ids)
         self.assertEqual(loaded, result)
-        path = (
-            self.artifacts
-            / "model-cache"
-            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
-            / "ranking"
-            / f"{self.ranking_key}.json"
-        )
-        raw = path.read_text(encoding="utf-8")
-        payload = json.loads(raw)
+        payload = _cache_payload(self.artifacts, "ranking", self.ranking_key)
         self.assertEqual(
             payload,
             {
@@ -288,7 +337,8 @@ class ModelResultCacheTests(unittest.TestCase):
                 "photo_description": "Una foto al mare.",
             },
         )
-        self.assertNotIn("/tmp/", raw)
+        self.assertNotIn("/tmp/", json.dumps(payload))
+        self.assertEqual(list(self.artifacts.glob("model-cache/**/*.json")), [])
         self.assertEqual(self.warnings, [])
 
     def test_opener_round_trip_and_delete(self):
@@ -298,15 +348,8 @@ class ModelResultCacheTests(unittest.TestCase):
         self.assertEqual(
             self.cache.load_opener(self.opener_key), "Che bel tramonto!"
         )
-        path = (
-            self.artifacts
-            / "model-cache"
-            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
-            / "opener"
-            / f"{self.opener_key}.json"
-        )
         self.assertEqual(
-            json.loads(path.read_text(encoding="utf-8")),
+            _cache_payload(self.artifacts, "opener", self.opener_key),
             {"opener": "Che bel tramonto!"},
         )
         self.assertTrue(self.cache.delete_opener(self.opener_key))
@@ -325,35 +368,28 @@ class ModelResultCacheTests(unittest.TestCase):
         self.assertIsNone(
             self.cache.load_ranking(self.ranking_key, ["p1", "p2"])
         )
-        path = (
-            self.artifacts
-            / "model-cache"
-            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
-            / "ranking"
-            / f"{self.ranking_key}.json"
-        )
-        path.write_text(
-            json.dumps(
-                {
-                    "order": ["p1", "p1", "p2", "p3"],
-                    "selected": "p1",
-                    "reason": "Duplicate.",
-                }
-            ),
-            encoding="utf-8",
+        _seed_db_payload(
+            self.artifacts,
+            "ranking",
+            self.ranking_key,
+            {
+                "order": ["p1", "p1", "p2", "p3"],
+                "selected": "p1",
+                "reason": "Duplicate.",
+            },
         )
         self.assertIsNone(
             self.cache.load_ranking(self.ranking_key, self.ids)
         )
-        path.write_text(
-            json.dumps(
-                {
-                    "order": ["p1", "p2", "p3"],
-                    "selected": "p2",
-                    "reason": "Ambiguous.",
-                }
-            ),
-            encoding="utf-8",
+        _seed_db_payload(
+            self.artifacts,
+            "ranking",
+            self.ranking_key,
+            {
+                "order": ["p1", "p2", "p3"],
+                "selected": "p2",
+                "reason": "Ambiguous.",
+            },
         )
         self.assertIsNone(
             self.cache.load_ranking(self.ranking_key, self.ids)
@@ -361,14 +397,6 @@ class ModelResultCacheTests(unittest.TestCase):
         self.assertLessEqual(len(self.warnings), 1)
 
     def test_invalid_cached_opener_is_a_miss(self):
-        path = (
-            self.artifacts
-            / "model-cache"
-            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
-            / "opener"
-            / f"{self.opener_key}.json"
-        )
-        path.parent.mkdir(parents=True, exist_ok=True)
         for payload in (
             {"opener": ""},
             {"opener": "Ciao {name}"},
@@ -376,40 +404,37 @@ class ModelResultCacheTests(unittest.TestCase):
             {"opener": "Ciao", "extra": "x"},
         ):
             with self.subTest(payload=payload):
-                path.write_text(
-                    json.dumps(payload), encoding="utf-8"
+                _seed_db_payload(
+                    self.artifacts, "opener", self.opener_key, payload
                 )
                 self.assertIsNone(self.cache.load_opener(self.opener_key))
         self.assertLessEqual(len(self.warnings), 1)
 
     def test_corrupt_and_unreadable_cache_entries_are_misses(self):
-        path = (
-            self.artifacts
-            / "model-cache"
-            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
-            / "ranking"
-            / f"{self.ranking_key}.json"
+        _seed_db_payload(
+            self.artifacts, "ranking", self.ranking_key, {"order": []}
         )
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("{not json", encoding="utf-8")
+        _overwrite_payload_raw(
+            self.artifacts, "ranking", self.ranking_key, "{not json"
+        )
         self.assertIsNone(
             self.cache.load_ranking(self.ranking_key, self.ids)
         )
-        path.unlink()
-        path.mkdir()
-        self.assertIsNone(
-            self.cache.load_ranking(self.ranking_key, self.ids)
+        _seed_db_payload(
+            self.artifacts, "opener", self.opener_key, {"opener": "x"}
         )
-        opener_path = (
-            self.artifacts
-            / "model-cache"
-            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
-            / "opener"
-            / f"{self.opener_key}.json"
+        _overwrite_payload_raw(
+            self.artifacts, "opener", self.opener_key, "not json"
         )
-        opener_path.parent.mkdir(parents=True, exist_ok=True)
-        opener_path.write_text("not json", encoding="utf-8")
         self.assertIsNone(self.cache.load_opener(self.opener_key))
+        with mock.patch.object(
+            result_cache.db_mod,
+            "open_database",
+            side_effect=OSError("unreadable"),
+        ):
+            self.assertIsNone(
+                self.cache.load_ranking(self.ranking_key, self.ids)
+            )
         self.assertLessEqual(len(self.warnings), 1)
 
     def test_unwritable_cache_is_best_effort_and_warns_once(self):
@@ -428,12 +453,14 @@ class ModelResultCacheTests(unittest.TestCase):
         self.assertIsNone(cache.load_opener(self.opener_key))
         self.assertEqual(len(warnings), 1)
 
-    def test_failed_replace_preserves_existing_entry(self):
+    def test_failed_store_preserves_existing_entry(self):
         self.assertTrue(
             self.cache.store_opener(self.opener_key, "Prima versione")
         )
         with mock.patch.object(
-            result_cache.os, "replace", side_effect=OSError("replace failed")
+            result_cache.storage,
+            "store_cache_entry",
+            side_effect=OSError("replace failed"),
         ):
             self.assertFalse(
                 self.cache.store_opener(self.opener_key, "Seconda versione")
@@ -441,13 +468,7 @@ class ModelResultCacheTests(unittest.TestCase):
         self.assertEqual(
             self.cache.load_opener(self.opener_key), "Prima versione"
         )
-        opener_dir = (
-            self.artifacts
-            / "model-cache"
-            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
-            / "opener"
-        )
-        self.assertEqual(list(opener_dir.glob(".*.tmp")), [])
+        self.assertEqual(list(self.artifacts.glob("model-cache/**/*.json")), [])
         self.assertEqual(len(self.warnings), 1)
 
 
@@ -525,10 +546,7 @@ class CachedRankerTests(unittest.TestCase):
         inner.error = None
         wrapped.rank(self.profile)
         self.assertEqual(len(inner.calls), 2)
-        before_openers = list(
-            (self.artifacts / "model-cache" / "v1" / "opener").glob("*.json")
-        )
-        self.assertEqual(before_openers, [])
+        self.assertEqual(_cache_keys(self.artifacts, "opener"), [])
         inner.opener_error = ranker.RankerUnavailable("opener down")
         with self.assertRaises(ranker.RankerUnavailable):
             wrapped.write_opener(
@@ -536,14 +554,7 @@ class CachedRankerTests(unittest.TestCase):
                 self.profile.prompts[0],
                 sender=self.sender,
             )
-        self.assertEqual(
-            list(
-                (self.artifacts / "model-cache" / "v1" / "opener").glob(
-                    "*.json"
-                )
-            ),
-            [],
-        )
+        self.assertEqual(_cache_keys(self.artifacts, "opener"), [])
 
     def test_empty_candidates_and_missing_prompt_errors_pass_through(self):
         empty_profile = profile_mod.Profile(name="Sofia")
@@ -575,16 +586,8 @@ class CachedRankerTests(unittest.TestCase):
                 sender=self.sender,
                 ranking_reason="Test reason.",
             )
-        ranking_files = list(
-            (self.artifacts / "model-cache" / "v1" / "ranking").glob(
-                "*.json"
-            )
-        )
-        opener_files = list(
-            (self.artifacts / "model-cache" / "v1" / "opener").glob("*.json")
-        )
-        self.assertEqual(len(ranking_files), 1)
-        self.assertEqual(opener_files, [])
+        self.assertEqual(len(_cache_keys(self.artifacts, "ranking")), 1)
+        self.assertEqual(_cache_keys(self.artifacts, "opener"), [])
         inner.opener_error = None
         again = wrapped.rank(self.profile)
         self.assertEqual(again, ranked)
@@ -619,16 +622,8 @@ class CachedRankerTests(unittest.TestCase):
             sender=self.sender,
             ranking_reason="Test reason.",
         )
-        ranking_files = list(
-            (self.artifacts / "model-cache" / "v1" / "ranking").glob(
-                "*.json"
-            )
-        )
-        opener_files = list(
-            (self.artifacts / "model-cache" / "v1" / "opener").glob("*.json")
-        )
-        self.assertEqual(ranking_files, [])
-        self.assertEqual(opener_files, [])
+        self.assertEqual(_cache_keys(self.artifacts, "ranking"), [])
+        self.assertEqual(_cache_keys(self.artifacts, "opener"), [])
         wrapped.rank(self.profile)
         wrapped.write_opener(
             self.profile,
@@ -648,11 +643,13 @@ class CachedRankerTests(unittest.TestCase):
             self.profile.prompts[0],
             sender=self.sender,
         )
-        opener_dir = self.artifacts / "model-cache" / "v1" / "opener"
-        files = list(opener_dir.glob("*.json"))
-        self.assertEqual(len(files), 1)
-        files[0].write_text(
-            json.dumps({"opener": "Bad {placeholder}"}), encoding="utf-8"
+        keys = _cache_keys(self.artifacts, "opener")
+        self.assertEqual(len(keys), 1)
+        _seed_db_payload(
+            self.artifacts,
+            "opener",
+            keys[0],
+            {"opener": "Bad {placeholder}"},
         )
         opener = wrapped.write_opener(
             self.profile,
@@ -667,12 +664,7 @@ class CachedRankerTests(unittest.TestCase):
         wrapped = self._wrapped(inner)
         wrapped.rank(self.profile)
         wrapped.forget(self.profile, None, sender=self.sender)
-        ranking_files = list(
-            (self.artifacts / "model-cache" / "v1" / "ranking").glob(
-                "*.json"
-            )
-        )
-        self.assertEqual(ranking_files, [])
+        self.assertEqual(_cache_keys(self.artifacts, "ranking"), [])
 
 
 class CompatibilityCacheKeyTests(unittest.TestCase):
@@ -793,15 +785,8 @@ class CompatibilityCacheTests(unittest.TestCase):
         self.assertEqual(
             self.cache.load_compatibility(self.key), self.result
         )
-        path = (
-            self.artifacts
-            / "model-cache"
-            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
-            / "compatibility"
-            / f"{self.key}.json"
-        )
         self.assertEqual(
-            json.loads(path.read_text(encoding="utf-8")),
+            _cache_payload(self.artifacts, "compatibility", self.key),
             {
                 "verdict": "unclear",
                 "evidence": ["Nearby", "Shared language"],
@@ -813,14 +798,6 @@ class CompatibilityCacheTests(unittest.TestCase):
         self.assertFalse(self.cache.delete_compatibility(self.key))
 
     def test_invalid_or_non_model_entries_are_misses_and_not_stored(self):
-        path = (
-            self.artifacts
-            / "model-cache"
-            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
-            / "compatibility"
-            / f"{self.key}.json"
-        )
-        path.parent.mkdir(parents=True, exist_ok=True)
         for payload in (
             {},
             {"verdict": "maybe", "evidence": ["x"], "reason": "r"},
@@ -829,9 +806,13 @@ class CompatibilityCacheTests(unittest.TestCase):
             {"verdict": "compatible", "evidence": ["x"], "reason": "r", "extra": 1},
         ):
             with self.subTest(payload=payload):
-                path.write_text(json.dumps(payload), encoding="utf-8")
+                _seed_db_payload(
+                    self.artifacts, "compatibility", self.key, payload
+                )
                 self.assertIsNone(self.cache.load_compatibility(self.key))
-        path.write_text("{not json", encoding="utf-8")
+        _overwrite_payload_raw(
+            self.artifacts, "compatibility", self.key, "{not json"
+        )
         self.assertIsNone(self.cache.load_compatibility(self.key))
         self.assertLessEqual(len(self.warnings), 1)
         hard = compatibility.CompatibilityResult(
@@ -853,7 +834,9 @@ class CompatibilityCacheTests(unittest.TestCase):
             self.cache.store_compatibility(self.key, self.result)
         )
         with mock.patch.object(
-            result_cache.os, "replace", side_effect=OSError("replace failed")
+            result_cache.storage,
+            "store_cache_entry",
+            side_effect=OSError("replace failed"),
         ):
             newer = replace(self.result, verdict="compatible")
             self.assertFalse(
@@ -862,13 +845,6 @@ class CompatibilityCacheTests(unittest.TestCase):
         self.assertEqual(
             self.cache.load_compatibility(self.key), self.result
         )
-        compatibility_dir = (
-            self.artifacts
-            / "model-cache"
-            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
-            / "compatibility"
-        )
-        self.assertEqual(list(compatibility_dir.glob(".*.tmp")), [])
         blocked = Path(self.tmp.name) / "blocked"
         blocked.write_text("not a directory", encoding="utf-8")
         warnings: list[str] = []
@@ -941,14 +917,7 @@ class CachedCompatibilityEvaluatorTests(unittest.TestCase):
         self.assertEqual(result.source, "hard_rule")
         self.assertEqual(result.verdict, "incompatible")
         self.assertEqual(inner.calls, [])
-        self.assertFalse(
-            (
-                self.artifacts
-                / "model-cache"
-                / "v1"
-                / "compatibility"
-            ).exists()
-        )
+        self.assertEqual(_cache_keys(self.artifacts, "compatibility"), [])
 
     def test_model_failure_is_not_cached(self):
         inner = FakeCompatibilityInner(
@@ -957,14 +926,7 @@ class CachedCompatibilityEvaluatorTests(unittest.TestCase):
         wrapped = self._wrapped(inner)
         with self.assertRaises(compatibility.CompatibilityUnavailable):
             wrapped.evaluate(self.profile, sender=self.sender)
-        self.assertFalse(
-            (
-                self.artifacts
-                / "model-cache"
-                / "v1"
-                / "compatibility"
-            ).exists()
-        )
+        self.assertEqual(_cache_keys(self.artifacts, "compatibility"), [])
         inner.error = None
         wrapped.evaluate(self.profile, sender=self.sender)
         wrapped.evaluate(self.profile, sender=self.sender)
@@ -974,17 +936,13 @@ class CachedCompatibilityEvaluatorTests(unittest.TestCase):
         inner = FakeCompatibilityInner()
         wrapped = self._wrapped(inner)
         wrapped.evaluate(self.profile, sender=self.sender)
-        directory = (
-            self.artifacts
-            / "model-cache"
-            / f"v{result_cache.CACHE_SCHEMA_VERSION}"
-            / "compatibility"
-        )
-        files = list(directory.glob("*.json"))
-        self.assertEqual(len(files), 1)
-        files[0].write_text(
-            json.dumps({"verdict": "invalid", "evidence": [], "reason": ""}),
-            encoding="utf-8",
+        keys = _cache_keys(self.artifacts, "compatibility")
+        self.assertEqual(len(keys), 1)
+        _seed_db_payload(
+            self.artifacts,
+            "compatibility",
+            keys[0],
+            {"verdict": "invalid", "evidence": [], "reason": ""},
         )
         result = wrapped.evaluate(self.profile, sender=self.sender)
         self.assertEqual(result.verdict, "compatible")

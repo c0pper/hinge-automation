@@ -101,11 +101,14 @@ def _run(stamp: str = "20261223-120000-000000") -> dict:
 
 
 def _write_log(directory: Path, stamp: str, records: list[dict]) -> Path:
+    from hinge_auto import importer
+
     path = directory / f"run-{stamp}.jsonl"
     path.write_text(
         "\n".join(json.dumps(record) for record in records) + "\n",
         encoding="utf-8",
     )
+    importer.import_artifacts(directory)
     return path
 
 
@@ -661,7 +664,7 @@ class WebAppTests(unittest.TestCase):
         response = client.delete(f"/api/runs/{run_id}")
         self.assertEqual(response.status_code, 204)
         self.assertEqual(response.content, b"")
-        self.assertFalse(log_path.exists())
+        self.assertTrue(log_path.exists())
         self.assertFalse(screenshot_path.exists())
         self.assertFalse(photo_path.parent.exists())
 
@@ -733,9 +736,12 @@ class WebAppTests(unittest.TestCase):
     def test_new_and_appended_runs_are_visible_without_restart(self):
         self.assertEqual(self.client.get("/api/stats").json()["totals"]["runs"], 0)
 
-        log = _write_log(
+        from tests import db_fixtures
+
+        stamp = "20261224-120000-000000"
+        _write_log(
             self.artifacts,
-            "20261224-120000-000000",
+            stamp,
             [_profile(1, "Live")],
         )
         data = self.client.get("/api/stats").json()
@@ -743,9 +749,11 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(data["totals"]["in_progress_runs"], 1)
         self.assertEqual(data["totals"]["profiles_seen"], 1)
 
-        with log.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(_profile(2, "Live Two")) + "\n")
-            handle.write(json.dumps(_run()) + "\n")
+        db_fixtures.seed_records(
+            self.artifacts,
+            stamp,
+            [_profile(2, "Live Two"), _run()],
+        )
         data = self.client.get("/api/stats").json()
         self.assertEqual(data["totals"]["completed_runs"], 1)
         self.assertEqual(data["totals"]["profiles_seen"], 2)
@@ -1083,7 +1091,10 @@ class DashboardAuthApiTests(unittest.TestCase):
             headers={"Origin": self.base_url},
         )
         self.assertEqual(allowed.status_code, 204)
-        self.assertFalse(self.log_path.exists())
+        self.assertTrue(self.log_path.exists())
+        self.assertEqual(
+            client.get(f"/api/runs/{self.run_id}").status_code, 404
+        )
 
 
 if __name__ == "__main__":

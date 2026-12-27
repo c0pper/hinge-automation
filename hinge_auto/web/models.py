@@ -111,7 +111,7 @@ class RunCounts(BaseModel):
 
 class RunSummary(BaseModel):
     run_id: str
-    log_file: str
+    log_file: str | None = None
     start_time: str | None = None
     stop_time: str | None = None
     duration_seconds: float | None = None

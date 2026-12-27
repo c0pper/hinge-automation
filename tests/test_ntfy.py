@@ -778,5 +778,74 @@ class RunSummaryDeliveryTests(unittest.TestCase):
         self.assertNotIn("secretpass", warnings[0])
 
 
+class RunSummaryRunIdLinkTests(unittest.TestCase):
+    def _send(self, **overrides):
+        secret_url = "ntfy://alice:secretpass@ntfy.example/casa"
+        captured = []
+
+        def opener(request, timeout):
+            captured.append(request)
+            return FakeResponse(200)
+
+        values = {
+            "stop_reason": "limit_reached",
+            "profiles_seen": 1,
+            "qualified": 0,
+            "skipped": 1,
+            "likes_sent": 0,
+            "clean": True,
+        }
+        values.update(overrides)
+        sent = ntfy.send_run_summary(
+            ntfy.RunSummary(**values),
+            opener=opener,
+            environ={"HINGE_NTFY_URL": secret_url},
+            warn=lambda message: None,
+        )
+        self.assertTrue(sent)
+        self.assertEqual(len(captured), 1)
+        return captured[0]
+
+    def test_explicit_run_id_builds_run_link_without_log_path(self):
+        request = self._send(
+            run_id="run-20261224-200000-000000",
+        )
+        expected = (
+            "https://hinge.lainchan.cc/?run=run-20261224-200000-000000"
+        )
+        self.assertEqual(request.get_header("Click"), expected)
+        self.assertIn(f"Dashboard: {expected}", request.data.decode("utf-8"))
+
+    def test_explicit_run_id_takes_precedence_over_legacy_log_path(self):
+        request = self._send(
+            run_id="run-20261223-120000-000000",
+            log_path="artifacts/run-20261224-200000-000000.jsonl",
+        )
+        self.assertEqual(
+            request.get_header("Click"),
+            "https://hinge.lainchan.cc/?run=run-20261223-120000-000000",
+        )
+
+    def test_no_run_id_falls_back_to_dashboard_root(self):
+        request = self._send(run_id=None, log_path=None)
+        self.assertEqual(
+            request.get_header("Click"), "https://hinge.lainchan.cc/"
+        )
+
+    def test_invalid_run_id_falls_back_to_log_path_then_root(self):
+        request = self._send(
+            run_id="not-a-run-id",
+            log_path="artifacts/run-20261224-200000-000000.jsonl",
+        )
+        self.assertEqual(
+            request.get_header("Click"),
+            "https://hinge.lainchan.cc/?run=run-20261224-200000-000000",
+        )
+        invalid = self._send(run_id="not-a-run-id", log_path=None)
+        self.assertEqual(
+            invalid.get_header("Click"), "https://hinge.lainchan.cc/"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

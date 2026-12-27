@@ -8,7 +8,8 @@ import sys
 import time
 from typing import Any, Callable
 
-from hinge_auto import debug_trace, dnd, ntfy, progress as progress_mod, runner, states, ui
+from hinge_auto import db as db_mod
+from hinge_auto import debug_trace, dnd, importer, ntfy, progress as progress_mod, runner, states, ui
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -64,6 +65,69 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+
+
+def build_migrate_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python3 -m hinge_auto migrate-artifacts",
+        description=(
+            "Import legacy run-*.jsonl audit logs and model-cache JSON files "
+            "into the SQLite artifact database without modifying source files."
+        ),
+    )
+    parser.add_argument(
+        "--config",
+        default="config.json",
+        metavar="PATH",
+        help="path to config.json for default artifacts_dir (default: config.json)",
+    )
+    parser.add_argument(
+        "--artifacts-dir",
+        default=None,
+        metavar="DIR",
+        help="artifacts directory (overrides config.artifacts_dir)",
+    )
+    parser.add_argument(
+        "--db-path",
+        default=None,
+        metavar="PATH",
+        help="artifact database path (default: HINGE_DB_PATH or <artifacts_dir>/hinge.db)",
+    )
+    return parser
+
+
+def _migrate_artifacts(argv: list[str]) -> int:
+    parser = build_migrate_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code
+        return code if isinstance(code, int) else 2
+    artifacts_dir = args.artifacts_dir
+    if artifacts_dir is None:
+        try:
+            config = runner.load_config(args.config)
+        except runner.ConfigError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        artifacts_dir = config.artifacts_dir
+    try:
+        report = importer.import_artifacts(
+            artifacts_dir, db_path=args.db_path
+        )
+    except (db_mod.DatabaseError, db_mod.SchemaVersionError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    for warning in report.warnings:
+        print(warning, file=sys.stderr)
+    print(report.format_summary())
+    print(
+        "Database: "
+        + str(db_mod.resolve_db_path(artifacts_dir, args.db_path))
+    )
+    return 0
+
+
 def _default_driver_factory() -> ui.AdbDriver:
     return ui.AdbDriver(ui.resolve_serial())
 
@@ -77,6 +141,7 @@ def _notify_run_summary(result: runner.RunResult) -> None:
         likes_sent=result.likes_sent,
         clean=result.stop_reason in runner.CLEAN_STOP_REASONS,
         log_path=result.log_path,
+        run_id=result.run_id,
         compatibility_failures=tuple(result.compatibility_failures),
     )
     try:
@@ -122,6 +187,9 @@ def main(
     qualifier_factory: Callable[[runner.Config], Any] | None = None,
     compatibility_factory: Callable[[runner.Config], Any] | None = None,
 ) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "migrate-artifacts":
+        return _migrate_artifacts(raw_argv[1:])
     parser = build_parser()
     try:
         args = parser.parse_args(argv)

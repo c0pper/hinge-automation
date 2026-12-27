@@ -6,8 +6,10 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 
+from hinge_auto import importer
 from hinge_auto.profile_browser import ProfileBrowser, parse_height_value
 from hinge_auto.stats import StatsScanner
+from tests import db_fixtures
 from tests.test_stats import profile_record, write_log
 
 try:
@@ -215,6 +217,28 @@ class ProfileBrowserTests(unittest.TestCase):
         return [
             (item["run_id"], item["sequence"]) for item in result["profiles"]
         ]
+
+    def test_malformed_imported_records_are_skipped(self):
+        mixed = Path(self.tmp.name) / "mixed"
+        mixed.mkdir()
+        (mixed / f"run-{STAMP_A}.jsonl").write_text(
+            json.dumps(profile_record(1, "Valid", vitals=[]))
+            + "\n"
+            + "not json\n"
+            + '{"record": "profile", "sequence": 2\n',
+            encoding="utf-8",
+        )
+        report = importer.import_artifacts(mixed)
+        self.assertEqual(report.runs_imported, 1)
+        self.assertEqual(report.profiles_imported, 1)
+        self.assertEqual(report.skipped, 2)
+        listing = ProfileBrowser(StatsScanner(mixed)).list_profiles(
+            now=NOW
+        )
+        self.assertEqual(listing["total"], 1)
+        self.assertEqual(
+            listing["profiles"][0]["profile_name"], "Valid"
+        )
 
     def test_height_parser_supports_metric_and_imperial(self):
         self.assertEqual(parse_height_value("168 cm"), 168)
@@ -732,15 +756,11 @@ class ProfileBrowserTests(unittest.TestCase):
         self.assertEqual(len(first["profiles"]), 2)
         self.assertIsNotNone(first["next_cursor"])
 
-        with (self.artifacts / f"run-{STAMP_B}.jsonl").open(
-            "a", encoding="utf-8"
-        ) as handle:
-            handle.write(
-                json.dumps(
-                    profile_record(4, "Ewa", vitals=[])
-                )
-                + "\n"
-            )
+        db_fixtures.seed_records(
+            self.artifacts,
+            STAMP_B,
+            [profile_record(4, "Ewa", vitals=[])],
+        )
 
         seen = [
             (item["run_id"], item["sequence"]) for item in first["profiles"]

@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from hinge_auto import compatibility as compatibility_mod
+from hinge_auto import db as db_mod
+from hinge_auto import storage
 from hinge_auto import openers as openers_mod
 from hinge_auto import profile as profile_mod
 from hinge_auto import ranker as ranker_mod
@@ -201,20 +201,17 @@ def opener_key(
 
 
 class ModelResultCache:
-    """Best-effort atomic file store for validated model results."""
+    """Best-effort transactional SQLite store for validated model results."""
 
     def __init__(
         self,
         artifacts_dir: str | Path,
         *,
         warn: Callable[[str], None] | None = None,
+        db_path: str | Path | None = None,
     ) -> None:
-        self.root = (
-            Path(artifacts_dir) / "model-cache" / f"v{CACHE_SCHEMA_VERSION}"
-        )
-        self._ranking_dir = self.root / "ranking"
-        self._opener_dir = self.root / "opener"
-        self._compatibility_dir = self.root / "compatibility"
+        self.artifacts_dir = Path(artifacts_dir)
+        self.db_path = db_mod.resolve_db_path(self.artifacts_dir, db_path)
         self._warn = warn
         self._warned = False
 
@@ -228,80 +225,75 @@ class ModelResultCache:
             print(message, file=sys.stderr)
 
     @staticmethod
-    def _entry_path(directory: Path, key: str) -> Path | None:
-        if not isinstance(key, str) or not _KEY_PATTERN.match(key):
-            return None
-        return directory / f"{key}.json"
+    def _valid_key(key: str) -> bool:
+        return isinstance(key, str) and bool(_KEY_PATTERN.match(key))
 
-    def _read_json(self, path: Path) -> Any:
-        try:
-            with open(path, encoding="utf-8") as handle:
-                return json.load(handle)
-        except FileNotFoundError:
+    def _load_payload(self, kind: str, key: str) -> Any | None:
+        if not self._valid_key(key):
             return None
+        try:
+            conn = db_mod.open_database(
+                self.db_path, create=False, readonly=True
+            )
+            if conn is None:
+                return None
+            try:
+                with db_mod.read_transaction(conn):
+                    return storage.cache_payload(conn, kind, key)
+            finally:
+                conn.close()
         except Exception as exc:
             self._warn_once(
-                f"warning: ignoring unreadable cache entry {path}: {exc}"
+                f"warning: ignoring unreadable cache entry "
+                f"({kind}/{key}): {exc}"
             )
             return None
 
-    def _store(self, directory: Path, key: str, payload: Any) -> bool:
-        path = self._entry_path(directory, key)
-        if path is None:
+    def _store(self, kind: str, key: str, payload: Any) -> bool:
+        if not self._valid_key(key):
             return False
-        tmp_path: Path | None = None
         try:
-            directory.mkdir(parents=True, exist_ok=True)
-            handle_fd, tmp_name = tempfile.mkstemp(
-                prefix=f".{key}.", suffix=".tmp", dir=directory
-            )
-            tmp_path = Path(tmp_name)
-            with os.fdopen(handle_fd, "w", encoding="utf-8") as handle:
-                json.dump(
-                    payload,
-                    handle,
-                    ensure_ascii=False,
-                    sort_keys=True,
-                )
-                handle.write("\n")
-                handle.flush()
-            os.replace(tmp_path, path)
-            tmp_path = None
+            conn = db_mod.open_database(self.db_path, create=True)
+            try:
+                with db_mod.transaction(conn):
+                    storage.store_cache_entry(conn, kind, key, payload)
+                    db_mod.bump_revision(conn)
+            finally:
+                conn.close()
             return True
         except Exception as exc:
             self._warn_once(
-                f"warning: cache write failed ({path}): {exc}"
+                f"warning: cache write failed ({kind}/{key}): {exc}"
             )
             return False
-        finally:
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
 
-    def _delete(self, directory: Path, key: str) -> bool:
-        path = self._entry_path(directory, key)
-        if path is None:
+    def _delete(self, kind: str, key: str) -> bool:
+        if not self._valid_key(key):
             return False
         try:
-            path.unlink()
-            return True
-        except FileNotFoundError:
-            return False
+            conn = db_mod.open_database(
+                self.db_path, create=False, readonly=False
+            )
+            if conn is None:
+                return False
+            try:
+                with db_mod.transaction(conn):
+                    deleted = storage.delete_cache_entry(conn, kind, key)
+                    if deleted:
+                        db_mod.bump_revision(conn)
+                return deleted
+            finally:
+                conn.close()
         except Exception as exc:
             self._warn_once(
-                f"warning: cache cleanup failed ({path}): {exc}"
+                f"warning: cache cleanup failed ({kind}/{key}): {exc}"
             )
             return False
 
     def load_ranking(
         self, key: str, candidate_ids: Sequence[str]
     ) -> ranker_mod.RankingResult | None:
-        path = self._entry_path(self._ranking_dir, key)
-        if path is None:
-            return None
-        data = self._read_json(path)
+        data = self._load_payload("ranking", key)
         if data is None:
             return None
         try:
@@ -310,7 +302,7 @@ class ModelResultCache:
             )
         except (ranker_mod.InvalidRankingResult, TypeError, ValueError) as exc:
             self._warn_once(
-                f"warning: ignoring invalid cached ranking {path}: {exc}"
+                f"warning: ignoring invalid cached ranking {key}: {exc}"
             )
             return None
 
@@ -324,16 +316,13 @@ class ModelResultCache:
         }
         if result.photo_description:
             payload["photo_description"] = result.photo_description
-        return self._store(self._ranking_dir, key, payload)
+        return self._store("ranking", key, payload)
 
     def delete_ranking(self, key: str) -> bool:
-        return self._delete(self._ranking_dir, key)
+        return self._delete("ranking", key)
 
     def load_opener(self, key: str) -> str | None:
-        path = self._entry_path(self._opener_dir, key)
-        if path is None:
-            return None
-        data = self._read_json(path)
+        data = self._load_payload("opener", key)
         if data is None:
             return None
         try:
@@ -342,23 +331,20 @@ class ModelResultCache:
             )
         except (openers_mod.InvalidOpenerResponse, TypeError, ValueError) as exc:
             self._warn_once(
-                f"warning: ignoring invalid cached opener {path}: {exc}"
+                f"warning: ignoring invalid cached opener {key}: {exc}"
             )
             return None
 
     def store_opener(self, key: str, opener: str) -> bool:
-        return self._store(self._opener_dir, key, {"opener": opener})
+        return self._store("opener", key, {"opener": opener})
 
     def delete_opener(self, key: str) -> bool:
-        return self._delete(self._opener_dir, key)
+        return self._delete("opener", key)
 
     def load_compatibility(
         self, key: str
     ) -> compatibility_mod.CompatibilityResult | None:
-        path = self._entry_path(self._compatibility_dir, key)
-        if path is None:
-            return None
-        data = self._read_json(path)
+        data = self._load_payload("compatibility", key)
         if data is None:
             return None
         try:
@@ -371,7 +357,7 @@ class ModelResultCache:
             ValueError,
         ) as exc:
             self._warn_once(
-                f"warning: ignoring invalid cached compatibility {path}: {exc}"
+                f"warning: ignoring invalid cached compatibility {key}: {exc}"
             )
             return None
         return compatibility_mod.CompatibilityResult(
@@ -399,10 +385,10 @@ class ModelResultCache:
             )
         except compatibility_mod.InvalidCompatibilityResult:
             return False
-        return self._store(self._compatibility_dir, key, payload)
+        return self._store("compatibility", key, payload)
 
     def delete_compatibility(self, key: str) -> bool:
-        return self._delete(self._compatibility_dir, key)
+        return self._delete("compatibility", key)
 
 
 class CachedRanker:

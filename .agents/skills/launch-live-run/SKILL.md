@@ -75,5 +75,6 @@ exited` non-zero, or an adb error), report the log tail and the VM's
   while the service or container is active).
 - The VM's `hinge-emulator.timer` stays armed at 20:00 Europe/Rome; this manual
   launch does not change it.
-- Run artifacts: logs in `~/hinge-autoamation/artifacts/timer/run-*.log`, audit
-  logs in `~/hinge-autoamation/artifacts/run-*.jsonl`.
+- Run artifacts: logs in `~/hinge-autoamation/artifacts/timer/run-*.log`,
+  audit records in the `~/hinge-autoamation/artifacts/hinge.db` artifact
+  database (legacy `artifacts/run-*.jsonl` files are import/backup material).

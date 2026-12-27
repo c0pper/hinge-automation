@@ -136,17 +136,21 @@ Vite serves the dev UI on `127.0.0.1:5173` and proxies `/api` requests to the
 FastAPI server. Open `http://127.0.0.1:8000` (built app) or
 `http://127.0.0.1:5173` (dev).
 
-The dashboard reads every `run-*.jsonl` file in the artifacts directory
-(default `artifacts/`, override with `HINGE_ARTIFACTS_DIR` or point the
-frontend build at another directory with `HINGE_WEB_DIST_DIR`). By default it
-is read-only: malformed or partial lines are skipped, and read routes never
-change files. When started with `HINGE_ALLOW_RUN_DELETE=1` (still local-only),
-the Runs table and run detail expose a delete action for completed runs; it
-requires explicit confirmation naming the run and permanently removes the run's
-`run-*.jsonl` log, its safely resolved stop screenshot, and its
-`profile-photos/<run_id>/` directory. Shared `model-cache`, `debug`, and
-`timer` content, other runs, and unrelated files are never removed;
-in-progress runs are refused, and read routes still never modify artifacts.
+The dashboard reads runs and profiles from the SQLite artifact database at
+`<artifacts_dir>/hinge.db` (artifact directory default `artifacts/`, override
+with `HINGE_ARTIFACTS_DIR`; database override with `HINGE_DB_PATH`; point the
+frontend build at another directory with `HINGE_WEB_DIST_DIR`). The database is
+the canonical store for live-run audit records and model-result cache entries.
+Import existing legacy `run-*.jsonl` logs and `model-cache` JSON files once
+with `python3 -m hinge_auto migrate-artifacts --config config.json` before
+serving. Read routes never modify stored records or assets. When started with
+`HINGE_ALLOW_RUN_DELETE=1` (still local-only), the Runs table and run detail
+expose a delete action for completed runs; it requires explicit confirmation
+naming the run and permanently removes the run's database record and profile
+records, its safely resolved stop screenshot, and its
+`profile-photos/<run_id>/` directory. Legacy `run-*.jsonl` files, shared
+model-cache entries in the database, `debug`, and `timer` content, other runs,
+and unrelated files are never removed; in-progress runs are refused.
 Selecting a run keeps the URL in sync via `?run=<run_id>`, so a direct link
 such as `https://hinge.lainchan.cc/?run=run-20261224-200000-000000` opens that
 run's detail view; `?redact=1` or `?redact=true` is preserved, and unknown run
@@ -238,11 +242,11 @@ payloads bounded for thousands of profiles.
 Auto-refresh works without restarting anything: each API request revalidates
 the directory using file mtime/size, reparsing only new or changed logs and
 dropping deleted ones. The React UI fetches on load, on window focus, and every
-5 seconds while the tab is visible (paused while hidden). Logs with profile
-records but no final `run` record appear as **in progress** with elapsed time
-measured from the filename timestamp; flushed records appear as they land, and
-the final `run` record switches the run to completed with its stop timestamp
-and summary. Run details show both profile-record totals and the final run
+5 seconds while the tab is visible (paused while hidden). Stored runs with
+profile records but no final `run` record appear as **in progress** with
+elapsed time measured from the run start timestamp; committed records appear as
+they land, and the final `run` record switches the run to completed with its
+stop timestamp and summary. Run details show both profile-record totals and the final run
 summary, flagging any mismatch instead of hiding it.
 
 API endpoints (local JSON; interactive docs at `/docs`):
@@ -272,13 +276,14 @@ API endpoints (local JSON; interactive docs at `/docs`):
 - `GET /` and non-API paths — built React SPA from `web/dist`
 
 `GET /api/stats` includes a `delete_enabled` boolean. It is `false` unless the
-server was started with `HINGE_ALLOW_RUN_DELETE=1`; read routes and the default
-deployment never modify artifacts. When enabled, `DELETE /api/runs/{run_id}`
-removes only that completed run's `run-*.jsonl` log, its safely resolved stop
-screenshot, and its `profile-photos/<run_id>/` directory. In-progress runs,
-unknown or malformed IDs, unsafe recorded paths, and failures follow the status
-contract above, and shared `model-cache`, `debug`, `timer`, other runs, and
-unrelated files are preserved.
+server was started with `HINGE_ALLOW_RUN_DELETE=1`; read routes never modify
+stored records or assets. When enabled, `DELETE /api/runs/{run_id}` removes only
+that completed run's database record and profile records, its safely resolved
+stop screenshot, and its `profile-photos/<run_id>/` directory. In-progress
+runs, unknown or malformed IDs, unsafe recorded paths, and failures follow the
+status contract above, and legacy `run-*.jsonl` files, shared model-cache
+entries in the database, `debug`, `timer`, other runs, and unrelated files are
+preserved.
 
 The profiles list endpoint accepts `sort` (`recent`, `run`, `name`, `status`,
 `extraction`, `vitals_count`, or `vital` with `vital=<canonical label>`),
@@ -292,7 +297,7 @@ accepts canonical or aliased vital labels and `vital_value` matches normalized
 category values, multi-select options, or age/height bands/`unknown` buckets as
 shown in Profile Vitals). `limit` defaults to 50 and is clamped to 1–100;
 `cursor` continues from `next_cursor`. Responses include `total`, `revision`
-(a content fingerprint for the scanned artifact state), data-derived filter
+(the artifact database revision for the current stored state), data-derived filter
 `options` (including compatibility verdict/source values plus `not_reached`),
 and lightweight summaries (run context, name, status, qualification verdict,
 compatibility verdict/source or null, extraction, and vitals, without ranking,
@@ -354,13 +359,14 @@ hides vital buckets with fewer than three profiles, reporting which dimensions
 and bucket counts were suppressed while keeping coverage diagnostics
 available.
 
-Privacy: logs contain plaintext names, profile details (including sensitive
-vitals), saved profile thumbnails, and generated openers. Aggregated vitals and
+Privacy: the artifact database and logs contain plaintext names, profile
+details (including sensitive vitals), saved profile thumbnails, and generated
+openers. Aggregated vitals and
 thumbnails are still personal data; keep the service bound to `127.0.0.1`,
 avoid sharing unredacted screenshots or API output, do not expose it publicly,
 and do not commit or share `artifacts/` or generated build/stat files. The
 dashboard makes no external network requests. Deleting a run is irreversible
-and removes that run's audit log, stop screenshot, and saved profile
+and removes that run's database records, stop screenshot, and saved profile
 thumbnails; deletion is off by default and requires confirmation in the UI.
 
 Run the web tests with the extra installed (`uv run python -m unittest
@@ -436,19 +442,21 @@ screen bundle is served.
 
 #### Docker
 
-Run the dashboard container with the artifacts directory mounted read-only and
-the published port bound to host loopback:
+Run the dashboard container with the artifacts directory mounted writable (so
+SQLite can coordinate WAL/SHM companion files) and the published port bound to
+host loopback. Use a container user that can write the mounted artifacts:
 
 ```sh
 docker build -f docker/dashboard/Dockerfile -t hinge-stats-dashboard .
 docker run --rm \
+  --user "$(id -u):$(id -g)" \
   -p 127.0.0.1:8000:8000 \
   -e HINGE_DASHBOARD_PASSWORD -e HINGE_DASHBOARD_SECRET \
-  -v "$PWD/artifacts:/artifacts:ro" \
+  -v "$PWD/artifacts:/artifacts:rw" \
   hinge-stats-dashboard
 ```
 
-Or use Compose (same image, port, and read-only artifacts mount); Compose
+Or use Compose (same image, port, and writable artifacts mount); Compose
 passes `HINGE_DASHBOARD_PASSWORD` and `HINGE_DASHBOARD_SECRET` through from the
 host environment (for example by exporting them from the mode-600 env file
 before `docker compose up`, or using a private `--env-file`):
@@ -465,25 +473,28 @@ message. Keep the published port bound to `127.0.0.1` and expose the dashboard
 only through Cloudflare Tunnel (or another TLS-terminating local tunnel); do
 not publish it on a public interface.
 
-Compose stays read-only by default. To opt into deletion from the Docker
-dashboard, mount the artifacts directory writable (`../../artifacts:/artifacts:rw`
-in `docker/dashboard/compose.yaml`), set `HINGE_ALLOW_RUN_DELETE: "1"` in the
-service environment, and run the container as a user that can write the mounted
-artifacts. The image defaults to uid `10001`; add `user: "<uid>:<gid>"` (for
-example `user: "1000:1000"`, matching the artifacts owner), or run the image
-directly with the host user's UID/GID:
+Compose mounts `../../artifacts:/artifacts:rw` and runs as
+`${HINGE_DASHBOARD_UID:-1000}:${HINGE_DASHBOARD_GID:-1000}`; set
+`HINGE_DASHBOARD_UID`/`HINGE_DASHBOARD_GID` (or override `user:`) to match the
+owner of the artifacts directory so the database and SQLite companion files can
+be written. The writable mount does not enable deletion: read routes remain
+read-only, and deletion is refused unless `HINGE_ALLOW_RUN_DELETE: "1"` is set
+in the service environment. To opt into deletion from the Docker dashboard,
+set that flag and keep the container user matching the host artifacts owner:
 
 ```sh
 docker run --rm \
   --user "$(id -u):$(id -g)" \
   -p 127.0.0.1:8000:8000 \
+  -e HINGE_DASHBOARD_PASSWORD -e HINGE_DASHBOARD_SECRET \
   -e HINGE_ALLOW_RUN_DELETE=1 \
   -v "$PWD/artifacts:/artifacts:rw" \
   hinge-stats-dashboard
 ```
 
-Only the delete endpoint writes or removes files; with the default read-only
-mount or without the flag, deletion is refused and all artifacts stay intact.
+Read routes still never modify stored records or assets; only the delete
+endpoint removes a run's database records and safe associated artifacts, and
+only when `HINGE_ALLOW_RUN_DELETE=1` is set.
 
 The runtime image contains the prebuilt React frontend and only the `web`
 Python extra; `uv` installs dependencies during the image build. The build
@@ -517,7 +528,7 @@ bound to `127.0.0.1`; do not publish it on a public interface.
 | `timeout_sec` | Maximum wait for an expected screen or profile change (default `10.0`). |
 | `poll_interval_sec` | Interval between UI dumps while waiting (default `0.5`). |
 | `limit_markers` | Case-insensitive substrings identifying the out-of-likes / subscription prompt (checked before every action, and passed to the Dockerized runner's startup UI classifier). The observed prompt is the Hinge+ subscription paywall (`Set more preferences to see people your type`, `Send unlimited likes*`, and fine print containing `subscription`), which the default markers match. |
-| `artifacts_dir` | Directory where stop screenshots, profile photo thumbnails (`profile-photos/`), live-run audit logs, cached model results (`model-cache/`), and optional `--debug` captures (`debug/`) are written (default `artifacts`). |
+| `artifacts_dir` | Directory where stop screenshots, profile photo thumbnails (`profile-photos/`), the artifact database (`hinge.db`, override with `HINGE_DB_PATH`; live-run audit records and cached model results live in this database), and optional `--debug` captures (`debug/`) are written (default `artifacts`). Legacy `run-*.jsonl` and `model-cache/` files are kept as import/backup material. |
 | `max_scrolls` | Non-negative integer cap on vertical extraction scroll gestures (default `8`). Reaching the cap before stable content runs out marks extraction incomplete. |
 | `max_horizontal_scrolls` | Non-negative integer cap on horizontal vitals-strip swipe gestures per extraction (default `16`). Reaching the cap before both strip edges stabilize marks extraction incomplete. |
 | `ranker_model` | Vision-capable OpenCode model identifier for prompt ranking (default `opencode-go/deepseek-v4.1-flash`). |
@@ -981,8 +992,10 @@ input.
 At the end of every live run the tool prints a summary with profiles seen,
 qualified, skipped, likes sent, stop reason, and the screenshot path, plus a
 `Compatibility failure`/`Compatibility failures` line when compatibility model
-evaluation failed during the run. When a live-run audit log was written it also
-prints `Log: <path>`; if no log record could be written, that line is omitted.
+evaluation failed during the run. When live-run audit records were persisted it
+also prints `Run ID: <run-id>` and `Audit DB: <database-path>`; if no record
+could be written, those lines are omitted. Legacy `log_path` summaries, when
+present, still print `Log: <path>`.
 Stop reasons include `limit_reached`, `max_likes_reached`, `unknown_screen`,
 `profile_top_failed`, `qualification_failed`, `opener_generation_failed`,
 `ranking_failed`, `like_target_not_found`, `unconfirmed_send`,
@@ -997,12 +1010,14 @@ data — do not commit it).
 
 ### Live-run audit log
 
-Every live run that passes preflight appends UTF-8 JSON Lines records to one
-`run-<timestamp>.jsonl` file under `artifacts_dir` (for example
-`artifacts/run-20261223-152536-712620.jsonl`, using the same
-microsecond-resolution local timestamp convention as stop screenshots). Each
-record is flushed immediately so partial runs stay readable. `--dry-run` and
-`--inspect-profile` write no audit log.
+Every live run that passes preflight persists profile and run audit records in
+the SQLite artifact database at `<artifacts_dir>/hinge.db` (override with
+`HINGE_DB_PATH`), keyed by a unique run ID in the same `run-<timestamp>` format
+as stop screenshots (for example `run-20261223-152536-712620`, using
+microsecond-resolution local timestamps). Each profile or run record is
+committed transactionally as it is written so partial runs stay readable.
+`--dry-run` and `--inspect-profile` write no audit records, and new live runs
+do not create `run-*.jsonl` files.
 
 Each processed profile gets exactly one record when it reaches a terminal
 outcome: `sent` after a confirmed like advance, `skipped` after a confirmed
@@ -1025,14 +1040,15 @@ record has these fixed fields:
   `{"source", "verdict", "cues", "evidence", "reason"}`.
 - `compatibility`: `null` if not reached, otherwise
   `{"source": "hard_rule" | "model", "verdict": "compatible" |
-  "incompatible" | "unclear", "evidence": [...], "reason": "..."}`. Older logs
-  without this field are treated as unreached/null.
+  "incompatible" | "unclear", "evidence": [...], "reason": "..."}`. Older
+  imported logs without this field are treated as unreached/null.
 - `ranking`: `null` if not reached, otherwise
   `{"order": [{"id", "kind", "topic", "answer"?, "options"?,
   "photo_description"?}, ...], "reason": "..."}` with candidates in ranked
   order. Text and option candidates include their answer text or options;
-  photo candidates include a validated description when selected. Older logs
-  may contain only `id`, `kind`, and `topic` for non-selected candidates.
+  photo candidates include a validated description when selected. Older
+  imported logs may contain only `id`, `kind`, and `topic` for non-selected
+  candidates.
 - `selected_prompt`: `null` if not reached, otherwise
   `{"kind", "topic", "answer", "options"}` for text/option prompts, or
   `{"kind": "photo", "topic", "photo_description"}` for photo prompts using
@@ -1046,23 +1062,40 @@ record has these fixed fields:
   `profile-photos/run-20261224-120000-000000/2.png`. No absolute or temporary
   screenshot paths are recorded.
 
-A final run record is written for every logged live run that reaches a stop
+A final run record is persisted for every logged live run that reaches a stop
 condition, including stops before any profile is processed:
 
 ```json
 {"record": "run", "profiles_seen": 1, "qualified": 1, "skipped": 0,
  "likes_sent": 1, "stop_reason": "max_likes_reached",
- "screenshot_path": "artifacts/stop-max_likes_reached-20261223-152536-712620.png",
- "log_path": "artifacts/run-20261223-152536-712620.jsonl"}
+ "screenshot_path": "artifacts/stop-max_likes_reached-20261223-152536-712620.png"}
 ```
 
-Logging is best effort: the directory and file are created lazily on the
-first write, and any open, serialization, write, or flush failure is
+Logging is best effort: the database schema and file are created lazily on the
+first write, and any open, schema, serialization, or transaction failure is
 swallowed. After the first failure the writer disables itself, emits at most
 one warning to stderr, and leaves counts, device actions, stop reasons, and
-exit codes unchanged. The audit log and stop screenshots live in the
-gitignored `artifacts/` directory and contain plaintext personal profile data
-and generated openers — do not commit, share, or publish them.
+exit codes unchanged. The database and stop screenshots live in the gitignored
+`artifacts/` directory and contain plaintext personal profile data and
+generated openers — do not commit, share, or publish them.
+
+### Migrating legacy artifacts
+
+Existing installations can import legacy `run-*.jsonl` audit logs and
+`model-cache/v1/{ranking,opener,compatibility}/*.json` files into the artifact
+database without modifying the source files:
+
+```sh
+python3 -m hinge_auto migrate-artifacts --config config.json
+# or explicitly:
+python3 -m hinge_auto migrate-artifacts --artifacts-dir artifacts --db-path artifacts/hinge.db
+```
+
+The command creates or upgrades the database, derives run IDs and start/stop
+metadata from the legacy files, skips malformed lines or invalid cache entries
+with warnings and counts, and reports imported run/profile/cache totals. It is
+idempotent, so running it again does not duplicate records and keeps source
+mtime/content unchanged. Legacy files remain in place as backup material.
 
 ### Profile photo thumbnails
 
@@ -1106,38 +1139,40 @@ mode, and opens a larger photo lightbox when a displayed thumbnail is clicked
 ### Model result cache
 
 Validated compatibility verdicts, validated prompt-ranking results, and
-validated generated openers are cached under `<artifacts_dir>/model-cache/v1/`
-(`compatibility/<sha256>.json`, `ranking/<sha256>.json`, and
-`opener/<sha256>.json`). Compatibility cache keys use a compatibility prompt
-template version, the configured compatibility model, normalized profile
-content (name, vitals, and ordered non-video prompts with kind, topic, answer,
-and options), the sender persona payload, and the configured
-`compatibility.soft` criteria; they never depend on temporary screenshot paths
-or timeout settings. Ranking and opener keys use normalized profile content,
-the ranker model, and, for openers, the selected prompt content, validated
-photo description, ranking reason, sender persona, and configured opener
-examples; keys never depend on temporary screenshot paths. Rerunning or
-dry-running the same profile content and configuration reuses cached results
-without calling the model for the cached stage. Compatibility, ranking, and
-opener entries are stored independently as each stage succeeds, so a later
-stop (for example `ranking_failed` or `opener_generation_failed`) still reuses
-earlier cached stages on retry. `--dry-run` and live runs share the cache, so a
-dry-run previewed verdict/opener is reused by the following live run on the
-same profile.
+validated generated openers are cached in the `model_cache` table of the
+artifact database at `<artifacts_dir>/hinge.db` (override with
+`HINGE_DB_PATH`), keyed by kind and content-addressed hash. Compatibility cache
+keys use a compatibility prompt template version, the configured compatibility
+model, normalized profile content (name, vitals, and ordered non-video prompts
+with kind, topic, answer, and options), the sender persona payload, and the
+configured `compatibility.soft` criteria; they never depend on temporary
+screenshot paths or timeout settings. Ranking and opener keys use normalized
+profile content, the ranker model, and, for openers, the selected prompt
+content, validated photo description, ranking reason, sender persona, and
+configured opener examples; keys never depend on temporary screenshot paths.
+Rerunning or dry-running the same profile content and configuration reuses
+cached results without calling the model for the cached stage. Compatibility,
+ranking, and opener entries are stored independently as each stage succeeds,
+so a later stop (for example `ranking_failed` or
+`opener_generation_failed`) still reuses earlier cached stages on retry.
+`--dry-run` and live runs share the cache, so a dry-run previewed verdict/opener
+is reused by the following live run on the same profile. Legacy cache files
+under `model-cache/v1/` are not written by new runs; import them once with
+`migrate-artifacts` to reuse them.
 
 Cache entries are re-validated on read using the normal compatibility verdict,
 ranking, and opener rules. Missing, corrupt, unreadable, or invalid entries are
-treated as misses and regenerated. Cache reads, writes (atomic temp-file
-replace), and cleanup are best effort: they emit at most one warning to stderr
-and never change stop reasons, like counts, device actions, or live-run audit
-records. Location qualification verdicts, deterministic hard-rule skips,
+treated as misses and regenerated. Cache reads, writes (transactional upserts),
+and cleanup are best effort: they emit at most one warning to stderr and never
+change stop reasons, like counts, device actions, or live-run audit records.
+Location qualification verdicts, deterministic hard-rule skips,
 location-unqualified profiles, and failed model calls are not cached; validated
 model compatibility verdicts (including `incompatible` and `unclear`) are
 cached. Confirmed sends remove that profile's cached compatibility, ranking,
 and opener entries so a later encounter evaluates fresh; `unconfirmed_send` and
-other failure stops keep the entries for retry. Cache files contain plaintext
+other failure stops keep the entries for retry. Cache rows contain plaintext
 verdict/ranking/opener data but no screenshot paths or images, and live in the
-gitignored `artifacts/` directory — do not commit, share, or publish them.
+gitignored `artifacts/` database — do not commit, share, or publish it.
 
 ### Debug capture (`--debug`)
 
@@ -1591,8 +1626,9 @@ addresses, verification codes, the ntfy URL, or credentials. The link is sent
 as both the ntfy `Click` header and a `Dashboard:` body line.
 
 By default the link targets `https://hinge.lainchan.cc/?run=<run_id>` (the run
-ID comes from the audit log filename; if unavailable the link falls back to
-the dashboard root). Override the base with `HINGE_DASHBOARD_URL`, read from
+ID comes from the explicit run ID recorded for the finished run; a legacy
+`log_path` fallback is accepted for old summaries, and if no run ID is
+available the link falls back to the dashboard root). Override the base with `HINGE_DASHBOARD_URL`, read from
 the environment or the same mode-600 ntfy env file with the environment
 taking precedence. Invalid overrides are ignored with a sanitized warning and
 the default is used. Missing/invalid ntfy configuration or delivery failures
@@ -1733,7 +1769,7 @@ systemctl --user stop hinge-emulator.timer
 systemctl --user disable hinge-emulator.timer
 systemctl --user start hinge-emulator.service   # manual live run (until limit)
 tail -40 "$(ls -t ~/hinge-autoamation/artifacts/timer/run-*.log | head -1)"
-ls -t ~/hinge-autoamation/artifacts/run-*.jsonl | head -1
+sqlite3 ~/hinge-autoamation/artifacts/hinge.db "select run_id, start_time, state, stop_reason from runs order by start_time desc limit 1"
 ```
 
 The local dev host timer was disabled to avoid duplicate runs; only VM 101's
@@ -1791,9 +1827,12 @@ hinge_auto/
   data/campania_places.json  bundled Campania comuni/frazioni/neighbourhoods/cues
   openers.py   model opener prompt building and strict response validation
   ranker.py    strict JSON validation, OpenCode service client, photo attachments, opener writer
-  result_cache.py  content-addressed model result cache (ranking/opener) and cached ranker wrapper
-  audit_log.py best-effort per-run JSONL audit log writer and record builders
-  stats.py     live-run artifact scanner, cache, aggregates, redaction, opt-in safe run deletion
+  result_cache.py  content-addressed model result cache (ranking/opener) backed by SQLite
+  audit_log.py best-effort SQLite live-run audit writer and record builders
+  db.py        artifact database schema, migrations, pragmas, transactions, revision
+  storage.py   run/profile/cache row persistence and serialization helpers
+  importer.py  idempotent legacy JSONL/model-cache importer
+  stats.py     SQLite-backed live-run artifact scanner, aggregates, redaction, opt-in safe run deletion
   web/         FastAPI stats API and built SPA serving (optional `web` extra)
   progress.py  timestamped terminal progress log and action-counting driver wrapper
   debug_trace.py  optional --debug screenshots, annotated SVG, node snapshots, event log
@@ -1802,11 +1841,11 @@ hinge_auto/
   login_detect.py  pure Discover/login/limit/ANR screen classifier and stdin CLI
   ntfy.py      authenticated sanitized ntfy notifier and safe env-file loader
   relogin.py   guided interactive phone/SMS/email login state machine
-  cli.py       python3 -m hinge_auto [--dry-run|--inspect-profile] [--debug] [--max N] --config PATH
+  cli.py       python3 -m hinge_auto [--dry-run|--inspect-profile] [--debug] [--max N] --config PATH; migrate-artifacts subcommand
 docker/emulator/Dockerfile  Android SDK + emulator image definition
 docker/emulator/entrypoint.sh  headless emulator entrypoint
 docker/dashboard/Dockerfile    multi-stage stats dashboard image (Node + uv)
-docker/dashboard/compose.yaml  local dashboard service with read-only artifacts by default
+docker/dashboard/compose.yaml  local dashboard service with writable artifacts mount
 scripts/emulator_lib.sh         shared emulator container/device lifecycle helpers
 scripts/run_hinge_emulator.sh  start container, drive emulator, run hinge_auto, clean up
 scripts/login_hinge_emulator.sh  interactive Hinge login helper on the same AVD
