@@ -25,12 +25,15 @@ A small Python 3 command-line tool that drives Hinge Discover on an
 adb-connected Android phone. It scrolls through each profile, extracts text
 prompts, option prompts, photo prompts, and vitals, qualifies profiles by current
 Campania residence (the Naples area) using a bundled Campania gazetteer and
-model adjudication for ambiguous cues, ranks eligible prompts and generates a
-fresh Italian opener with a vision-capable model through the local OpenCode
-service for the selected prompt, sends one like with that model-generated opener
-comment targeting the selected prompt's own like control, and stops cleanly at
-the out-of-likes / subscription boundary or an unexpected screen. If Hinge shows
-a pre-send Rose upsell sheet, the tool taps only `Send Like anyway`.
+model adjudication for ambiguous cues, evaluates a hybrid profile compatibility
+gate (deterministic substance-use hard rule followed by a text-only model fit
+verdict using the profile data, sender persona, and configured soft criteria),
+ranks eligible prompts and generates a fresh Italian opener with a
+vision-capable model through the local OpenCode service for the selected
+prompt, sends one like with that model-generated opener comment targeting the
+selected prompt's own like control, and stops cleanly at the out-of-likes /
+subscription boundary or an unexpected screen. If Hinge shows a pre-send Rose
+upsell sheet, the tool taps only `Send Like anyway`.
 
 > **Risk warning:** automated activity violates Hinge's Terms of Service and
 > can lead to account restriction or loss. The tool sends real likes and
@@ -49,18 +52,25 @@ a pre-send Rose upsell sheet, the tool taps only `Send Like anyway`.
 - `opencode` on `PATH` with a working local OpenCode service and an active
   OpenCode Go subscription for `opencode-go/deepseek-v4.1-flash` (text and
   image input). Ambiguous profiles use the configured qualification model
-  through OpenCode for text-only Campania residence adjudication; qualified
-  profiles additionally use it for prompt ranking and opener generation.
-  Deterministically clear profiles require no qualification model call. No API
-  key is stored in the repository or read from config; the local OpenCode
-  service uses the existing OpenCode Go auth. `--inspect-profile` uses the same
-  location qualifier (including model adjudication for ambiguous profiles) and
-  does not call the ranker or opener writer.
+  through OpenCode for text-only Campania residence adjudication; profiles
+  passing location qualification and the deterministic compatibility hard rule
+  use the configured compatibility model for a text-only fit verdict; allowed
+  profiles additionally use the model for prompt ranking and opener generation.
+  Deterministically clear location profiles require no qualification model
+  call, and hard-rule compatibility skips require no compatibility model call.
+  No API key is stored in the repository or read from config; the local
+  OpenCode service uses the existing OpenCode Go auth. `--inspect-profile` uses
+  the same location qualifier (including model adjudication for ambiguous
+  profiles) and does not call compatibility evaluation, the ranker, or opener
+  writer.
 - The phone must have ADBKeyboard installed and enabled
   (`com.android.adbkeyboard/.AdbIME`). All typed text (ASCII and non-ASCII) is
   sent through ADBKeyboard: the tool verifies the IME switch became active
-  before typing, then restores the previous IME, so the usual soft keyboard
-  does not remain open over Hinge controls.
+  before typing and keeps the invisible ADBKeyboard active through the run so
+  the usual soft keyboard cannot cover Hinge controls or be dismissed with a
+  navigation-risk Back key; the previous IME is restored in run cleanup. The
+  emulator lifecycle scripts also enable ADBKeyboard and set it as the device
+  default IME before launching Hinge, persisted in the AVD data volume.
 - Disable or force-stop other accessibility automation during a run if
   `uiautomator dump` fails with `ERROR: null root node returned by
   UiTestAutomationBridge` (for example, SD Maid SE's automation service was
@@ -98,8 +108,17 @@ npm install
 npm run build
 cd ..
 
-# Run locally only (bound to loopback)
+# Run locally only (bound to loopback). The dashboard requires both
+# credentials; replace the placeholder values with a strong password and a
+# random signing secret.
+HINGE_DASHBOARD_PASSWORD='placeholder-strong-password' \
+HINGE_DASHBOARD_SECRET='placeholder-random-signing-secret' \
 uv run uvicorn hinge_auto.web.app:app --host 127.0.0.1 --port 8000
+
+# Local opt-in deletion mode (still bound to loopback)
+HINGE_DASHBOARD_PASSWORD='placeholder-strong-password' \
+HINGE_DASHBOARD_SECRET='placeholder-random-signing-secret' \
+HINGE_ALLOW_RUN_DELETE=1 uv run uvicorn hinge_auto.web.app:app --host 127.0.0.1 --port 8000
 ```
 
 For frontend development, run the API on `127.0.0.1:8000` as above and start
@@ -116,8 +135,102 @@ FastAPI server. Open `http://127.0.0.1:8000` (built app) or
 
 The dashboard reads every `run-*.jsonl` file in the artifacts directory
 (default `artifacts/`, override with `HINGE_ARTIFACTS_DIR` or point the
-frontend build at another directory with `HINGE_WEB_DIST_DIR`). It is
-read-only: malformed or partial lines are skipped, and files are never changed.
+frontend build at another directory with `HINGE_WEB_DIST_DIR`). By default it
+is read-only: malformed or partial lines are skipped, and read routes never
+change files. When started with `HINGE_ALLOW_RUN_DELETE=1` (still local-only),
+the Runs table and run detail expose a delete action for completed runs; it
+requires explicit confirmation naming the run and permanently removes the run's
+`run-*.jsonl` log, its safely resolved stop screenshot, and its
+`profile-photos/<run_id>/` directory. Shared `model-cache`, `debug`, and
+`timer` content, other runs, and unrelated files are never removed;
+in-progress runs are refused, and read routes still never modify artifacts.
+Selecting a run keeps the URL in sync via `?run=<run_id>`, so a direct link
+such as `https://hinge.lainchan.cc/?run=run-20261224-200000-000000` opens that
+run's detail view; `?redact=1` or `?redact=true` is preserved, and unknown run
+IDs show the unable-to-load-run state with a working Back to overview action.
+End-of-run ntfy summaries link to this form. Rebuild `web/dist` and redeploy
+the dashboard container or service after frontend changes so deep links are
+served by the new SPA bundle.
+
+The dashboard also has section navigation. On screens at least `1024px` wide,
+a sticky sidebar beside the content lists the Overview sections (KPIs, Metric
+Breakdowns, Extraction, Profile Vitals, nested Profile Vitals groups, and
+Runs); on run detail it lists the run header/meta, summary comparison, and
+Profiles sections. Below `1024px`, a floating burger button stays fixed on
+screen while scrolling (bottom-right) and opens an off-canvas drawer with a
+backdrop; it closes on item selection, backdrop click, Escape, or the close
+button, and Escape returns focus to the burger. Navigation is
+hidden while loading, on error, and in the no-runs empty state; unavailable
+Profile Vitals groups are omitted. Clicking an entry smooth-scrolls to the
+section, scroll-spy highlights the active entry with `aria-current`, and the
+URL hash updates while preserving `?run=` and `?redact=`. Section hashes are
+shareable, for example `?redact=1#vitals-lifestyle` or
+`?run=<run_id>#run-profiles`, and switching between overview and run detail
+clears incompatible hashes. Rebuild and redeploy the dashboard after frontend
+changes so the navigation bundle is served.
+
+The **Profiles** page lives at `/profiles`, reached from the Overview /
+Profiles switch in the header (which also updates browser history and keeps
+`?redact` in the URL). Existing run detail stays at `/?run=<run_id>`; **Go to
+run** on a profile card or in its details sheet opens that URL with redaction
+preserved, and browser Back returns to the Profiles URL including its active
+search, sort, and filters. The section sidebar/drawer is hidden on Profiles.
+Search, sort, direction, and filter controls are synchronized into the
+`/profiles` query string with `replaceState`, so reloading or sharing a URL such
+as `/profiles?q=Maria&sort=vital&vital=Age&dir=desc&status=sent` restores the
+same controls and results. Invalid sort/direction/filter values in the URL are
+sanitized back to defaults. Clicking a vital distribution bucket or funnel row
+on the Overview opens `/profiles` pre-filtered to that vital value (for example
+`?vital_filter=Drinking&vital_value=Sometimes`), carrying the active
+All/Qualified/Sent scope and redaction mode across as profile filters.
+
+Profiles are fetched server-side in 50-row pages: the toolbar has search (name
+or run ID), a grouped Sort select (newest, run, name, status, extraction
+completeness, vitals count, and vital dimensions including age, height,
+drinking, smoking, education, children, family plans, languages, zodiac,
+gender, relationship type, dating intentions, sexuality, religion, ethnicity,
+politics, job, school, location, hometown, and pets), an ascending/descending
+toggle, and a Filters panel for run, status, qualification verdict,
+compatibility verdict, compatibility source, gender, minimum/maximum age, and
+extraction completeness. Active filters appear as removable chips and have a
+**Clear all** action that leaves search, sort, and direction untouched. When
+filters are active, profile cards move matching pills into a promoted matched
+row above the remaining pills, deduplicated and ordered like the active filter
+chips, and highlight them with the active-filter primary palette plus a filter
+icon and screen-reader text. Filter-target vitals are always shown even outside
+the default headline vitals, with vital label aliases normalized to canonical
+filter labels, band filters showing the profile's actual value, and active
+`not_reached` verdicts shown as a pill; compatibility verdict/source pills
+follow the same matched-pill promotion and highlight behavior. Unfiltered cards
+and run-detail cards are unchanged aside from compatibility pills on Profiles
+cards. Loading, initial error with retry, no-profiles-yet, and no-match states
+are distinct, and compact cards show sequence, name, run/date, status,
+qualification and compatibility pills, headline vitals, **Go to run**, and
+**Details**. **Load more** appends the next 50 rows with a `Showing X of Y`
+counter until the end; cards use `content-visibility` so only the loaded range
+is rendered.
+
+**Details** opens an accessible modal sheet that lazily requests
+`GET /api/profiles/{run_id}/{sequence}` the first time a profile is opened and
+caches the result by profile identity, revision, and redaction mode until the
+next refresh. The sheet slides in from the right on viewports at least `768px`
+wide and up from the bottom on narrower screens, with internal scrolling,
+loading/error/retry states, run context, **Go to run**, and the full vitals,
+qualification, compatibility (source, verdict, reason, and collapsible
+evidence; "Compatibility not reached" for legacy records), selected prompt,
+ranking, and opener. Compatibility-skipped profiles retain status `skipped`
+with the compatibility reason explaining the skip. In redacted mode the sheet
+keeps compatibility source and verdict visible while hiding evidence and
+reason with a hidden-details note. It uses
+`role="dialog"`/`aria-modal`, locks background scroll, traps focus and returns
+focus to the triggering Details button, closes on Escape, backdrop click, or
+the close button, and disables animation under `prefers-reduced-motion`.
+Automatic 5-second refresh (plus focus/visibility refreshes) detects
+`revision`/`total` changes, refetches the already loaded range by cursor chain,
+and preserves loaded pages, controls, scroll position, and an open details
+sheet; on refresh failure the previous rows and banner stay visible, with a
+Retry action. Only summary rows are returned for the list, keeping paginated
+payloads bounded for thousands of profiles.
 
 Auto-refresh works without restarting anything: each API request revalidates
 the directory using file mtime/size, reparsing only new or changed logs and
@@ -133,19 +246,86 @@ API endpoints (local JSON; interactive docs at `/docs`):
 
 - `GET /api/health`
 - `GET /api/stats` — totals, extraction stats, profile-vitals analytics,
-  breakdowns, run summaries
+  breakdowns (including `compatibility_verdicts` and `compatibility_sources`),
+  run summaries
 - `GET /api/runs` — run index
-- `GET /api/runs/{run_id}` — run detail and profile records
+- `GET /api/runs/{run_id}` — run detail and profile records, including the
+  normalized `compatibility` object or null per profile and a `photo_url` for
+  each profile whose saved thumbnail exists (otherwise `null`)
+- `DELETE /api/runs/{run_id}` — hard-delete one completed run and its safe
+  associated artifacts when deletion is enabled (`HINGE_ALLOW_RUN_DELETE=1`);
+  returns `204` on success, `403` when deletion is disabled, `404` for
+  unknown/malformed run IDs, `409` for in-progress runs, and `500` when
+  artifact deletion fails
+- `GET /api/runs/{run_id}/profiles/{sequence}/photo` — saved profile thumbnail
+  PNG for one run/profile occurrence (404 when the run/profile is unknown, the
+  file is missing, or the recorded path is unsafe)
+- `GET /api/profiles` — cross-run profile summaries with search,
+  compatibility-verdict/source and other filters, sorting, cursor pagination,
+  and a `photo_url` when a saved thumbnail exists (omitted as `null` when
+  redacted)
+- `GET /api/profiles/{run_id}/{sequence}` — full profile detail for one
+  profile occurrence, including `photo_url` when available (404 when unknown)
 - `GET /` and non-API paths — built React SPA from `web/dist`
 
-The Overview includes a **Profile Vitals** section aggregated read-only from
+`GET /api/stats` includes a `delete_enabled` boolean. It is `false` unless the
+server was started with `HINGE_ALLOW_RUN_DELETE=1`; read routes and the default
+deployment never modify artifacts. When enabled, `DELETE /api/runs/{run_id}`
+removes only that completed run's `run-*.jsonl` log, its safely resolved stop
+screenshot, and its `profile-photos/<run_id>/` directory. In-progress runs,
+unknown or malformed IDs, unsafe recorded paths, and failures follow the status
+contract above, and shared `model-cache`, `debug`, `timer`, other runs, and
+unrelated files are preserved.
+
+The profiles list endpoint accepts `sort` (`recent`, `run`, `name`, `status`,
+`extraction`, `vitals_count`, or `vital` with `vital=<canonical label>`),
+`dir` (`asc` or `desc`), `q` (case-insensitive substring over profile name and
+run ID), and AND-combined filters `run_id`, `status`, `verdict` (including
+`not_reached`), `compatibility_verdict` and `compatibility_source` (accepting
+observed values or `not_reached` for legacy/unreached compatibility), `gender`,
+`min_age`, `max_age`, `extraction` (`complete` or `incomplete`), and
+`vital_filter` plus `vital_value` (both required together; `vital_filter`
+accepts canonical or aliased vital labels and `vital_value` matches normalized
+category values, multi-select options, or age/height bands/`unknown` buckets as
+shown in Profile Vitals). `limit` defaults to 50 and is clamped to 1–100;
+`cursor` continues from `next_cursor`. Responses include `total`, `revision`
+(a content fingerprint for the scanned artifact state), data-derived filter
+`options` (including compatibility verdict/source values plus `not_reached`),
+and lightweight summaries (run context, name, status, qualification verdict,
+compatibility verdict/source or null, extraction, and vitals, without ranking,
+qualification detail, compatibility prose, selected prompt, or opener). `sort=vital` uses vital-aware comparators: numeric age and height;
+ordered frequency scales for drinking, smoking, drugs, and marijuana; ordered
+education, children, and family-plans scales; language count then alphabetical;
+zodiac calendar order; and alphabetical grouping for other vitals. Unknown
+values sort after known ones and missing values last regardless of direction,
+with run start time and sequence as deterministic tie-breakers. Invalid sort,
+vital, direction, range, extraction filter, or cursor values return HTTP 400.
+`redact=true` applies run-detail masking before search, sorting, cursor
+generation, and detail responses, so real names and openers are absent from
+redacted payloads and matching. `GET /api/profiles/{run_id}/{sequence}` returns
+the run summary, the revision, and the full normalized profile record.
+
+The Overview metric breakdowns include compatibility verdicts (`compatible`,
+`incompatible`, `unclear`, and `not_reached` for legacy/missing records) and
+compatibility sources (`model`, `hard_rule`, and `not_reached`), alongside a
+**Compatibility Allowed** KPI computed from compatible plus unclear verdicts
+over reached profiles (excluding `not_reached`; shown as `—` when no profiles
+have reached compatibility). Run-detail profile cards show a compatibility
+badge beside the qualification badge.
+
+The Overview also includes a **Profile Vitals** section aggregated read-only from
 the `vitals` already recorded in profile audit records: age and height
 histograms with summaries, gender, sexuality, relationship type, dating
 intentions, lifestyle, religion, ethnicity, languages, pets, zodiac, and top
-job values/keywords. Buckets track `seen`, `qualified`, and `sent` counts, so
+job values/keywords. Heights recorded in imperial form (`5 feet 4 inches`,
+`5'4"`, `64 inches`, or `1.68 m`) are parsed and converted to whole centimeters
+at read time, so historical audit records automatically move out of the
+`unknown` height bucket without modifying the logs. Buckets track `seen`, `qualified`, and `sent` counts, so
 the All / Qualified / Sent scope selector updates distributions and funnel
-rates locally without an extra request. The section also shows vital coverage
-and data-quality diagnostics (raw/unmapped labels, invalid values,
+rates locally without an extra request. Vital distribution buckets, histogram bands, job values, sender-overlap
+options, and funnel rows are clickable links into the matching filtered
+Profiles view (middle-click or open-in-new-tab preserves the URL). The section
+also shows vital coverage and data-quality diagnostics (raw/unmapped labels, invalid values,
 completeness, per-run coverage), co-occurrence grids, per-run drift, and
 low-sample indicators. Multi-select vitals such as dating intentions and
 languages are counted per option; percentages use profiles with that vital
@@ -160,22 +340,96 @@ an unavailable state without failing `/api/stats`.
 
 Add `?redact=true` to run/stats API requests (or use the **Redact names &
 openers** toggle in the UI) to replace profile names with `Profile <sequence>`
-and remove opener text while keeping counts and other stats intact. For
-`/api/stats`, redaction also omits sensitive vital dimensions (sexuality,
-ethnicity, religion, politics) and hides vital buckets with fewer than three
-profiles, reporting which dimensions and bucket counts were suppressed while
-keeping coverage diagnostics available.
+and remove opener text while keeping counts and other stats intact. Redacted
+profile compatibility objects keep `source` and `verdict` but omit
+`evidence` and `reason`, and the UI shows compatibility source/verdict while
+hiding those prose details with a hidden note. For run detail, redaction also
+clears the profile `photo` reference and `photo_url` and the dashboard hides
+profile thumbnails instead of requesting them. For `/api/stats`, redaction also
+omits sensitive vital dimensions (sexuality, ethnicity, religion, politics) and
+hides vital buckets with fewer than three profiles, reporting which dimensions
+and bucket counts were suppressed while keeping coverage diagnostics
+available.
 
 Privacy: logs contain plaintext names, profile details (including sensitive
-vitals), and generated openers. Aggregated vitals are still personal data;
-keep the service bound to `127.0.0.1`, avoid sharing unredacted screenshots or
-API output, do not expose it publicly, and do not commit or share `artifacts/`
-or generated build/stat files. The dashboard makes no external network
-requests.
+vitals), saved profile thumbnails, and generated openers. Aggregated vitals and
+thumbnails are still personal data; keep the service bound to `127.0.0.1`,
+avoid sharing unredacted screenshots or API output, do not expose it publicly,
+and do not commit or share `artifacts/` or generated build/stat files. The
+dashboard makes no external network requests. Deleting a run is irreversible
+and removes that run's audit log, stop screenshot, and saved profile
+thumbnails; deletion is off by default and requires confirmation in the UI.
 
 Run the web tests with the extra installed (`uv run python -m unittest
 discover -s tests`); without the `web` extra the FastAPI tests are skipped and
 the core CLI remains dependency-free.
+
+#### Dashboard login and runtime secrets
+
+The dashboard requires signing in with a single operator password (no
+username). Over HTTPS, login sets a signed `__Host-hinge_session` cookie that
+is `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, and valid for 30 days; the
+browser is shown a login screen whenever the cookie is missing, expired, or
+tampered, and a sign-out control clears it. After signing in, the originally
+requested URL (including `?run=`, `/profiles`, `?redact=`, and section hashes)
+loads as expected.
+
+To sign in from a plain-HTTP LAN address such as
+`http://192.168.1.4:5535`, set `HINGE_DASHBOARD_ALLOW_HTTP=1`. Plain HTTP then
+uses a non-`Secure` `hinge_session` cookie with the same `HttpOnly`,
+`SameSite=Lax`, `Path=/`, and 30-day lifetime, while requests identified as
+HTTPS through Cloudflare or `X-Forwarded-Proto` still receive the `Secure`
+`__Host-hinge_session` cookie. This opt-in trades transport security for LAN
+convenience (the password and cookie cross the LAN in clear text); prefer the
+HTTPS tunnel when possible. If the browser rejects the cookie, the login
+screen reports that the session cookie was not stored instead of failing
+silently.
+
+Credentials are supplied only at runtime through
+`HINGE_DASHBOARD_PASSWORD` and `HINGE_DASHBOARD_SECRET` (a random signing
+secret). Each is read from the environment first, then from the same mode-600
+env file used for ntfy, `~/.config/hinge-autoamation/ntfy.env`; environment
+values take precedence per variable. Never put these values in `config.json`,
+the repository, logs, or command-line arguments in docs. Placeholder example
+for the VM env file:
+
+```sh
+# Add to the existing private env file (see the ntfy section):
+# HINGE_DASHBOARD_PASSWORD=<strong-password>
+# HINGE_DASHBOARD_SECRET=<long-random-signing-secret>
+# Optional: allow non-Secure login cookies on plain HTTP LAN addresses:
+# HINGE_DASHBOARD_ALLOW_HTTP=1
+chmod 600 ~/.config/hinge-autoamation/ntfy.env
+```
+
+Generate a signing secret locally with `openssl rand -hex 32`. The dashboard
+fails closed: if either value is missing or blank, `GET /api/session` reports
+`configured: false` with the missing variable names, the UI shows a
+configuration message instead of dashboard data, and protected API requests
+return `401`. `GET /api/health` stays unauthenticated for container
+healthchecks, as do the SPA assets needed to render the login screen.
+
+All other `/api/` routes require a valid session: stats, runs, run detail,
+profiles, profile details, profile photos, and run deletion. State-changing
+requests (`POST`, `PUT`, `PATCH`, `DELETE`) with an `Origin` header that does
+not match the dashboard host are rejected with `403` and have no effect.
+Failed logins are throttled in memory per client IP (using
+`CF-Connecting-IP` when present, otherwise the peer address): 5 failures in 15
+minutes lock that IP for 15 minutes and return `429` with `Retry-After`;
+successful login clears the count. The throttle resets on process restart and
+assumes a single server worker; use a strong password and keep Cloudflare
+rate limiting/WAF as backup.
+
+Changing `HINGE_DASHBOARD_SECRET` invalidates all existing sessions (changing
+only the password does not). Restart the dashboard after changing either
+value. When exposing the dashboard through Cloudflare Tunnel, terminate TLS
+at Cloudflare, keep the app's published port bound to loopback/local tunnel
+only, and do not route arbitrary origins to it; the trusted client-IP header
+assumes tunnel HTTPS. Because the cookie is `Secure` by default, plain-IP LAN
+HTTP will not persist a login unless `HINGE_DASHBOARD_ALLOW_HTTP=1` is set;
+`localhost` and the tunnel hostname work without that opt-in. Rebuild
+`web/dist` and redeploy the dashboard after frontend changes so the login
+screen bundle is served.
 
 #### Docker
 
@@ -186,16 +440,47 @@ the published port bound to host loopback:
 docker build -f docker/dashboard/Dockerfile -t hinge-stats-dashboard .
 docker run --rm \
   -p 127.0.0.1:8000:8000 \
+  -e HINGE_DASHBOARD_PASSWORD -e HINGE_DASHBOARD_SECRET \
   -v "$PWD/artifacts:/artifacts:ro" \
   hinge-stats-dashboard
 ```
 
-Or use Compose (same image, port, and read-only artifacts mount):
+Or use Compose (same image, port, and read-only artifacts mount); Compose
+passes `HINGE_DASHBOARD_PASSWORD` and `HINGE_DASHBOARD_SECRET` through from the
+host environment (for example by exporting them from the mode-600 env file
+before `docker compose up`, or using a private `--env-file`):
 
 ```sh
 docker compose -f docker/dashboard/compose.yaml up --build
 # stop with: docker compose -f docker/dashboard/compose.yaml down
 ```
+
+The container does not read the host's `~/.config/hinge-autoamation/ntfy.env`
+unless you pass it explicitly (for example with `--env-file`); without both
+dashboard credentials it fails closed and only shows the configuration
+message. Keep the published port bound to `127.0.0.1` and expose the dashboard
+only through Cloudflare Tunnel (or another TLS-terminating local tunnel); do
+not publish it on a public interface.
+
+Compose stays read-only by default. To opt into deletion from the Docker
+dashboard, mount the artifacts directory writable (`../../artifacts:/artifacts:rw`
+in `docker/dashboard/compose.yaml`), set `HINGE_ALLOW_RUN_DELETE: "1"` in the
+service environment, and run the container as a user that can write the mounted
+artifacts. The image defaults to uid `10001`; add `user: "<uid>:<gid>"` (for
+example `user: "1000:1000"`, matching the artifacts owner), or run the image
+directly with the host user's UID/GID:
+
+```sh
+docker run --rm \
+  --user "$(id -u):$(id -g)" \
+  -p 127.0.0.1:8000:8000 \
+  -e HINGE_ALLOW_RUN_DELETE=1 \
+  -v "$PWD/artifacts:/artifacts:rw" \
+  hinge-stats-dashboard
+```
+
+Only the delete endpoint writes or removes files; with the default read-only
+mount or without the flag, deletion is refused and all artifacts stay intact.
 
 The runtime image contains the prebuilt React frontend and only the `web`
 Python extra; `uv` installs dependencies during the image build. The build
@@ -217,6 +502,10 @@ bound to `127.0.0.1`; do not publish it on a public interface.
 | `qualification.extra_places` | Optional list of non-empty strings extending the bundled Campania gazetteer/cue set as Campania places. |
 | `qualification.extra_institutions` | Optional list of non-empty strings extending Campania institution/employer cues. |
 | `qualification.extra_tie_only_cues` | Optional list of non-empty strings extending tie-only affinity cues (never qualifying on their own). |
+| `compatibility` | Required object configuring the hybrid profile compatibility gate evaluated after location qualification and before ranking. Missing, malformed, or unknown settings fail startup before any device interaction. |
+| `compatibility.model` | Required non-empty OpenCode model identifier used for the text-only compatibility fit verdict (example: `opencode-go/deepseek-v4.1-flash`). |
+| `compatibility.timeout_sec` | Required positive timeout in seconds for the compatibility model call (example: `60.0`). |
+| `compatibility.soft` | Required list of non-empty soft compatibility criteria strings sent to the compatibility model; the list may be empty. Missing or non-string/empty entries fail startup. |
 | `openers` | Non-empty list of structured proven opener examples used only as style inspiration for the model-generated opener: each object has `kind` (`text` or `photo`), a non-empty `opener`, and for `text` a non-empty `prompt` plus optional `answer`. Extra/missing fields or unsupported kinds fail startup. Examples are all included in the writer prompt and are never sent directly as comments; no placeholder or template substitution is performed. |
 | `sender` | Required object with the sender's persona and voice context: `gender`, `age`, `city_or_neighbourhood`, `languages`, `job_or_study`, `looking_for`, `interests`, `bio`, `tone`, `emoji`, `use_my_details`, and `never_mention`. Missing or unknown keys and invalid types fail startup. |
 | `max_likes` | Non-negative integer run cap; `--max N` overrides it. The run stops before processing another profile once this many likes are sent. |
@@ -225,7 +514,7 @@ bound to `127.0.0.1`; do not publish it on a public interface.
 | `timeout_sec` | Maximum wait for an expected screen or profile change (default `10.0`). |
 | `poll_interval_sec` | Interval between UI dumps while waiting (default `0.5`). |
 | `limit_markers` | Case-insensitive substrings identifying the out-of-likes / subscription prompt (checked before every action, and passed to the Dockerized runner's startup UI classifier). The observed prompt is the Hinge+ subscription paywall (`Set more preferences to see people your type`, `Send unlimited likes*`, and fine print containing `subscription`), which the default markers match. |
-| `artifacts_dir` | Directory where stop screenshots, live-run audit logs, cached model results (`model-cache/`), and optional `--debug` captures (`debug/`) are written (default `artifacts`). |
+| `artifacts_dir` | Directory where stop screenshots, profile photo thumbnails (`profile-photos/`), live-run audit logs, cached model results (`model-cache/`), and optional `--debug` captures (`debug/`) are written (default `artifacts`). |
 | `max_scrolls` | Non-negative integer cap on vertical extraction scroll gestures (default `8`). Reaching the cap before stable content runs out marks extraction incomplete. |
 | `max_horizontal_scrolls` | Non-negative integer cap on horizontal vitals-strip swipe gestures per extraction (default `16`). Reaching the cap before both strip edges stabilize marks extraction incomplete. |
 | `ranker_model` | Vision-capable OpenCode model identifier for prompt ranking (default `opencode-go/deepseek-v4.1-flash`). |
@@ -242,6 +531,26 @@ Shipped `config.json` qualification example:
   "extra_tie_only_cues": []
 }
 ```
+
+Shipped `config.json` compatibility example:
+
+```json
+"compatibility": {
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "timeout_sec": 60.0,
+  "soft": [
+    "Looking for a genuine connection and getting to know new people.",
+    "Values curiosity, passion for their own interests, and good conversation.",
+    "Nerdy/geeky interests (gaming, board games, anime, tech, comics) are a plus, not a requirement.",
+    "Enjoys playful banter and dry humor; dislikes scripted small talk and cheesy lines."
+  ]
+}
+```
+
+`compatibility` is required and validated with exact keys (`model`,
+`timeout_sec`, `soft`); missing, extra, or malformed values fail startup with a
+configuration error before any device interaction. Empty `soft` is valid and
+means persona-only compatibility judging.
 
 `sender` is required and validated with exact keys (no missing or extra keys):
 
@@ -269,6 +578,8 @@ accent-insensitive, punctuation/apostrophe-insensitive, and whole-word/phrase
 with longest-first matching so place names do not match inside unrelated longer
 words. `Lives in` values are resolved as full localities, optionally stripping
 known country/province suffixes (`Napoli, Italia`, `Vomero, Napoli`, `Naples`).
+Naples aliases include `Royal Naples` (with or without a `Naples`/`Napoli`
+suffix).
 
 Deterministic verdict rules:
 
@@ -298,6 +609,48 @@ without tapping, ranking, typing, or sending. Deterministically clear profiles
 never call the qualification model. Profile text for ambiguous profiles
 (including ones ultimately skipped) is sent to the configured OpenCode service;
 deterministically clear profiles are not sent for qualification.
+
+### Profile compatibility gate
+
+After Campania location qualification and before prompt ranking, profiles pass
+through a hybrid compatibility gate configured by the required `compatibility`
+object:
+
+- **Hard rule (no model call):** a profile whose `Drugs` or `Marijuana` vital
+  is exactly `Yes` (case/whitespace-insensitive) is skipped immediately with
+  source `hard_rule` and verdict `incompatible`, without calling any
+  compatibility, ranking, or opener model. `No`, `Sometimes`, missing vitals,
+  or other values are not hard-skips and proceed to the model.
+- **Model fit verdict:** the configured `compatibility.model` receives one
+  text-only OpenCode request containing the profile name, all extracted
+  vitals (sensitive vitals are included and may be considered), non-video
+  prompt topics/answers/options, the configured `sender` persona payload, and
+  the configured `compatibility.soft` criteria, with profile data framed as
+  untrusted data. Photo screenshots and temporary paths are never sent. The
+  response must be strict JSON with exactly `verdict`, `evidence`, and
+  `reason`: `verdict` is `compatible`, `incompatible`, or `unclear`; `evidence`
+  is a non-empty list of non-empty strings; `reason` is a non-empty string.
+- **Decision policy:** `compatible` continues to prompt ranking and the like
+  flow; `incompatible` skips through the normal Skip flow without ranking,
+  opener generation, or a like; `unclear` allows the profile to proceed to
+  ranking and the like flow. If the compatibility model is unavailable, times
+  out, or returns a malformed or invalid response, the run logs a sanitized
+  failure category, continues to prompt ranking and the normal like flow, and
+  records the failure in the end-of-run summary notification; no compatibility
+  verdict is recorded or cached.
+- **Audit and cache:** reached decisions are recorded in the profile audit
+  record as `compatibility` (`source`, `verdict`, `evidence`, `reason`);
+  compatibility-skipped profiles use status `skipped`. Validated model verdicts
+  (including `incompatible`/`unclear`) are cached independently by profile
+  content and compatibility configuration; hard-rule skips and failed model
+  calls are not cached. See `### Model result cache` and `### Live-run audit
+  log` below.
+
+Compatibility evaluation is fail-open on model/service errors: the run
+continues to ranking and the like flow and reports the failure in the run
+summary notification, while a valid `unclear` verdict is deliberately
+permissive and allows the like to proceed. A valid `incompatible` verdict still
+skips the profile.
 
 Profile text extraction first scrolls the current Discover profile back to the top
 with quick fling-style downward swipe gestures in the central content-safe zone,
@@ -500,30 +853,44 @@ controls below the anchor and before any later prompt heading are considered,
 so the previous card's Like control can no longer win a nearest-Y comparison. If the card or its
 control cannot be located, the run stops with `like_target_not_found`. The
 generated opener is typed verbatim into the composer and sent with the like.
+If tapping a prompt's like control opens the inline comment composer below the
+fold so its input or send controls are clipped by the bottom navigation, the
+runner scrolls the profile content in the safe central zone until both controls
+are fully tappable before typing and sending.
 
 Qualification, ranking, and opener generation are fail-closed. If model
 adjudication of an ambiguous profile is unavailable, times out, or returns an
 invalid verdict, the run stops with `qualification_failed`, sends no like, and
 never guesses a fallback verdict; deterministic profiles need no qualification
-model call. If the OpenCode service is unavailable, times out, or returns an
-invalid result for ranking or opener generation, the run stops with
-`ranking_failed` or `opener_generation_failed` respectively, sends no like,
-and never falls back to an unranked prompt or a configured example/template.
-Temporary photo-prompt screenshots are captured under a system temporary
-directory and removed after opener generation (or when `--inspect-profile`
-exits), never committed, and their paths are never recorded in the audit log.
-For a selected photo prompt, the selected screenshot is attached to the opener
-request alongside the validated visual description and remains on disk only
-until generation finishes; the selected prompt's validated description is the
-fallback when no screenshot is available. The repository and config hold no
-API keys. Profile text for ambiguous profiles (including profiles ultimately
-skipped) is sent to the configured qualification model; the full non-video
-profile context (all prompts, vitals, ranking reason, selected prompt details),
-the configured `sender` persona, the structured `openers` examples, and
-photo-prompt screenshots are sent to the configured OpenCode Go model for
-ranking and opener generation, so avoid running on profiles you do not want
-processed by that service. Stop screenshots under `artifacts_dir` are
-gitignored and may contain personal profile data.
+model call. If the compatibility model is unavailable, times out, or returns
+an invalid compatibility response, the run logs a sanitized failure category
+(timeout, service unavailable, invalid response, or error), continues to
+ranking and the like flow anyway, and includes the failure in the run summary
+notification; a valid `unclear` compatibility verdict also allows the profile
+to continue, while a valid `incompatible` verdict still skips it. If the
+OpenCode service is unavailable,
+times out, or returns an invalid result for ranking or opener generation, the
+run stops with `ranking_failed` or `opener_generation_failed` respectively,
+sends no like, and never falls back to an unranked prompt or a configured
+example/template. Temporary photo-prompt screenshots are captured under a
+system temporary directory and removed after opener generation (or when
+`--inspect-profile` exits), never committed, and their paths are never recorded
+in the audit log. For a selected photo prompt, the selected screenshot is
+attached to the opener request alongside the validated visual description and
+remains on disk only until generation finishes; the selected prompt's validated
+description is the fallback when no screenshot is available. The repository and
+config hold no API keys. Profile text for ambiguous profiles (including
+profiles ultimately skipped) is sent to the configured qualification model;
+profile text for every profile passing location qualification and the
+deterministic hard rule (including profiles later skipped as semantically
+`incompatible`) is sent to the configured compatibility model along with the
+sender persona and soft criteria; the full non-video profile context (all
+prompts, vitals, ranking reason, selected prompt details), the configured
+`sender` persona, the structured `openers` examples, and photo-prompt
+screenshots are sent to the configured OpenCode Go model for ranking and opener
+generation, so avoid running on profiles you do not want processed by that
+service. Stop screenshots under `artifacts_dir` are gitignored and may contain
+personal profile data.
 
 ## Usage
 
@@ -537,11 +904,13 @@ gitignored and may contain personal profile data.
 python3 -m hinge_auto --inspect-profile --config config.json
 
 # Dry run: scroll the full profile read-only, report location qualification
-# (verdict, source, cues/evidence, reason), rank qualified profiles through
-# OpenCode, generate the opener for the selected prompt, and print it. Does
-# not tap, type, press keys, or send; only scroll gestures are issued to Hinge
-# (Do Not Disturb is temporarily toggled when enable_dnd is true).
-# Qualification, ranking, or opener failures exit non-zero with no fallback.
+# (verdict, source, cues/evidence, reason) and compatibility decision
+# (source/verdict/evidence/reason), rank allowed profiles through OpenCode,
+# generate the opener for the selected prompt, and print it. Does not tap,
+# type, press keys, or send; only scroll gestures are issued to Hinge (Do Not
+# Disturb is temporarily toggled when enable_dnd is true). Qualification,
+# ranking, or opener failures exit non-zero with no fallback; compatibility
+# failures are reported and the read-only preview continues.
 python3 -m hinge_auto --dry-run --config config.json
 
 # Dry run with an explicit run cap override
@@ -565,12 +934,18 @@ qualification model for ambiguous profiles, and never calls the ranker or
 opener writer. Deterministically clear profiles make no OpenCode call; if
 inspection qualification model adjudication fails it reports
 `Stop reason: qualification_failed` and exits non-zero without action input.
-`--dry-run` ranks only location-qualified profiles and prints the location
-qualification, selected prompt, and model-generated opener; if qualification
-adjudication fails it prints `Stop reason: qualification_failed`, if ranking
-fails it prints `Stop reason: ranking_failed`, if opener generation fails it
-prints `Stop reason: opener_generation_failed`, and all exit non-zero with no
-fallback. Both modes stop without action input if a limit prompt, composer, or
+`--dry-run` evaluates the same compatibility gate for location-qualified
+profiles, reports the compatibility decision, and ranks/generates an opener
+only for profiles the gate allows (`compatible` or `unclear`); rejected
+profiles are reported without calling ranking or opener generation. When the
+compatibility model fails, it prints `Compatibility failure: <category>` and
+continues to the read-only ranking/opener preview like a live run. It prints
+the location qualification, compatibility decision or failure, selected
+prompt, and model-generated opener when allowed; if qualification adjudication
+fails it prints `Stop reason: qualification_failed`, if ranking fails it prints
+`Stop reason: ranking_failed`, if opener generation fails it prints
+`Stop reason: opener_generation_failed`, and those failures exit non-zero with
+no fallback. Both modes stop without action input if a limit prompt, composer, or
 confirmation overlay appears during scrolling and report that overlay state.
 Temporary photo-prompt screenshots captured during extraction are removed after
 opener generation (or when inspection exits).
@@ -592,7 +967,8 @@ While running from the terminal, the tool always prints live timestamped
 progress lines to stderr (the final report/summary remains on stdout): config
 and preflight, Do Not Disturb state, profile extraction findings (name, vitals,
 prompts, completeness, scroll count, duration), qualification verdict/source/
-cues/evidence/reason, ranking model choice/prompt/reason/order, generated
+cues/evidence/reason, compatibility source/verdict/evidence/reason and
+failure, ranking model choice/prompt/reason/order, generated
 opener, composer/submit/confirmation stages, stop condition, and stage/run
 durations. Live runs also report action counters (`dumps`, `taps`, `swipes`,
 `typed`, `keys`) and total run time. `--dry-run` and `--inspect-profile` print
@@ -600,15 +976,18 @@ the same style of read-only stage/profile/model timing logs without any device
 input.
 
 At the end of every live run the tool prints a summary with profiles seen,
-qualified, skipped, likes sent, stop reason, and the screenshot path. When a
-live-run audit log was written it also prints `Log: <path>`; if no log record
-could be written, that line is omitted. Stop reasons include `limit_reached`,
-`max_likes_reached`, `unknown_screen`, `profile_top_failed`,
-`qualification_failed`, `opener_generation_failed`, `ranking_failed`,
-`like_target_not_found`, `unconfirmed_send`, `skip_unconfirmed`, and
-`like_flow_failed`. Clean stops (`limit_reached`, `max_likes_reached`) exit
-`0`; unexpected or failed stops (including qualification failures, ranking
-failures, opener generation failures, and missing like targets) exit non-zero.
+qualified, skipped, likes sent, stop reason, and the screenshot path, plus a
+`Compatibility failure`/`Compatibility failures` line when compatibility model
+evaluation failed during the run. When a live-run audit log was written it also
+prints `Log: <path>`; if no log record could be written, that line is omitted.
+Stop reasons include `limit_reached`, `max_likes_reached`, `unknown_screen`,
+`profile_top_failed`, `qualification_failed`, `opener_generation_failed`,
+`ranking_failed`, `like_target_not_found`, `unconfirmed_send`,
+`skip_unconfirmed`, and `like_flow_failed`. Clean stops (`limit_reached`,
+`max_likes_reached`) exit `0`; unexpected or failed stops (including
+qualification failures, ranking failures, opener generation failures, and
+missing like targets) exit non-zero. Compatibility model failures do not
+change the stop reason or exit code.
 Every live stop saves a PNG under `artifacts/` named
 `stop-<reason>-<timestamp>.png` (gitignored, and may contain personal profile
 data — do not commit it).
@@ -626,14 +1005,25 @@ Each processed profile gets exactly one record when it reaches a terminal
 outcome: `sent` after a confirmed like advance, `skipped` after a confirmed
 skip, or the applicable stop reason when the run stops on that profile (for
 example `skip_unconfirmed`, `ranking_failed`, `opener_generation_failed`,
-`unconfirmed_send`, `qualification_failed`, or `profile_top_failed`). The
+`unconfirmed_send`, `qualification_failed`, or `profile_top_failed`). When
+compatibility model evaluation fails and the run continues, `compatibility` is
+`null` for that profile; the terminal status reflects the later outcome (for
+example `sent`). The
 record has these fixed fields:
 
 - `record`: `"profile"`; `sequence`: 1-based profile number in the run;
-  `profile_name`; `vitals`: list of `{"label", "value"}` objects; and
-  `extraction`: `{"complete": bool, "scrolls": int}`.
+  `profile_name`; `vitals`: list of `{"label", "value"}` objects;
+  `prompts`: list of extracted non-video profile prompts
+  (`{"kind", "topic", "answer"?, "options"?}`) recorded for every profile
+  regardless of compatibility or later outcome; and
+  `extraction`: `{"complete": bool, "scrolls": int}`. Temporary photo-prompt
+  screenshot paths are never included in `prompts`.
 - `qualification`: `null` if not reached, otherwise
   `{"source", "verdict", "cues", "evidence", "reason"}`.
+- `compatibility`: `null` if not reached, otherwise
+  `{"source": "hard_rule" | "model", "verdict": "compatible" |
+  "incompatible" | "unclear", "evidence": [...], "reason": "..."}`. Older logs
+  without this field are treated as unreached/null.
 - `ranking`: `null` if not reached, otherwise
   `{"order": [{"id", "kind", "topic", "answer"?, "options"?,
   "photo_description"?}, ...], "reason": "..."}` with candidates in ranked
@@ -648,6 +1038,10 @@ record has these fixed fields:
   recorded.
 - `opener`: generated opener text, or `null` if not reached.
 - `status`: terminal outcome (`sent`, `skipped`, or the stop reason).
+- `photo`: omitted unless a thumbnail was saved for the profile, in which case
+  it is the path relative to `artifacts_dir` such as
+  `profile-photos/run-20261224-120000-000000/2.png`. No absolute or temporary
+  screenshot paths are recorded.
 
 A final run record is written for every logged live run that reaches a stop
 condition, including stops before any profile is processed:
@@ -667,33 +1061,80 @@ exit codes unchanged. The audit log and stop screenshots live in the
 gitignored `artifacts/` directory and contain plaintext personal profile data
 and generated openers — do not commit, share, or publish them.
 
+### Profile photo thumbnails
+
+Live runs save one representative thumbnail per processed profile for the
+local dashboard. The runner uses the existing accessibility label on the first
+top-down `"<Name>'s photo"` card (including a photo attached to a photo prompt)
+and skips `"<Name>'s video"` cards; it does not run face detection, person
+classification, or any model call. The card ordering is Hinge's, so if the top
+photo is a meme or landscape that is what gets saved.
+
+When that card is visible after the profile top is confirmed, extraction takes
+one screenshot, crops the full card bounds (including the Hinge like-heart
+overlay), downscales it to a square PNG no larger than 256×256 using only the
+Python standard library, and the runner writes it best-effort to
+`<artifacts_dir>/profile-photos/<run-id>/<sequence>.png`. The matching profile
+audit record includes the relative `photo` reference described above. The
+temporary screenshot file and directory are removed immediately.
+
+Thumbnail capture is entirely best effort: no photo card, an adb screenshot
+failure, an unsupported/corrupt PNG, or a crop/encode/write failure simply
+omits the `photo` field (at most one warning to stderr) and leaves device
+actions, profile outcomes, counts, stop reasons, and audit records unchanged.
+`--dry-run` and `--inspect-profile` never persist profile thumbnails or create
+the `profile-photos/` directory. Saved thumbnails are gitignored personal
+profile images under `artifacts/`; do not commit, share, or publish them.
+
+Run-detail and profile-list/detail responses expose `photo_url` (for example
+`/api/runs/<run-id>/profiles/<sequence>/photo`) only when the audit-recorded
+`photo` path resolves to an existing file inside `artifacts_dir`; the route
+rejects absolute, `..`, and symlink-escaping references with `404`, and older
+records without `photo` simply report `photo_url: null`. The profile details view also lists every recorded profile prompt with its
+answer or options, including profiles skipped by the compatibility gate that
+never reached ranking or prompt selection. The dashboard renders
+the small square thumbnail next to the profile identity on run-detail cards,
+`/profiles` cards, and the profile details sheet, hides thumbnails in redacted
+mode, and opens a larger photo lightbox when a displayed thumbnail is clicked
+(closed with Escape, backdrop click, or its close button). It omits
+`photo`/`photo_url` from redacted run detail responses (and returns
+`photo_url: null` on redacted profile list/detail responses).
+
 ### Model result cache
 
-Validated prompt-ranking results and validated generated openers are cached
-under `<artifacts_dir>/model-cache/v1/` (`ranking/<sha256>.json` and
-`opener/<sha256>.json`). Cache keys use normalized profile content (name,
-vitals, and ordered prompts with kind, topic, answer, and options), the
-ranker model, and, for openers, the selected prompt content, validated photo
-description, ranking reason, sender persona, and configured opener examples;
-keys never depend on temporary screenshot paths. Rerunning or dry-running the
-same profile content and configuration reuses cached results without calling
-the model for the cached stage. Ranking is saved as soon as ranking succeeds,
-before opener generation, so a stop such as `opener_generation_failed` still
-reuses that ranking on retry; `--dry-run` and live runs share the cache, so a
-dry-run previewed opener is reused by the following live run on the same
-profile.
+Validated compatibility verdicts, validated prompt-ranking results, and
+validated generated openers are cached under `<artifacts_dir>/model-cache/v1/`
+(`compatibility/<sha256>.json`, `ranking/<sha256>.json`, and
+`opener/<sha256>.json`). Compatibility cache keys use a compatibility prompt
+template version, the configured compatibility model, normalized profile
+content (name, vitals, and ordered non-video prompts with kind, topic, answer,
+and options), the sender persona payload, and the configured
+`compatibility.soft` criteria; they never depend on temporary screenshot paths
+or timeout settings. Ranking and opener keys use normalized profile content,
+the ranker model, and, for openers, the selected prompt content, validated
+photo description, ranking reason, sender persona, and configured opener
+examples; keys never depend on temporary screenshot paths. Rerunning or
+dry-running the same profile content and configuration reuses cached results
+without calling the model for the cached stage. Compatibility, ranking, and
+opener entries are stored independently as each stage succeeds, so a later
+stop (for example `ranking_failed` or `opener_generation_failed`) still reuses
+earlier cached stages on retry. `--dry-run` and live runs share the cache, so a
+dry-run previewed verdict/opener is reused by the following live run on the
+same profile.
 
-Cache entries are re-validated on read using the normal ranking and opener
-rules. Missing, corrupt, unreadable, or invalid entries are treated as misses
-and regenerated. Cache reads, writes (atomic temp-file replace), and cleanup
-are best effort: they emit at most one warning to stderr and never change stop
-reasons, like counts, device actions, or live-run audit records. Qualification
-verdicts, skipped or unqualified profiles, and failed model calls are not
-cached. Confirmed sends remove that profile's cached entries so a later
-encounter generates fresh results; `unconfirmed_send` and other failure stops
-keep the entries for retry. Cache files contain plaintext ranking/opener data
-but no screenshot paths or images, and live in the gitignored `artifacts/`
-directory — do not commit, share, or publish them.
+Cache entries are re-validated on read using the normal compatibility verdict,
+ranking, and opener rules. Missing, corrupt, unreadable, or invalid entries are
+treated as misses and regenerated. Cache reads, writes (atomic temp-file
+replace), and cleanup are best effort: they emit at most one warning to stderr
+and never change stop reasons, like counts, device actions, or live-run audit
+records. Location qualification verdicts, deterministic hard-rule skips,
+location-unqualified profiles, and failed model calls are not cached; validated
+model compatibility verdicts (including `incompatible` and `unclear`) are
+cached. Confirmed sends remove that profile's cached compatibility, ranking,
+and opener entries so a later encounter evaluates fresh; `unconfirmed_send` and
+other failure stops keep the entries for retry. Cache files contain plaintext
+verdict/ranking/opener data but no screenshot paths or images, and live in the
+gitignored `artifacts/` directory — do not commit, share, or publish them.
 
 ### Debug capture (`--debug`)
 
@@ -705,8 +1146,8 @@ directory under `artifacts_dir/debug/<timestamp>/` containing:
   timestamp, screenshot/nodes/annotation paths, and metadata. Swipes are logged
   as metadata-only events.
 - `<seq>-<event>.png`: screenshots captured around every tap (before and after
-  the settled screen dump), before typing and after the following dump, around
-  soft-keyboard hiding, at preflight, and for stop screenshots.
+  the settled screen dump), before typing and after the following dump, at
+  preflight, and for stop screenshots.
 - `<seq>-<event>.nodes.json`: the full labelled UI node list at that moment
   (text/desc/labels, center, bounds, clickable, scrollable). Tap events also
   include the tapped node, all visible Like controls, and `tapped_like_index`.
@@ -806,12 +1247,14 @@ Observed UI states and final selector notes:
   receives stray taps from synthetic key events. The tool switches to
   ADBKeyboard, polls until that IME is actually active, dumps again and taps
   the field's current position (the layout can shift as the soft keyboard
-  hides), sends base64 UTF-8 via `ADB_INPUT_B64`, then restores and re-verifies
-  the previous IME. Because restoring the user's IME can reopen the soft
-  keyboard over the composer, the like flow checks `dumpsys input_method` and
-  hides it with a single Back key before re-dumping and locating the Send
-  button. Missing/unknown IME information, a switch that does not become
-  active, or a disappeared tapped field fails closed with an `AdbError`.
+  hides), and sends base64 UTF-8 via `ADB_INPUT_B64`. ADBKeyboard stays active
+  through the like/send flow so the normal soft keyboard never covers the Send
+  control; a Back-key dismissal is never used because a stale IME state or
+  slower keyboard app can let Back exit Hinge to the Android home screen. The
+  previous IME is restored in run cleanup (and after the guided login helper),
+  and type/switch failures roll back to it immediately. Missing/unknown IME
+  information, a switch that does not become active, or a disappeared tapped
+  field fails closed with an `AdbError`.
 - **Dump failure:** `uiautomator dump` can print `ERROR: ...` while exiting
   `0`; the tool checks the output before reading `/sdcard/ui.xml` and raises
   an `AdbError` rather than acting on stale XML.
@@ -861,8 +1304,20 @@ restarts its Docker containers. Nested KVM and 8 GB RAM were enabled on
 - ADB platform-tools: `/home/simo/Applications/platform-tools` (copied from the
   dev host so `adb` matches the emulator/console tools)
 - Container image: `hinge-emulator:latest` (built from
-  `docker/emulator/Dockerfile` on the dev host, then transferred with
-  `docker save | zstd | docker load`). The loaded image is ~4.4 GB on the VM.
+  `docker/emulator/Dockerfile` on the dev host with
+  `docker build -t hinge-emulator:latest docker/emulator`, then transferred
+  with `docker save | zstd | docker load`). The image builds and bundles the
+  minimal HOME launcher APK from `docker/emulator/minimal-launcher/` at
+  `/usr/local/share/hinge-minimal-launcher.apk` and removes the Android
+  build-tools/platform packages from the final image layer. Changes to the
+  launcher source or Dockerfile require rebuilding and reloading the image.
+  Example transfer to the VM:
+
+  ```sh
+  docker build -t hinge-emulator:latest docker/emulator
+  docker save hinge-emulator:latest | zstd -T0 -3 \
+    | ssh simo@192.168.1.4 'zstd -d | docker load'
+  ```
 - Persistent Docker volume: `hinge_emulator_avd`. Seeded from the logged-in
   host AVD `~/.android/avd/hinge_pixel.avd` with
   `scripts/seed_emulator_avd.sh`; it holds Android 16
@@ -901,6 +1356,97 @@ volume first. To update the image after changing the entrypoint, rebuild it on
 the dev host and reload it onto the VM (the runner also bind-mounts
 `docker/emulator/entrypoint.sh` over `/usr/local/bin/entrypoint.sh` so the
 current repo script is used without rebuilding during iterations).
+
+### Trimmed AVD profile and tuning (`scripts/tune_emulator_avd.sh`)
+
+The persistent AVD is tuned to the lean Hinge runtime described by the
+`emulator-runtime` spec. The tuning script previews by default and only writes
+with `--apply`; it refuses to run while `hinge-emulator.service` is active or
+the `hinge-emulator` container is running.
+
+```sh
+# Preview the planned changes
+./scripts/tune_emulator_avd.sh --profile aggressive --stage config
+
+# Apply stages independently during rollout
+./scripts/tune_emulator_avd.sh --profile aggressive --stage config --apply
+./scripts/tune_emulator_avd.sh --stage software --apply
+./scripts/tune_emulator_avd.sh --stage launcher --apply
+```
+
+Display profiles (same ~411×914 dp logical layout):
+
+- `aggressive` (default): `540×1200 @ 210dpi`
+- `fallback`: `720×1600 @ 280dpi`, used if validation finds unreadable
+  screenshots, layout failures, or vision-ranking regressions
+- `original`: `1080×2400 @ 420dpi` plus original hardware flags
+
+The config stage disables camera, audio input/output, accelerometer,
+gyroscope, and the orientation/light/proximity/pressure/humidity/temperature/
+magnetic-field sensors, while preserving GPS, touch/display, emulated
+storage (`/sdcard`), networking, telephony/SMS, and `hw.gsmModem`. Bluetooth
+and NFC have no supported AVD config keys in this emulator build, so the
+software stage disables their guest packages (`com.google.android.bluetooth`,
+`com.android.bluetooth`, `com.android.nfc`, `com.google.android.nfc`) and
+issues best-effort `svc bluetooth/nfc disable` commands.
+
+The software stage is driven by `scripts/emulator_trim_packages.txt`:
+
+- `[uninstall]`: nonessential user-facing Google/system apps are removed with
+  `pm uninstall --user 0`; if uninstall fails, `pm disable-user --user 0` is the
+  fallback.
+- `[disable]`: Gboard (`com.google.android.inputmethod.latin`), Bluetooth/NFC,
+  and system helper packages that return after cold boot when uninstalled are
+  disabled with `pm disable-user --user 0`.
+- `[disable_after_launcher]`: Pixel Launcher is disabled only after the
+  minimal launcher is installed and verified.
+- `[protected]`: core packages that must stay installed/enabled (Hinge,
+  ADBKeyboard, GMS/GSF, Play Store, Play Integrity checker, WebView,
+  network/Wi-Fi, permission controller, providers, telephony/core system
+  packages). Policy validation refuses overlapping sections and protected
+  package removal.
+
+Restore a removed/disabled package without recreating the AVD with
+`adb shell cmd package install-existing --user 0 <package>` (for uninstalled
+system packages) or `adb shell pm enable --user 0 <package>` (for disabled
+packages). Runtime preparation logs `Default IME: …`, `Display: …`, and
+`Idle trim: …` lines on every boot; `emulator_lib.sh` also runs a guest
+`sync` before `adb emu kill` so package/launcher/IME changes persist across
+cold boots.
+
+The launcher stage extracts or uses
+`/usr/local/share/hinge-minimal-launcher.apk` (from the emulator image),
+installs it, requires HOME resolution to `com.hingeauto.minimallauncher/
+.LauncherActivity`, verifies the HOME key keeps that launcher foreground, and
+only then disables Pixel Launcher. On any failure it restores the previous
+HOME component and leaves Pixel Launcher enabled.
+
+### Backing up and restoring the AVD volume
+
+Before changing the AVD configuration, packages, or launcher, create a
+restorable backup of the persistent `hinge_emulator_avd` volume with:
+
+```sh
+./scripts/backup_emulator_avd.sh
+```
+
+The script refuses to run while `hinge-emulator.service` is active/activating
+or the `hinge-emulator` container is running. It writes a timestamped
+`hinge_pixel-<timestamp>.tar.gz` archive to
+`~/hinge-emulator-backups/` (override with `HINGE_AVD_BACKUP_DIR`), verifies the
+tar listing, writes a matching `.sha256` checksum file, and prints the exact
+restore command. It uses `HINGE_AVD_VOLUME` and `HINGE_EMULATOR_IMAGE` (defaults
+`hinge_emulator_avd` and `hinge-emulator:latest`).
+
+Restore with:
+
+```sh
+./scripts/backup_emulator_avd.sh --restore ~/hinge-emulator-backups/hinge_pixel-<timestamp>.tar.gz
+```
+
+Restore verifies the `.sha256` file when present, refuses while the emulator is
+active, then replaces the volume contents from the archive. Keep the backup
+until rollout validation is complete.
 
 ### Syncing development changes to the VM (`scripts/sync_to_vm.sh`)
 
@@ -953,7 +1499,11 @@ The runner is used both manually and by systemd. It:
 4. Waits up to 420s for `sys.boot_completed`, then waits 30s for Android to
    settle.
 5. Applies the Naples GPS fix (`adb emu geo fix 14.2681 40.8518`), disables
-   animations, keeps the screen awake, unlocks, and launches
+   animations, keeps the screen awake, unlocks, enables and sets ADBKeyboard
+   (`com.android.adbkeyboard/.AdbIME`) as the default IME, logs the active
+   display and IME, applies the best-effort idle trim (Wi-Fi/BLE background
+   scanning off, Bluetooth/NFC service disable, cached background apps
+   cleared), flushes guest writes before shutdown, and launches
    `co.hinge.app/.ui.AppActivity` with retries.
 6. Waits up to 240s for Hinge Discover controls. Each fresh UI dump is
    classified with `python3 -m hinge_auto.login_detect --config <config>`
@@ -1008,8 +1558,40 @@ sent”, and the login-helper command. It never includes phone numbers, email
 addresses, verification codes, profile data, openers, the configured URL, or
 credentials. Missing/invalid configuration or delivery failures are logged
 as sanitized messages without the URL/password and do not change exit code
-`3`. A normal Discover run sends no notification. A login-required screenshot
-failure is logged but still stops with exit code `3`.
+`3`. A login-required stop does not also send an end-of-run summary. A
+login-required screenshot failure is logged but still stops with exit code
+`3`.
+
+#### End-of-run summary notifications
+
+Every live `python3 -m hinge_auto` run that returns a stop reason sends one
+best-effort authenticated ntfy summary after the run finishes. This covers
+clean stops (`max_likes_reached`, `limit_reached`) and classified failure
+stops (`unknown_screen`, `qualification_failed`, `ranking_failed`,
+`opener_generation_failed`, `like_flow_failed`, `profile_top_failed`,
+`unconfirmed_send`, `skip_unconfirmed`, `like_target_not_found`). No summary
+is sent for `--dry-run`, `--inspect-profile`, preflight failures, uncaught
+exceptions, login expiry (the login notification above is sent instead), or
+the startup limit-prompt no-op.
+
+Clean summaries use the title `Hinge run complete: <N> likes sent`, normal
+priority, and `white_check_mark,hinge` tags. Failure summaries use
+`Hinge run failed: <stop_reason>`, high priority, and `warning,hinge` tags.
+The body contains only the host, stop reason, profiles seen, qualified,
+skipped, likes sent, any sanitized compatibility failure categories
+(`timeout`, `service unavailable`, `invalid response`, or `error`), and the
+dashboard link; it never contains profile names, openers, phone numbers, email
+addresses, verification codes, the ntfy URL, or credentials. The link is sent
+as both the ntfy `Click` header and a `Dashboard:` body line.
+
+By default the link targets `https://hinge.lainchan.cc/?run=<run_id>` (the run
+ID comes from the audit log filename; if unavailable the link falls back to
+the dashboard root). Override the base with `HINGE_DASHBOARD_URL`, read from
+the environment or the same mode-600 ntfy env file with the environment
+taking precedence. Invalid overrides are ignored with a sanitized warning and
+the default is used. Missing/invalid ntfy configuration or delivery failures
+are logged as sanitized warnings without the URL/password and do not change
+the run exit code or suppress the normal stdout summary.
 
 The ntfy URL is runtime-only configuration: use `HINGE_NTFY_URL` or the
 VM-local mode-600 env file `~/.config/hinge-autoamation/ntfy.env`. The file is
@@ -1025,6 +1607,8 @@ install -d -m 700 ~/.config/hinge-autoamation
 install -m 600 /dev/null ~/.config/hinge-autoamation/ntfy.env
 # Then edit the file and add a line using the placeholder format:
 # HINGE_NTFY_URL=ntfy://user:password@ntfy.example/topic
+# Optional override for the run-summary dashboard link:
+# HINGE_DASHBOARD_URL=https://hinge.lainchan.cc/
 chmod 600 ~/.config/hinge-autoamation/ntfy.env
 ```
 
@@ -1051,8 +1635,10 @@ Environment variables understood by the runner:
 | `HINGE_MAX_LIKES` | `8` | Passed as `--max` to live runs |
 | `HINGE_DRY_RUN` | `0` | `1` runs `--dry-run` (read-only) instead of live |
 | `HINGE_NTFY_URL` | unset | Runtime-only authenticated `ntfy://user:password@host[:port]/topic` (env or mode-600 `~/.config/hinge-autoamation/ntfy.env`; never argv/repo) |
+| `HINGE_DASHBOARD_URL` | `https://hinge.lainchan.cc/` | Base URL for run-summary dashboard links (env or mode-600 `~/.config/hinge-autoamation/ntfy.env`; environment takes precedence) |
 | `HINGE_CONFIG` | repo `config.json` | Config path |
 | `HINGE_AVD_VOLUME` | `hinge_emulator_avd` | Docker volume with `/avd` |
+| `HINGE_ADB_KEYBOARD_IME` | `com.android.adbkeyboard/.AdbIME` | Default IME enabled/set on emulator boot |
 | `HINGE_EMULATOR_IMAGE` | `hinge-emulator:latest` | Emulator image |
 | `HINGE_LOG_DIR` | repo `artifacts/timer` | Runner/CLI log directory |
 | `HINGE_SETTLE_AFTER_BOOT` | `30` | Seconds to wait after boot before Hinge launch |
@@ -1201,7 +1787,7 @@ hinge_auto/
   ranker.py    strict JSON validation, OpenCode service client, photo attachments, opener writer
   result_cache.py  content-addressed model result cache (ranking/opener) and cached ranker wrapper
   audit_log.py best-effort per-run JSONL audit log writer and record builders
-  stats.py     read-only live-run artifact scanner, cache, aggregates, redaction
+  stats.py     live-run artifact scanner, cache, aggregates, redaction, opt-in safe run deletion
   web/         FastAPI stats API and built SPA serving (optional `web` extra)
   progress.py  timestamped terminal progress log and action-counting driver wrapper
   debug_trace.py  optional --debug screenshots, annotated SVG, node snapshots, event log
@@ -1214,7 +1800,7 @@ hinge_auto/
 docker/emulator/Dockerfile  Android SDK + emulator image definition
 docker/emulator/entrypoint.sh  headless emulator entrypoint
 docker/dashboard/Dockerfile    multi-stage stats dashboard image (Node + uv)
-docker/dashboard/compose.yaml  local dashboard service with read-only artifacts
+docker/dashboard/compose.yaml  local dashboard service with read-only artifacts by default
 scripts/emulator_lib.sh         shared emulator container/device lifecycle helpers
 scripts/run_hinge_emulator.sh  start container, drive emulator, run hinge_auto, clean up
 scripts/login_hinge_emulator.sh  interactive Hinge login helper on the same AVD
