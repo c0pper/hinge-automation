@@ -7,11 +7,15 @@ Generate a fresh, ready-to-send Italian opener for each qualified profile's sele
 ## Requirements
 
 ### Requirement: Model-generated opener for selected prompt
-For every qualified profile, the system SHALL generate exactly one fresh Italian opener with the configured OpenCode Go model from the selected prompt, structured profile and sender context, and configured structured proven examples as style inspiration. It SHALL send the generated opener verbatim and SHALL NOT render placeholders or select from a static opener pool.
+For every qualified profile, the system SHALL use one valid Italian opener for the selected prompt: either reuse a validated cached opener for the same profile content, selected prompt, and generation configuration, or generate a fresh one with the configured OpenCode Go model from the profile, sender, and configured example style context. The chosen opener SHALL be sent verbatim with no placeholders or static fallback pool.
 
 #### Scenario: Opener reacts to selected prompt
-- **WHEN** a qualified profile has a selected prompt with a topic and answer or options
+- **WHEN** a qualified profile has a selected prompt with a topic and answer or options and no valid cached opener exists for its content and generation configuration
 - **THEN** the generated opener is created from that selected prompt and profile context
+
+#### Scenario: Cached opener skips the model call
+- **WHEN** a qualified profile with its selected prompt and generation configuration matches a valid cached opener
+- **THEN** the cached opener is returned and sent verbatim without calling the opener model again
 
 #### Scenario: Proven examples guide style only
 - **WHEN** configured structured opener examples are provided
@@ -19,7 +23,7 @@ For every qualified profile, the system SHALL generate exactly one fresh Italian
 
 #### Scenario: Unqualified profile does not generate opener
 - **WHEN** a profile has no matched qualification signals
-- **THEN** no opener generation request is made for that profile
+- **THEN** no opener generation request is made for that profile and no cached opener is applied
 
 ### Requirement: Opener inspiration configuration
 The system SHALL read opener examples from a non-empty configured list of structured objects, each with a non-empty `opener`, a `kind` of `text` or `photo`, and for `text` examples a non-empty `prompt` and optional `answer`. It SHALL reject missing or empty lists, missing or empty required fields, unsupported kinds, and extra fields. Examples SHALL be style references only and SHALL never be sent as comments directly.

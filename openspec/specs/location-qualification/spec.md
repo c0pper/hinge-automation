@@ -32,6 +32,10 @@ The system SHALL match Campania locations using a bundled gazetteer covering eve
 - **WHEN** profile data or `Lives in` names a Naples neighbourhood such as Vomero, Posillipo, Chiaia, or Fuorigrotta
 - **THEN** the location is recognised as Campania
 
+#### Scenario: Naples alias is recognised
+- **WHEN** `Lives in` names the Naples alias `Royal Naples` (optionally with a `Naples` or `Napoli` suffix)
+- **THEN** the location is recognised as Campania and qualifies deterministically
+
 #### Scenario: Part of another word does not match
 - **WHEN** a gazetteer place name appears only as part of a longer unrelated word or phrase
 - **THEN** it does not count as a location cue

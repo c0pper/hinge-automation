@@ -14,7 +14,10 @@ modifying logs or the runner.
 The stats aggregation SHALL canonicalize vital labels using the extraction
 aliases (for example `Sexuality`/`Sexual orientation`, `Star sign`/`Zodiac
 Sign`, `Location`/`Lives in`), parse `Age` as an integer and `Height` in
-centimeters, split comma-separated values only for declared multi-select vitals
+centimeters, converting historical and new metric or imperial values (for
+example `168 cm`, `5 feet 4 inches`, `5'4"`, `64 inches`, `1.68 m`) to whole
+centimeters at read time without rewriting audit logs, split comma-separated
+values only for declared multi-select vitals
 (`Dating intentions`, `Languages Spoken`, `Pets`, `Vices`), and leave free-text
 vitals such as `Job` unsplit.
 

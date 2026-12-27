@@ -7,10 +7,14 @@ Automate a single Hinge Discover run: qualify profiles by Italian text signals, 
 ## Requirements
 
 ### Requirement: Skip non-qualifying profiles
-For a profile that is not qualified, the system SHALL advance past it without sending a like or comment and continue with the next profile.
+For a profile that is not qualified or is rejected by the compatibility gate, the system SHALL advance past it without sending a like or comment and continue with the next profile.
 
 #### Scenario: Non-qualifying profile is skipped
 - **WHEN** the current Discover profile is not qualified
+- **THEN** the system sends nothing to that profile and moves to the next profile
+
+#### Scenario: Compatibility-rejected profile is skipped
+- **WHEN** the current Discover profile passes location qualification but the compatibility gate rejects it
 - **THEN** the system sends nothing to that profile and moves to the next profile
 
 ### Requirement: Like-with-comment delivery
@@ -23,6 +27,10 @@ For each qualified profile, the system SHALL open the like flow from Discover, e
 #### Scenario: Unconfirmed send is not counted
 - **WHEN** the app does not advance to a new profile after submitting the like
 - **THEN** the like is not counted as sent and the run stops with an error
+
+#### Scenario: Inline photo-prompt composer is scrolled into view
+- **WHEN** tapping a prompt's like control opens the inline comment composer below the fold with its input or send control clipped or absent from the visible accessibility tree
+- **THEN** the runner scrolls the profile content in the safe central zone until the comment input and send control are visible and tappable before typing the opener and submitting the like
 
 ### Requirement: Stop at free-like or subscription boundary
 The system SHALL check for the out-of-likes or subscription prompt before acting on a profile and SHALL stop the run when that state is visible, without sending another like.
@@ -98,15 +106,19 @@ Every live run that passes preflight SHALL append UTF-8 JSON Lines records to on
 - **THEN** it creates no audit log file
 
 ### Requirement: Profile audit record contents
-Each profile audit record SHALL include its sequence number, profile name, vitals, qualification fields (source, verdict, cues, evidence, reason), extraction completeness, selected prompt, ranking order and reason, generated opener, and status. The selected prompt SHALL record kind, topic, answer, options, or validated photo description. Ranking order entries SHALL record candidate id, kind, and topic.
+Each profile audit record SHALL include its sequence number, profile name, vitals, all extracted non-video profile prompts, qualification fields (source, verdict, cues, evidence, reason), compatibility fields when reached (source, verdict, evidence, reason), extraction completeness, selected prompt, ranking order and reason, generated opener, and status. The recording of extracted profile prompts SHALL happen for every profile regardless of compatibility verdict or later outcome, with each prompt recording kind, topic, answer when present, and options when present, and SHALL NOT include temporary photo-prompt screenshot paths. The selected prompt SHALL record kind, topic, answer, options, or validated photo description. Ranking order entries SHALL record candidate id, kind, and topic.
 
 #### Scenario: Sent profile records all reached fields
 - **WHEN** a qualified profile receives a confirmed like
-- **THEN** its audit record contains the profile name and vitals, qualification fields, extraction completeness, selected prompt, ranking order and reason, generated opener, and status `sent`
+- **THEN** its audit record contains the profile name and vitals, all extracted profile prompts, qualification fields, compatibility fields, extraction completeness, selected prompt, ranking order and reason, generated opener, and status `sent`
 
 #### Scenario: Skipped profile records only reached fields
 - **WHEN** a profile is not qualified and is skipped
-- **THEN** its audit record contains the sequence number, profile name, vitals, extraction completeness, qualification fields, and status `skipped`, without selected prompt, ranking, or opener fields
+- **THEN** its audit record contains the sequence number, profile name, vitals, all extracted profile prompts, extraction completeness, qualification fields, and status `skipped`, without selected prompt, ranking, or opener fields
+
+#### Scenario: Compatibility-skipped profile records compatibility decision
+- **WHEN** a profile is skipped by the compatibility gate
+- **THEN** its audit record contains the sequence number, profile name, vitals, all extracted profile prompts with answers/options, qualification fields, compatibility source/verdict/evidence/reason, extraction completeness, and status `skipped`, without selected prompt, ranking, or opener fields
 
 #### Scenario: Photo prompt uses validated description
 - **WHEN** a photo prompt is selected for a qualified profile
@@ -122,6 +134,10 @@ The system SHALL write a profile's audit record exactly once when that profile r
 #### Scenario: Ranking failure records reached fields
 - **WHEN** prompt ranking fails and the run stops with `ranking_failed`
 - **THEN** the profile's audit record contains profile, qualification, and extraction fields with status `ranking_failed`, and has no selected prompt or opener
+
+#### Scenario: Compatibility failure leaves verdict null and continues
+- **WHEN** compatibility evaluation fails and the run continues to ranking and a terminal outcome
+- **THEN** the profile's audit record contains profile, qualification, and extraction fields with `compatibility` null and status equal to the terminal outcome, such as `sent`
 
 #### Scenario: Unconfirmed send is not logged as sent
 - **WHEN** an opener is generated and typed but the like is not confirmed and the run stops with `unconfirmed_send`
@@ -144,3 +160,20 @@ Audit log creation and writes SHALL be best effort. If the log cannot be opened 
 #### Scenario: Unwritable log does not alter the run
 - **WHEN** the audit log file cannot be created or written during a live run
 - **THEN** the run still processes profiles, sends likes, and reports its normal stop reason and counts
+
+### Requirement: Profile audit thumbnail reference
+
+When a thumbnail was saved for a processed profile, the profile audit record
+SHALL include an optional `photo` path relative to `artifacts_dir`; records
+with no saved thumbnail SHALL omit the field. Existing audit record fields
+SHALL remain unchanged.
+
+#### Scenario: Saved profile thumbnail is referenced
+
+- **WHEN** a thumbnail was saved for a processed profile
+- **THEN** its audit record contains the `photo` path relative to `artifacts_dir` and no absolute or temporary path
+
+#### Scenario: Missing thumbnail reference is omitted
+
+- **WHEN** no thumbnail was saved for a processed profile because no photo card was found or thumbnail capture failed
+- **THEN** the audit record still records the profile's terminal outcome and omits the `photo` field
