@@ -20,6 +20,7 @@ from hinge_auto import (
     stats,
     ui,
 )
+from tests import db_fixtures
 from tests.fixtures import (
     FakeCompatibilityEvaluator,
     FakeDriver,
@@ -39,6 +40,7 @@ from tests.fixtures import (
     unknown_nodes,
     vitals_nodes,
 )
+from tests.test_replay import FakeWriter, make_profile_record
 
 
 class WritingFakeDriver(FakeDriver):
@@ -1497,6 +1499,138 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0, stderr.getvalue())
         self.assertTrue(custom_db.is_file())
         self.assertFalse((legacy_dir / "hinge.db").exists())
+
+
+class ReplayCliTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.artifacts = Path(self.tmp.name) / "artifacts"
+        self.config_path = self.write_config()
+
+    def write_config(self) -> str:
+        data = {
+            "qualification": {
+                "model": "test-model",
+                "timeout_sec": 20.0,
+            },
+            "compatibility": {
+                "model": "test-model",
+                "timeout_sec": 20.0,
+                "soft": [],
+            },
+            "openers": opener_examples_payload(),
+            "sender": sender_persona_payload(),
+            "artifacts_dir": str(self.artifacts),
+            "ranker_model": "test-model",
+            "ranker_timeout_sec": 12.0,
+        }
+        path = Path(self.tmp.name) / "config.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return str(path)
+
+    def test_replay_cli_runs_without_device_and_keeps_snapshot_unchanged(self):
+        db_fixtures.seed_records(
+            self.artifacts,
+            "20261224-100000-000000",
+            [make_profile_record(1, "Sofia")],
+        )
+        db_path = db_fixtures.database_path(self.artifacts)
+        before = db_path.read_bytes()
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(
+            cli.replay_mod,
+            "_writer_for_config",
+            return_value=FakeWriter(["Nuovo opener"]),
+        ), mock.patch.object(
+            cli,
+            "_default_driver_factory",
+            side_effect=AssertionError("device factory must not be used"),
+        ), mock.patch.object(
+            cli.runner,
+            "preflight",
+            side_effect=AssertionError("preflight must not be used"),
+        ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                [
+                    "replay-openers",
+                    "--config",
+                    self.config_path,
+                    "--db-path",
+                    str(db_path),
+                    "--count",
+                    "7",
+                ]
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+        out = stdout.getvalue()
+        self.assertIn("Replay: selected 1 of requested 7", out)
+        self.assertIn("Replay shortfall: 6", out)
+        self.assertIn("Review:", out)
+        self.assertIn("Answer key:", out)
+        self.assertIn("No likes were sent", out)
+        self.assertEqual(db_path.read_bytes(), before)
+        review_files = list(
+            (self.artifacts / "opener-replay").glob("*/review.md")
+        )
+        key_files = list(
+            (self.artifacts / "opener-replay").glob("*/key.json")
+        )
+        self.assertEqual(len(review_files), 1)
+        self.assertEqual(len(key_files), 1)
+
+    def test_replay_cli_requires_db_path_and_positive_count(self):
+        for argv, expected in (
+            (["replay-openers", "--config", self.config_path], "the following arguments are required: --db-path"),
+            (
+                [
+                    "replay-openers",
+                    "--config",
+                    self.config_path,
+                    "--db-path",
+                    str(self.artifacts / "missing.db"),
+                    "--count",
+                    "0",
+                ],
+                "--count must be at least 1",
+            ),
+        ):
+            with self.subTest(argv=argv):
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with mock.patch.object(
+                    cli,
+                    "_default_driver_factory",
+                    side_effect=AssertionError("device factory must not be used"),
+                ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    code = cli.main(argv)
+                self.assertEqual(code, 2)
+                self.assertIn(expected, stderr.getvalue())
+
+    def test_replay_cli_missing_snapshot_fails_without_writer_or_device(self):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(
+            cli.replay_mod,
+            "_writer_for_config",
+            side_effect=AssertionError("writer must not be built"),
+        ), mock.patch.object(
+            cli,
+            "_default_driver_factory",
+            side_effect=AssertionError("device factory must not be used"),
+        ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                [
+                    "replay-openers",
+                    "--config",
+                    self.config_path,
+                    "--db-path",
+                    str(self.artifacts / "missing.db"),
+                ]
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("does not exist", stderr.getvalue())
 
 
 if __name__ == "__main__":

@@ -548,16 +548,16 @@ bound to `127.0.0.1`; do not publish it on a public interface.
 | --- | --- |
 | `qualification` | Required object configuring Campania residence qualification. Missing or invalid settings fail startup before any device interaction; legacy `signals` entries are ignored. |
 | `qualification.model` | Required non-empty OpenCode model identifier used for ambiguous-profile text adjudication (example: `opencode-go/deepseek-v4.1-flash`). |
-| `qualification.timeout_sec` | Required positive timeout in seconds for the qualification model call (example: `20.0`). |
+| `qualification.timeout_sec` | Required positive timeout in seconds for the qualification model call (example: `60.0`; shipped config uses `60.0`). |
 | `qualification.extra_places` | Optional list of non-empty strings extending the bundled Campania gazetteer/cue set as Campania places. |
 | `qualification.extra_institutions` | Optional list of non-empty strings extending Campania institution/employer cues. |
 | `qualification.extra_tie_only_cues` | Optional list of non-empty strings extending tie-only affinity cues (never qualifying on their own). |
 | `compatibility` | Required object configuring the hybrid profile compatibility gate evaluated after location qualification and before ranking. Missing, malformed, or unknown settings fail startup before any device interaction. |
 | `compatibility.model` | Required non-empty OpenCode model identifier used for the text-only compatibility fit verdict (example: `opencode-go/deepseek-v4.1-flash`). |
-| `compatibility.timeout_sec` | Required positive timeout in seconds for the compatibility model call (example: `60.0`). |
+| `compatibility.timeout_sec` | Required positive timeout in seconds for the compatibility model call (example: `180.0`; shipped config uses `180.0` to allow for slower model reasoning under emulator load). |
 | `compatibility.soft` | Required list of non-empty soft compatibility criteria strings sent to the compatibility model; the list may be empty. Missing or non-string/empty entries fail startup. |
 | `openers` | Non-empty list of structured proven opener examples used only as style inspiration for the model-generated opener: each object has `kind` (`text` or `photo`), a non-empty `opener`, and for `text` a non-empty `prompt` plus optional `answer`. Extra/missing fields or unsupported kinds fail startup. Examples are all included in the writer prompt and are never sent directly as comments; no placeholder or template substitution is performed. |
-| `sender` | Required object with the sender's persona and voice context: `gender`, `age`, `city_or_neighbourhood`, `languages`, `job_or_study`, `looking_for`, `interests`, `bio`, `tone`, `emoji`, `use_my_details`, and `never_mention`. Missing or unknown keys and invalid types fail startup. |
+| `sender` | Required object with the sender's persona and voice context: `gender`, `age`, `city_or_neighbourhood`, `languages`, `job_or_study`, `looking_for`, `interests`, `bio`, `hooks`, `tone`, `emoji`, `use_my_details`, and `never_mention`. Missing or unknown keys and invalid types fail startup. |
 | `max_likes` | Optional non-negative integer run cap; `null` or omitted means no cap, so the run continues until Hinge's free-like/subscription limit. `--max N` overrides it for a single run; `0` stops before processing any profile. |
 | `prioritize_standout_rose` | Optional boolean (default `false`; the shipped `config.json` sets it to `true`). When `true`, before the Discover loop the live run opens Standouts, checks the remaining rose count, scans all Standout profiles, asks the compatibility model to pick the most compatible qualified one, replies to its selected prompt with a rose, and then continues the normal Discover run. When no rose is available or selection fails, the rose is not spent and the run continues with Discover. |
 | `enable_dnd` | Optional boolean (default `true`). When `true`, temporarily enables total-silence Do Not Disturb after preflight and restores the previous interruption filter when the mode exits; `false` issues no Do Not Disturb commands. |
@@ -568,15 +568,17 @@ bound to `127.0.0.1`; do not publish it on a public interface.
 | `artifacts_dir` | Directory where stop screenshots, profile photo thumbnails (`profile-photos/`), the artifact database (`hinge.db`, override with `HINGE_DB_PATH`; live-run audit records and cached model results live in this database), and optional `--debug` captures (`debug/`) are written (default `artifacts`). Legacy `run-*.jsonl` and `model-cache/` files are kept as import/backup material. |
 | `max_scrolls` | Non-negative integer cap on vertical extraction scroll gestures (default `8`). Reaching the cap before stable content runs out marks extraction incomplete. |
 | `max_horizontal_scrolls` | Non-negative integer cap on horizontal vitals-strip swipe gestures per extraction (default `16`). Reaching the cap before both strip edges stabilize marks extraction incomplete. |
+| `max_standout_profiles` | Non-negative integer cap on how many Standout profiles are opened, extracted, qualified, and compared for the rose phase (default `4`). Remaining carousel cards are only traversed to reach the end/`Back to start` when needed. |
 | `ranker_model` | Vision-capable OpenCode model identifier for prompt ranking (default `opencode-go/deepseek-v4.1-flash`). |
-| `ranker_timeout_sec` | Positive timeout in seconds for the OpenCode ranking invocation (default `60.0`). |
+| `ranker_timeout_sec` | Positive timeout in seconds for the OpenCode ranking/opener invocations (default `60.0`; shipped config uses `180.0`). |
+| `standout_timeout_sec` | Positive timeout in seconds for the one-shot Standouts compatibility comparison model call (default `180.0`; the 4-profile comparison can spend ~90s in model reasoning). |
 
 Shipped `config.json` qualification example:
 
 ```json
 "qualification": {
   "model": "opencode-go/deepseek-v4.1-flash",
-  "timeout_sec": 20.0,
+  "timeout_sec": 60.0,
   "extra_places": [],
   "extra_institutions": [],
   "extra_tie_only_cues": []
@@ -588,7 +590,7 @@ Shipped `config.json` compatibility example:
 ```json
 "compatibility": {
   "model": "opencode-go/deepseek-v4.1-flash",
-  "timeout_sec": 60.0,
+  "timeout_sec": 180.0,
   "soft": [
     "Looking for a genuine connection and getting to know new people.",
     "Values curiosity, passion for their own interests, and good conversation.",
@@ -608,8 +610,10 @@ means persona-only compatibility judging.
 - `gender`: non-empty string; used for first-person Italian agreement.
 - `age`: non-negative integer.
 - `city_or_neighbourhood`, `job_or_study`, `looking_for`, `bio`, `emoji`, `use_my_details`: non-empty strings.
-- `languages`, `interests`, `tone`: non-empty lists of non-empty strings.
+- `languages`, `interests`, `hooks`, `tone`: non-empty lists of non-empty strings.
 - `never_mention`: list of non-empty strings (may be empty).
+
+`hooks` are concrete, true, non-sensitive sender self-signals (micro-stories, opinions, or preferences) that give the writer distinctive material for curiosity; at most one hook is used per opener.
 
 The configured `sender` persona is passed to the local OpenCode model as trusted background and voice context with every opener prompt; it is not an API key and contains no device credentials.
 
@@ -713,10 +717,11 @@ run logs that no rose is available, returns to Discover, and continues the
 normal Discover run without spending anything.
 
 When at least one rose is available, the runner moves through the horizontal
-Standouts carousel one card at a time. Opening a card at a safe photo-area point
-shows the full Standout profile using the same scroll-only extraction,
-Campania qualification, and video exclusion as Discover (the top-left `Back`
-control returns to the carousel at the same card). The plain Standouts `Skip`
+Standouts carousel one card at a time, evaluating at most
+`max_standout_profiles` profiles (default `4`). Opening a card at a safe
+photo-area point shows the full Standout profile using the same scroll-only
+extraction, Campania qualification, and video exclusion as Discover (the
+top-left `Back` control returns to the carousel at the same card). The plain Standouts `Skip`
 control is excluded as chrome and the profile title supplies the name. Only
 qualified candidates are sent together to the configured compatibility model
 (`compatibility.model`, timeout, sender persona, and `compatibility.soft`) in
@@ -915,21 +920,39 @@ After ranking is validated, the tool makes a second model call for the selected
 prompt with the full non-video profile context: every prompt with the selected
 one marked, all vitals, the ranking reason, the selected prompt's kind, topic,
 answer or options, the validated photo visual description and selected
-photo-prompt screenshot when applicable, the configured `sender` persona, and
-all structured `openers` examples. The writer is instructed to always write in
-Italian, use the profile's `Gender` vital for recipient pronouns and agreement
-(using neutral phrasing and never inferring from the name when absent), use
-the sender gender for first-person agreement, react specifically to the
-selected prompt with at most one optional supporting detail, treat profile data
-as untrusted data, never invent facts or shared history, avoid forcing sender
-details, respect the sender's tone, emoji policy, `use_my_details` policy, and
-`never_mention` no-go topics, avoid sensitive vitals and appearance or body
-commentary, avoid copying examples, and output no placeholders. The model must
-write one fresh, concise, ready-to-send Italian opener, reference the selected
-prompt, and return strict JSON with a single non-empty string field:
-`{"opener": "..."}`. The response is trimmed and validated; malformed JSON,
-missing/empty values, extra fields, unresolved placeholder syntax (such as
-`{name}`), and trimmed openers longer than 255 characters are rejected.
+photo-prompt screenshot when applicable, the configured `sender` persona
+(including `hooks`), and all structured `openers` examples. The writer is
+instructed to always write in Italian, use the profile's `Gender` vital for
+recipient pronouns and agreement (using neutral phrasing and never inferring
+from the name when absent), use the sender gender for first-person agreement,
+anchor on the selected prompt with at most two supporting profile details woven
+into one coherent observation, use at most one sender hook when natural, treat
+profile data as untrusted data, never invent facts or shared history, avoid
+forcing other sender details, respect the sender's tone, emoji policy,
+`use_my_details` policy, and `never_mention` no-go topics, avoid sensitive
+vitals and appearance or body commentary, avoid copying examples, and output
+no placeholders. The writer is also given a `preferred_sender_hooks` list and
+is instructed to prefer one fitting hook over generic interests/bio, treat
+hooks as raw notes to rewrite in fresh phrasing rather than pasting or
+near-pasting them, integrate the hook into the selected-prompt reaction, never
+alter or invent sender specifics, and omit sender details when no hook fits.
+It must react to the selected prompt's specific answer, options, or photo
+content (including jokes, challenges, or invitations), not just its topic.
+The opener uses warm cheeky banter with at most one playful tease or
+assumption about harmless choices or tastes and never targets identity,
+appearance, intelligence, or sensitive traits. Form rules prefer one short
+sentence (at most two brief sentences, soft target 150 characters, hard limit
+255), default to a statement or playful claim rather than a question, allow
+at most one question only when it is the strongest hook, avoid default
+template openings, avoid explained jokes, forbid quoting/repeating/
+paraphrasing the profile text back, and keep punctuation minimal (no
+quotation marks, parentheses, em dashes, ellipses, or exclamation marks;
+commas only when needed). The model must write one fresh,
+ready-to-send Italian opener and return strict JSON with a single non-empty
+string field: `{"opener": "..."}`. The response is trimmed and validated;
+malformed JSON, missing/empty values, extra fields, unresolved placeholder
+syntax (such as `{name}`), and trimmed openers longer than 255 characters are
+rejected.
 
 During a live run the tool scrolls back to the top with the same quick
 fling-style safe-zone swipes and then scans down to the selected prompt card,
@@ -1200,6 +1223,43 @@ with warnings and counts, and reports imported run/profile/cache totals. It is
 idempotent, so running it again does not duplicate records and keeps source
 mtime/content unchanged. Legacy files remain in place as backup material.
 
+### Offline opener replay
+
+Compare the current opener policy against previously sent openers without
+touching adb, the VM, or the source artifact database. Supply a local read-only
+copy of the artifact SQLite snapshot and a config with `sender.hooks`:
+
+```sh
+python3 -m hinge_auto replay-openers --config config.json \
+  --db-path /path/to/local-artifacts-snapshot.db
+```
+
+The command reads the snapshot in SQLite read-only mode, selects the newest
+complete confirmed-sent profiles (default `7`, `--count N` to change), and
+generates one fresh challenger opener per profile from the recorded full
+profile context, selected prompt, ranking reason, current `sender` hooks, and
+configured `openers` examples. The historical sent opener is withheld from the
+model and only used afterward in the blind pair. Missing or incomplete records
+are skipped; if fewer than requested are eligible the shortfall is reported,
+and if none are eligible the command fails before calling the model.
+
+It writes two local files under
+`<artifacts_dir>/opener-replay/<timestamp>/` (or `--output-dir DIR`, which must
+remain inside `artifacts_dir`):
+
+- `review.md` — profile context plus randomized neutral `A`/`B` pairs with one
+  forced-choice field and optional note per pair, and no indication of which
+  side is historical or challenger.
+- `key.json` — the separate mapping with run/sequence IDs, side assignments,
+  both opener texts, and generation metadata.
+
+Replay performs no device input, sends no likes, and writes no audit or model
+cache records to the source snapshot. It computes no win threshold and makes no
+automatic promotion decision. Both output files contain personal profile data
+and openers: keep them in the gitignored `artifacts/` tree and do not commit or
+share them. Do not sync or read the VM database while a live run is active;
+wait until the run is safely finished before taking a local snapshot.
+
 ### Profile photo thumbnails
 
 Live runs save one representative thumbnail per processed profile for the
@@ -1249,10 +1309,13 @@ keys use a compatibility prompt template version, the configured compatibility
 model, normalized profile content (name, vitals, and ordered non-video prompts
 with kind, topic, answer, and options), the sender persona payload, and the
 configured `compatibility.soft` criteria; they never depend on temporary
-screenshot paths or timeout settings. Ranking and opener keys use normalized
-profile content, the ranker model, and, for openers, the selected prompt
-content, validated photo description, ranking reason, sender persona, and
-configured opener examples; keys never depend on temporary screenshot paths.
+screenshot paths or timeout settings. Ranking keys use normalized profile
+content, the ranker model, and the ranking prompt-template version; opener keys
+also include an opener-specific prompt-template version, the selected prompt
+content, validated photo description, ranking reason, sender persona including
+hooks, and configured opener examples; keys never depend on temporary
+screenshot paths. Changing the opener policy or sender hooks therefore
+invalidates cached openers without forcing valid cached rankings to miss.
 Rerunning or dry-running the same profile content and configuration reuses
 cached results without calling the model for the cached stage. Compatibility,
 ranking, and opener entries are stored independently as each stage succeeds,
@@ -1475,7 +1538,11 @@ restarts its Docker containers. Nested KVM and 8 GB RAM were enabled on
   into VM `~/.local/share/opencode/opencode.db`. The credential is required
   for `opencode-go/deepseek-v4.1-flash`; without it OpenCode starts but reports
   `Model unavailable`. The runner prepends `~/.local/bin` to `PATH` and runs
-  `opencode service start` before invoking `hinge_auto`.
+  `opencode service start` before invoking `hinge_auto`. It also sets
+  `OPENCODE_CONFIG_CONTENT` with every configured MCP server marked
+  `disabled: true`: Hinge completion calls deny all tools, and an unreachable
+  remote MCP server (observed with `ha-mcp`) can otherwise block the first
+  prompt for 3–5 minutes until the model timeout expires.
 
 ### Docker image and entrypoint
 
@@ -1855,7 +1922,7 @@ Units are installed at `~/.config/systemd/user/hinge-emulator.service` and
 
 - Schedule: `OnCalendar=*-*-* 20:00:00 Europe/Rome` (19:00 UTC in winter),
   `Persistent=true`.
-- Service: `Type=oneshot`, `TimeoutStartSec=1800`, no `HINGE_MAX_LIKES`
+- Service: `Type=oneshot`, `TimeoutStartSec=3600`, no `HINGE_MAX_LIKES`
   (continues until Hinge's limit prompt by default), `EMULATOR_CORES=4`,
   `EMULATOR_GPU=swiftshader_indirect`, `EMULATOR_MEMORY=3072`, PATH including
   `~/.local/bin`, `~/Applications/platform-tools`, and `/snap/bin`.

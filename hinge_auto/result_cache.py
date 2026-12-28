@@ -18,6 +18,7 @@ from hinge_auto import ranker as ranker_mod
 
 CACHE_SCHEMA_VERSION = 1
 PROMPT_TEMPLATE_VERSION = "2026-12-24"
+OPENER_PROMPT_TEMPLATE_VERSION = "2026-12-28c"
 COMPATIBILITY_PROMPT_TEMPLATE_VERSION = "2026-12-25"
 _KEY_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
@@ -183,7 +184,7 @@ def opener_key(
         {
             "kind": "opener",
             "cache_schema_version": CACHE_SCHEMA_VERSION,
-            "prompt_template_version": PROMPT_TEMPLATE_VERSION,
+            "opener_prompt_template_version": OPENER_PROMPT_TEMPLATE_VERSION,
             "model": str(model),
             "profile": canonical_profile_fingerprint(profile, screenshots),
             "selected_prompt": {

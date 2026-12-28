@@ -62,6 +62,20 @@ class OpenerPromptTests(unittest.TestCase):
         style, profile = prompt_payloads(prompt)
 
         self.assertEqual(style["sender"]["gender"], "male")
+        self.assertEqual(
+            style["sender"]["hooks"],
+            [
+                "Ho quasi perso la coincidenza tra due voli per il poco tempo tra l'arrivo e la partenza.",
+                "Il mio Netflix personale si chiama Jellyfin.",
+            ],
+        )
+        self.assertEqual(
+            style["preferred_sender_hooks"],
+            [
+                "Ho quasi perso la coincidenza tra due voli per il poco tempo tra l'arrivo e la partenza.",
+                "Il mio Netflix personale si chiama Jellyfin.",
+            ],
+        )
         self.assertEqual(style["sender"]["emoji"], "never")
         self.assertEqual(
             style["inspiration_examples"],
@@ -217,6 +231,38 @@ class OpenerPromptTests(unittest.TestCase):
         self.assertIn("255 characters", text)
         self.assertIn("placeholder", text)
         self.assertIn("strict json", text)
+        self.assertIn("warm cheeky banter", text)
+        self.assertIn("at most one playful tease", text)
+        self.assertIn("identity, appearance, intelligence", text)
+        self.assertIn("at most two supporting profile details", text)
+        self.assertIn("selected prompt's specific answer", text)
+        self.assertIn("do not use only the prompt topic", text)
+        self.assertIn("respond to that actual ask", text)
+        self.assertIn("preferred_sender_hooks", text)
+        self.assertIn("prefer using one sender hook", text)
+        self.assertIn("hooks are raw notes, not lines to paste", text)
+        self.assertIn("never copy a hook verbatim", text)
+        self.assertIn("near-verbatim copy", text)
+        self.assertIn("do not replace a fitting hook", text)
+        self.assertIn("never alter or invent sender specifics", text)
+        self.assertIn("part of the same observation or playful claim", text)
+        self.assertIn("not a separate sentence pasted onto the end", text)
+        self.assertIn("one short sentence", text)
+        self.assertIn("at most two brief sentences", text)
+        self.assertIn("150 characters", text)
+        self.assertIn("default to a statement or playful claim", text)
+        self.assertIn("avoid ending with a question", text)
+        self.assertIn("at most one question mark", text)
+        self.assertIn("default template openings", text)
+        self.assertIn("do not explain the joke", text)
+        self.assertIn("never quote, repeat, echo, or paraphrase", text)
+        self.assertIn("minimal punctuation", text)
+        self.assertIn(
+            "quotation marks, parentheses, em dashes, ellipses, or "
+            "exclamation marks",
+            text,
+        )
+        self.assertIn("commas only", text)
         style, _ = prompt_payloads(prompt)
         self.assertEqual(style["sender"]["gender"], "female")
         self.assertEqual(style["sender"]["emoji"], "sparingly")

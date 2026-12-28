@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import signal
@@ -119,7 +120,9 @@ exit 0
         )
         write_executable(
             self.bin / "opencode",
-            '#!/usr/bin/env bash\ntouch "$STATE/opencode-called"\nexit 0\n',
+            '#!/usr/bin/env bash\ntouch "$STATE/opencode-called"\n'
+            'printf "%s\n" "$OPENCODE_CONFIG_CONTENT" > "$STATE/opencode-config-content"\n'
+            'exit 0\n',
         )
         write_executable(
             self.bin / "systemctl",
@@ -442,6 +445,61 @@ class LoginHelperScriptTests(unittest.TestCase):
             adb_log = fake.state / "adb.log"
             self.assertTrue(adb_log.exists())
             self.assertIn("emu kill", adb_log.read_text(encoding="utf-8"))
+
+    def test_runner_disables_configured_mcp_servers_for_opencode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEmulatorEnvironment(Path(tmp), marker_xml("Like photo"))
+            cfg = fake.home / ".config" / "opencode"
+            cfg.mkdir(parents=True)
+            (cfg / "opencode.json").write_text(
+                json.dumps(
+                    {
+                        "mcp": {
+                            "servers": {
+                                "ha-mcp": {
+                                    "type": "remote",
+                                    "url": "http://example.invalid/mcp",
+                                },
+                                "other": {"type": "local", "command": ["x"]},
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [str(RUNNER)],
+                cwd=REPO_DIR,
+                env=fake.env(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            content = json.loads(
+                (fake.state / "opencode-config-content").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(
+                content,
+                {
+                    "mcp": {
+                        "servers": {
+                            "ha-mcp": {
+                                "type": "remote",
+                                "url": "http://example.invalid/mcp",
+                                "disabled": True,
+                            },
+                            "other": {
+                                "type": "local",
+                                "command": ["x"],
+                                "disabled": True,
+                            },
+                        }
+                    }
+                },
+            )
 
 
 if __name__ == "__main__":

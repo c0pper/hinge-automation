@@ -574,6 +574,49 @@ class StandoutRoseRunnerTests(unittest.TestCase):
             [record["record"] for record in writer.records], ["profile"]
         )
 
+    def test_only_first_four_standout_profiles_are_evaluated(self):
+        cards = cards_three() + [
+            {
+                "name": "Anna",
+                "topic": "Prompt A",
+                "answer": "Answer A",
+            },
+            {
+                "name": "Camilla",
+                "topic": "Prompt B",
+                "answer": "Answer B",
+            },
+            {
+                "name": "Giusy",
+                "topic": "Prompt C",
+                "answer": "Answer C",
+            },
+        ]
+        driver = StandoutFlowDriver(cards, roses=1)
+        selector = FakeStandoutSelector(selected_id="c2")
+        ranker = FakeRanker()
+        config = make_config(
+            max_likes=1, openers=(opener_example("Ma sei mio padre"),)
+        )
+        result, _ = self.run_with_clock(
+            driver,
+            config,
+            standout_selector=selector,
+            ranker=ranker,
+        )
+        self.assertEqual(result.stop_reason, runner.STOP_MAX_LIKES_REACHED)
+        self.assertEqual(result.roses_sent, 1)
+        self.assertEqual(result.rose_candidates_scanned, 4)
+        self.assertEqual(result.rose_candidates_eligible, 4)
+        self.assertEqual(
+            [profile.name for profile in selector.calls[0]["profiles"]],
+            ["Ros", "Ilaria", "Giulia", "Anna"],
+        )
+        self.assertEqual(
+            driver.typed[0],
+            "Opener generato per Ilaria: First round is on me if",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

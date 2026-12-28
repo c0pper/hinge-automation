@@ -1,4 +1,7 @@
-"""CLI entry point: python3 -m hinge_auto [--dry-run|--inspect-profile] [--max N] --config PATH."""
+"""CLI entry point: python3 -m hinge_auto [--dry-run|--inspect-profile] [--max N] --config PATH.
+
+Also supports the ``migrate-artifacts`` and ``replay-openers`` subcommands.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +12,17 @@ import time
 from typing import Any, Callable
 
 from hinge_auto import db as db_mod
-from hinge_auto import debug_trace, dnd, importer, ntfy, progress as progress_mod, runner, states, ui
+from hinge_auto import (
+    debug_trace,
+    dnd,
+    importer,
+    ntfy,
+    progress as progress_mod,
+    replay as replay_mod,
+    runner,
+    states,
+    ui,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -65,6 +78,88 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+
+
+def build_replay_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python3 -m hinge_auto replay-openers",
+        description=(
+            "Read a local artifact snapshot in read-only mode, generate fresh "
+            "challenger openers for recent confirmed-sent profiles, and write "
+            "blind historical-versus-challenger pairs for manual review. "
+            "Never contacts adb or modifies the source snapshot."
+        ),
+    )
+    parser.add_argument(
+        "--config",
+        default="config.json",
+        metavar="PATH",
+        help="path to config.json (default: config.json)",
+    )
+    parser.add_argument(
+        "--db-path",
+        required=True,
+        metavar="PATH",
+        help="local read-only artifact database snapshot path (required)",
+    )
+    parser.add_argument(
+        "--count",
+        type=int,
+        default=replay_mod.DEFAULT_REPLAY_COUNT,
+        metavar="N",
+        help=(
+            "maximum eligible confirmed-sent profiles to select "
+            f"(default: {replay_mod.DEFAULT_REPLAY_COUNT})"
+        ),
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        metavar="DIR",
+        help=(
+            "local review output directory inside artifacts_dir "
+            "(default: <artifacts_dir>/opener-replay/<timestamp>)"
+        ),
+    )
+    return parser
+
+
+def _replay_openers(argv: list[str]) -> int:
+    parser = build_replay_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code
+        return code if isinstance(code, int) else 2
+    if args.count < 1:
+        print("error: --count must be at least 1", file=sys.stderr)
+        return 2
+    try:
+        config = runner.load_config(args.config)
+    except runner.ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    try:
+        result = replay_mod.run_replay(
+            args.db_path,
+            config,
+            count=args.count,
+            output_dir=args.output_dir,
+        )
+    except (replay_mod.ReplayError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(
+        "Replay: selected "
+        f"{result.selected_count} of requested {result.requested_count} "
+        "eligible sent profiles"
+    )
+    if result.shortfall:
+        print(f"Replay shortfall: {result.shortfall} fewer eligible profiles")
+    print(f"Review: {result.review_path}")
+    print(f"Answer key: {result.key_path}")
+    print("No likes were sent; review files contain personal data.")
+    return 0
 
 
 def build_migrate_parser() -> argparse.ArgumentParser:
@@ -189,6 +284,8 @@ def main(
     standout_selector_factory: Callable[[runner.Config], Any] | None = None,
 ) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "replay-openers":
+        return _replay_openers(raw_argv[1:])
     if raw_argv and raw_argv[0] == "migrate-artifacts":
         return _migrate_artifacts(raw_argv[1:])
     parser = build_parser()

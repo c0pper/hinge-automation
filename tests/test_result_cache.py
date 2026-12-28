@@ -265,6 +265,17 @@ class CacheKeyTests(unittest.TestCase):
                 sender=sender_persona(age=34),
                 inspiration=opener_examples(),
             ),
+            "sender hooks": lambda: result_cache.opener_key(
+                self.profile,
+                prompt,
+                model="model-a",
+                photo_description="Descrizione",
+                ranking_reason="Motivo",
+                sender=sender_persona(
+                    hooks=["Un hook completamente diverso."]
+                ),
+                inspiration=opener_examples(),
+            ),
             "inspiration": lambda: result_cache.opener_key(
                 self.profile,
                 prompt,
@@ -287,6 +298,34 @@ class CacheKeyTests(unittest.TestCase):
         for label, build_variant in variants.items():
             with self.subTest(label=label):
                 self.assertNotEqual(build_variant(), base)
+
+    def test_opener_version_changes_only_opener_key(self):
+        prompt = self.profile.prompts[0]
+        opener_base = result_cache.opener_key(
+            self.profile,
+            prompt,
+            model="model-a",
+            sender=sender_persona(),
+            inspiration=opener_examples(),
+        )
+        ranking_base = result_cache.ranking_key(self.profile, "model-a")
+        with mock.patch.object(
+            result_cache, "OPENER_PROMPT_TEMPLATE_VERSION", "v2"
+        ):
+            self.assertNotEqual(
+                result_cache.opener_key(
+                    self.profile,
+                    prompt,
+                    model="model-a",
+                    sender=sender_persona(),
+                    inspiration=opener_examples(),
+                ),
+                opener_base,
+            )
+            self.assertEqual(
+                result_cache.ranking_key(self.profile, "model-a"),
+                ranking_base,
+            )
 
 
 class ModelResultCacheTests(unittest.TestCase):

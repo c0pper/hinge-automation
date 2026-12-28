@@ -7,51 +7,51 @@ Provide a local-only stats dashboard over live-run JSONL audit artifacts so run 
 ## Requirements
 
 ### Requirement: Read live-run artifacts safely
-The dashboard backend SHALL read `run-*.jsonl` files from the configured `artifacts_dir` without modifying, truncating, or deleting artifacts through read, stats, run-detail, profile, or photo routes. Only an explicitly enabled deletion request may remove artifacts. Unrelated files and directories SHALL be ignored by scans, and unreadable files or malformed or partial JSONL lines SHALL be skipped without failing the request.
+The dashboard backend SHALL read run and profile records from the artifact database under the configured `artifacts_dir` without modifying stored records or asset files through read, stats, run-detail, profile, or photo routes. Only an explicitly enabled deletion request may remove data. Malformed or partial legacy records SHALL be skipped during import and SHALL NOT fail requests; unrelated files and directories SHALL be ignored.
 
 #### Scenario: Valid and partial logs
-- **WHEN** the artifacts directory contains complete logs, an in-progress log, a malformed line, and unrelated files
-- **THEN** the backend returns stats for all readable records and skips the malformed line and unrelated files
+- **WHEN** the database contains complete and in-progress runs and an imported legacy log had a malformed line
+- **THEN** the backend returns stats for all valid stored records and the skipped malformed line does not cause a request failure
 
 #### Scenario: No artifacts present
-- **WHEN** the artifacts directory contains no run logs or does not exist
-- **THEN** the backend returns empty stats with zero totals rather than an error
+- **WHEN** the artifact database does not exist or contains no runs
+- **THEN** the backend returns empty stats with zero totals rather than an error and does not modify unrelated files
 
 #### Scenario: Read routes leave artifacts untouched
 - **WHEN** a client requests stats, runs, run detail, profile lists, profile details, or profile photos
-- **THEN** every artifact file remains present with unchanged contents and modification time
+- **THEN** every stored run, profile, cache record, screenshot, and thumbnail remains unchanged
 
 ### Requirement: Identify completed and in-progress runs
-A run log containing a final `run` record SHALL be reported as completed with its stop reason and summary counts. A log with profile records but no `run` record SHALL be reported as in progress; its duration SHALL be computed to the current time until a stop timestamp is available.
+A stored run with a final `run` record SHALL be reported as completed with its stop reason and summary counts. A run with profile records but no final `run` record SHALL be reported as in progress; its duration SHALL be computed to the current time until a stop timestamp is available.
 
 #### Scenario: Completed run
-- **WHEN** a log contains profile records and a final `run` record
+- **WHEN** a stored run has profile records and a final run record
 - **THEN** the run is listed as completed with its stop reason, summary counts, and stop-to-start duration
 
 #### Scenario: In-progress run
-- **WHEN** a log contains profile records but no final `run` record
+- **WHEN** a stored run has profile records but no final run record
 - **THEN** the run is listed as in progress with each flushed profile record visible and an elapsed time measured from its start timestamp
 
 ### Requirement: Aggregate run and profile metrics
 The stats response SHALL include total runs, completed and in-progress run counts, total likes sent, profiles processed, status and stop-reason breakdowns, qualification verdict counts, selected prompt kind counts, extraction completeness, and average extraction scrolls. Per-profile totals SHALL prioritize profile records while run summary counts remain available for comparison.
 
 #### Scenario: Aggregate totals across runs
-- **WHEN** multiple run logs are present
-- **THEN** the stats response totals likes, profiles, and breakdowns across all readable logs and exposes per-run summaries
+- **WHEN** multiple stored or imported runs are present
+- **THEN** the stats response totals likes, profiles, and breakdowns across all stored runs and exposes per-run summaries
 
 #### Scenario: Mismatched run summary
 - **WHEN** a completed run's summary counts differ from its profile records
 - **THEN** the response reports both instead of hiding the discrepancy
 
 ### Requirement: Expose per-run detail
-The backend SHALL provide a run index and per-run detail containing metadata, profile records, qualification and ranking results, all recorded profile prompts with answers or options, selected prompts, and opener text for that run. Legacy profile records without a stored prompt list SHALL expose an empty prompt list without error. Requests for unknown run identifiers SHALL return not found rather than another run's data.
+The backend SHALL provide a run index and per-run detail from stored records containing metadata, profile records, qualification and ranking results, all recorded profile prompts with answers or options, selected prompts, and opener text for that run. Legacy profile records imported without a stored prompt list SHALL expose an empty prompt list without error. Requests for unknown run identifiers SHALL return not found rather than another run's data.
 
 #### Scenario: Known run detail
-- **WHEN** the client requests the detail for an existing completed run
+- **WHEN** the client requests the detail for an existing completed stored run
 - **THEN** the response contains that run's metadata and profile records in sequence order
 
 #### Scenario: Unknown run detail
-- **WHEN** the client requests a run identifier that does not exist
+- **WHEN** the client requests a run identifier that does not exist in the artifact database
 - **THEN** the backend responds with not found
 
 ### Requirement: Local FastAPI service and SPA serving
@@ -66,14 +66,14 @@ The backend SHALL expose `GET /api/health`, `GET /api/stats`, `GET /api/runs`, a
 - **THEN** the service serves the built frontend entry point, and missing build output produces a clear error instead of a misleading API response
 
 ### Requirement: Automatic stats refresh
-The backend SHALL revalidate the artifacts directory on each stats request so newly created, appended, or removed run logs are reflected without restarting the service. The frontend SHALL refresh stats automatically while visible and SHALL reflect in-progress and newly completed runs without a manual reload.
+The backend SHALL revalidate the artifact database on each stats request so newly committed, updated, or removed run records are reflected without restarting the service. The frontend SHALL refresh stats automatically while visible and SHALL reflect in-progress and newly completed runs without a manual reload.
 
 #### Scenario: New run appears
-- **WHEN** a new run log is created while the dashboard is open
+- **WHEN** a live run commits a new run record while the dashboard is open
 - **THEN** a subsequent refresh includes the new run without restarting the backend
 
 #### Scenario: Run record is appended
-- **WHEN** an in-progress log receives additional profile records or a final `run` record
+- **WHEN** an in-progress run commits additional profile records or a final run record
 - **THEN** the refreshed stats update the run's profiles, status, and duration
 
 ### Requirement: Redact personal data on request
@@ -165,38 +165,38 @@ The server SHALL enable run deletion only when configured with `HINGE_ALLOW_RUN_
 - **THEN** the stats response reports `delete_enabled: true` and deleting an existing completed run is allowed
 
 ### Requirement: Delete one completed run and its artifacts
-`DELETE /api/runs/{run_id}` SHALL hard-delete one completed run's `run-*.jsonl` log, its recorded stop screenshot when safely inside `artifacts_dir`, and its `profile-photos/<run_id>/` directory when present. Shared `model-cache`, `debug`, or `timer` content, other runs, and unrelated files SHALL NOT be deleted. Successful deletion SHALL return HTTP 204; in-progress runs SHALL be refused with HTTP 409 and left unchanged.
+`DELETE /api/runs/{run_id}` SHALL hard-delete one completed run's database run record and its profile records, its recorded stop screenshot when safely inside `artifacts_dir`, and its `profile-photos/<run_id>/` directory when present. Other runs, shared model-cache entries in the database, `debug` or `timer` content, and unrelated files SHALL NOT be deleted. Successful deletion SHALL return HTTP 204; in-progress runs SHALL be refused with HTTP 409 and left unchanged.
 
 #### Scenario: Completed run is removed everywhere
 - **WHEN** a client deletes an existing completed run
-- **THEN** the response is HTTP 204, that run log and its associated stop screenshot and profile-photo directory are gone, and subsequent stats, runs, run-detail, profile, and photo responses no longer include the run
+- **THEN** the response is HTTP 204, that run's database rows, associated stop screenshot, and profile-photo directory are gone, and subsequent stats, runs, run-detail, profile, and photo responses no longer include the run
 
 #### Scenario: In-progress run is refused
-- **WHEN** a client requests deletion of a run that has no final `run` record
-- **THEN** the response is HTTP 409 and the run log and its thumbnail files remain unchanged
+- **WHEN** a client requests deletion of a run that has no final run record
+- **THEN** the response is HTTP 409 and the run's database rows and thumbnail files remain unchanged
 
 #### Scenario: Missing optional artifacts do not block deletion
 - **WHEN** a completed run's recorded stop screenshot or profile-photo directory is already absent
-- **THEN** deletion still succeeds and removes the remaining run artifacts
+- **THEN** deletion still succeeds and removes the remaining run records and artifacts
 
 #### Scenario: Shared and unrelated artifacts are preserved
-- **WHEN** a completed run is deleted while `model-cache`, `debug`, `timer`, other run logs, other profile-photo directories, and unrelated files exist
-- **THEN** only the targeted run's own artifacts are removed and all other files remain
+- **WHEN** a completed run is deleted while cached model results, `debug`, `timer`, other runs, other profile-photo directories, and unrelated files exist
+- **THEN** only the targeted run's own database records and artifacts are removed and all other records and files remain
 
 #### Scenario: Failed auxiliary deletion keeps the run discoverable
 - **WHEN** removing an associated screenshot or profile-photo directory fails
-- **THEN** the response reports an error and the run log is not removed, so the run remains visible on refresh
+- **THEN** the response reports an error and the run's database records are not removed, so the run remains visible on refresh
 
 ### Requirement: Run deletion rejects unknown and unsafe targets
-Unknown or malformed run identifiers SHALL return HTTP 404 without removing files. Run deletion SHALL NOT remove files outside `artifacts_dir`: recorded screenshot paths that are unsafe or not stop-screenshot regular files SHALL be skipped without modifying any outside target, and profile-photo deletion SHALL not follow symlinks.
+Unknown or malformed run identifiers SHALL return HTTP 404 without removing records or files. Run deletion SHALL NOT remove files outside `artifacts_dir`: recorded screenshot paths that are unsafe or not stop-screenshot regular files SHALL be skipped without modifying any outside target, and profile-photo deletion SHALL not follow symlinks.
 
 #### Scenario: Unknown run is not found
-- **WHEN** a client requests deletion of a run identifier that does not correspond to a scanned `run-*.jsonl` file
-- **THEN** the response is HTTP 404 and no files are removed
+- **WHEN** a client requests deletion of a run identifier that does not correspond to a stored run
+- **THEN** the response is HTTP 404 and no records or files are removed
 
 #### Scenario: Unsafe recorded paths are not followed
 - **WHEN** a run record references an absolute path, a path containing `..`, or a path that symlink-resolves outside `artifacts_dir`
-- **THEN** the referenced outside file is left untouched while the run's own safe artifacts are deleted
+- **THEN** the referenced outside file is left untouched while the run's own safe records and artifacts are deleted
 
 ### Requirement: Dashboard run deletion flow
 The dashboard SHALL offer deletion only for completed runs when deletion is enabled, from the Runs table and run detail. Deletion requires explicit confirmation naming the run; cancelling sends no request. Success shows feedback, refreshes stats, and returns from open detail to overview. Failure keeps the run visible and shows its error. Controls are hidden or disabled when deletion is disabled or the run is in progress.

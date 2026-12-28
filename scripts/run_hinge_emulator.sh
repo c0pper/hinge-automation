@@ -83,6 +83,33 @@ if [ -z "$OPENCODE_BIN" ] && [ -x "$HOME/.local/bin/opencode" ]; then
     OPENCODE_BIN="$HOME/.local/bin/opencode"
 fi
 if [ -n "$OPENCODE_BIN" ]; then
+    # Hinge model calls are pure text/vision completions with all tools
+    # denied. Disable configured MCP servers for this service instance so a
+    # slow or unreachable remote MCP server cannot block the first prompt.
+    OPENCODE_CONFIG_CONTENT="$(python3 - <<'PY'
+import json
+from pathlib import Path
+
+try:
+    data = json.loads(
+        (Path.home() / ".config/opencode/opencode.json").read_text(
+            encoding="utf-8"
+        )
+    )
+except Exception:
+    data = {}
+servers = data.get("mcp", {}).get("servers") if isinstance(data, dict) else {}
+disabled = {}
+if isinstance(servers, dict):
+    for name, config in servers.items():
+        if isinstance(config, dict):
+            disabled[name] = {**config, "disabled": True}
+        elif isinstance(name, str):
+            disabled[name] = {"disabled": True}
+print(json.dumps({"mcp": {"servers": disabled}}))
+PY
+)"
+    export OPENCODE_CONFIG_CONTENT
     emulator_log "Ensuring OpenCode service is running"
     "$OPENCODE_BIN" service start >>"$LOG_FILE" 2>&1 || true
 else

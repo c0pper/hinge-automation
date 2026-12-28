@@ -47,6 +47,7 @@ LIKE_TARGET_EXTRA_SCROLLS = 2
 HORIZONTAL_SCROLL_DURATION_MS = 300
 DEFAULT_MAX_HORIZONTAL_SCROLLS = 16
 DEFAULT_MAX_STANDOUTS = 30
+DEFAULT_MAX_STANDOUT_PROFILES = 4
 BASE_SCREEN_WIDTH = 1080
 BASE_SCREEN_HEIGHT = 2400
 
@@ -99,6 +100,7 @@ DEFAULT_RANKER_MODEL = "opencode-go/deepseek-v4.1-flash"
 DEFAULT_RANKER_TIMEOUT_SEC = 60.0
 DEFAULT_QUALIFIER_MODEL = location_mod.DEFAULT_MODEL
 DEFAULT_QUALIFIER_TIMEOUT_SEC = location_mod.DEFAULT_TIMEOUT_SEC
+DEFAULT_STANDOUT_TIMEOUT_SEC = 180.0
 
 CLEAN_STOP_REASONS = frozenset({STOP_LIMIT_REACHED, STOP_MAX_LIKES_REACHED})
 
@@ -136,8 +138,10 @@ class Config:
     artifacts_dir: str = "artifacts"
     max_scrolls: int = 8
     max_horizontal_scrolls: int = DEFAULT_MAX_HORIZONTAL_SCROLLS
+    max_standout_profiles: int = DEFAULT_MAX_STANDOUT_PROFILES
     ranker_model: str = DEFAULT_RANKER_MODEL
     ranker_timeout_sec: float = DEFAULT_RANKER_TIMEOUT_SEC
+    standout_timeout_sec: float = DEFAULT_STANDOUT_TIMEOUT_SEC
     prioritize_standout_rose: bool = False
     enable_dnd: bool = True
 
@@ -308,6 +312,18 @@ def config_from_dict(data: Any) -> Config:
             "config.max_horizontal_scrolls must be a non-negative integer"
         )
 
+    max_standout_profiles = data.get(
+        "max_standout_profiles", DEFAULT_MAX_STANDOUT_PROFILES
+    )
+    if (
+        isinstance(max_standout_profiles, bool)
+        or not isinstance(max_standout_profiles, int)
+        or max_standout_profiles < 0
+    ):
+        raise ConfigError(
+            "config.max_standout_profiles must be a non-negative integer"
+        )
+
     ranker_model = data.get("ranker_model", DEFAULT_RANKER_MODEL)
     if not isinstance(ranker_model, str) or not ranker_model.strip():
         raise ConfigError("config.ranker_model must be a non-empty string")
@@ -333,9 +349,13 @@ def config_from_dict(data: Any) -> Config:
         artifacts_dir=artifacts_dir.strip(),
         max_scrolls=max_scrolls,
         max_horizontal_scrolls=max_horizontal_scrolls,
+        max_standout_profiles=max_standout_profiles,
         ranker_model=ranker_model.strip(),
         ranker_timeout_sec=_require_positive_number(
             data, "ranker_timeout_sec", DEFAULT_RANKER_TIMEOUT_SEC
+        ),
+        standout_timeout_sec=_require_positive_number(
+            data, "standout_timeout_sec", DEFAULT_STANDOUT_TIMEOUT_SEC
         ),
         prioritize_standout_rose=prioritize_standout_rose,
         enable_dnd=enable_dnd,
@@ -854,7 +874,7 @@ def default_standout_selector(config: Config) -> Any:
     return compatibility_mod.StandoutSelector(
         ranker_mod.OpenCodeClient(),
         model=compatibility.model,
-        timeout_sec=compatibility.timeout_sec,
+        timeout_sec=config.standout_timeout_sec,
         soft=compatibility.soft,
     )
 
@@ -2095,7 +2115,8 @@ class Runner:
         candidates: list[StandoutCandidate] = []
         first_card_name = ""
         card_index = 0
-        while card_index < DEFAULT_MAX_STANDOUTS:
+        scan_limit = self.config.max_standout_profiles
+        while card_index < scan_limit:
             state = states.classify_screen(nodes, self.config.limit_markers)
             if state == states.LIMIT_PROMPT:
                 return self._stop(result, STOP_LIMIT_REACHED), None
@@ -2249,7 +2270,7 @@ class Runner:
                 return self._stop(result, STOP_UNKNOWN_SCREEN), None
 
         if not states.has_standout_end_marker(nodes):
-            for _ in range(DEFAULT_MAX_STANDOUTS):
+            for _ in range(max(DEFAULT_MAX_STANDOUTS, scan_limit)):
                 points = self._standout_swipe_points(nodes, forward=True)
                 if points is None:
                     break

@@ -29,6 +29,7 @@ def sample_sender(**overrides):
         "looking_for": "A relationship",
         "interests": ["Cooking", "Hiking"],
         "bio": "Curious and direct.",
+        "hooks": ["So suonare il pianoforte.", "Ho vissuto a Roma."],
         "tone": ["Playful", "Direct"],
         "emoji": "never",
         "use_my_details": "Only when genuinely connected.",
@@ -136,6 +137,36 @@ class ConfigStandoutRoseTests(unittest.TestCase):
             runner.config_from_dict(data).prioritize_standout_rose
         )
 
+    def test_max_standout_profiles_defaults_to_four_and_validates(self):
+        data = base_config()
+        self.assertEqual(runner.config_from_dict(data).max_standout_profiles, 4)
+        data["max_standout_profiles"] = 0
+        self.assertEqual(runner.config_from_dict(data).max_standout_profiles, 0)
+        data["max_standout_profiles"] = 6
+        self.assertEqual(runner.config_from_dict(data).max_standout_profiles, 6)
+        for bad in (-1, 1.5, "4", True, []):
+            with self.subTest(bad=bad):
+                invalid = base_config()
+                invalid["max_standout_profiles"] = bad
+                with self.assertRaises(runner.ConfigError):
+                    runner.config_from_dict(invalid)
+        shipped = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(shipped["max_standout_profiles"], 4)
+
+    def test_standout_timeout_default_and_validation(self):
+        data = base_config()
+        self.assertEqual(runner.config_from_dict(data).standout_timeout_sec, 180.0)
+        data["standout_timeout_sec"] = 240
+        self.assertEqual(runner.config_from_dict(data).standout_timeout_sec, 240.0)
+        for bad in (0, -1, "180", True, None):
+            with self.subTest(bad=bad):
+                invalid = base_config()
+                invalid["standout_timeout_sec"] = bad
+                with self.assertRaises(runner.ConfigError):
+                    runner.config_from_dict(invalid)
+        shipped = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(shipped["standout_timeout_sec"], 180.0)
+
 
 class ConfigMaxLikesTests(unittest.TestCase):
     def test_missing_or_null_max_likes_means_unlimited(self):
@@ -216,6 +247,7 @@ class ConfigOpenerTests(unittest.TestCase):
             "looking_for",
             "interests",
             "bio",
+            "hooks",
             "tone",
             "emoji",
             "use_my_details",
@@ -299,6 +331,10 @@ class ConfigSenderTests(unittest.TestCase):
         self.assertIn("Software engineer", sender.job_or_study)
         self.assertEqual(sender.looking_for, "conoscere nuove persone")
         self.assertTrue(sender.bio.strip())
+        self.assertEqual(len(sender.hooks), 10)
+        self.assertIn(
+            "Il mio Netflix personale si chiama Jellyfin.", sender.hooks
+        )
         self.assertEqual(sender.emoji, "never")
         self.assertTrue(sender.use_my_details.strip())
         self.assertTrue(sender.never_mention)
@@ -313,11 +349,15 @@ class ConfigSenderTests(unittest.TestCase):
                 "looking_for",
                 "interests",
                 "bio",
+                "hooks",
                 "tone",
                 "emoji",
                 "use_my_details",
                 "never_mention",
             },
+        )
+        self.assertEqual(
+            sender.to_payload()["hooks"], list(sender.hooks)
         )
 
     def test_missing_or_malformed_sender_is_rejected(self):
@@ -359,6 +399,17 @@ class ConfigSenderTests(unittest.TestCase):
                 with self.assertRaises(runner.ConfigError):
                     runner.config_from_dict(data)
 
+    def test_missing_or_malformed_sender_hooks_are_rejected(self):
+        for bad in (None, [], [""], ["   "], ["ok", None], "hook", 3):
+            with self.subTest(bad=bad):
+                sender = sample_sender()
+                if bad is None:
+                    sender.pop("hooks")
+                else:
+                    sender["hooks"] = bad
+                with self.assertRaises(runner.ConfigError):
+                    runner.config_from_dict(base_config(sender=sender))
+
     def test_empty_never_mention_list_is_allowed(self):
         config = runner.config_from_dict(
             base_config(sender=sample_sender(never_mention=[]))
@@ -376,7 +427,7 @@ class ConfigQualificationTests(unittest.TestCase):
             config.qualification.model,
             "opencode-go/deepseek-v4.1-flash",
         )
-        self.assertEqual(config.qualification.timeout_sec, 20.0)
+        self.assertEqual(config.qualification.timeout_sec, 60.0)
         self.assertEqual(config.qualification.extra_places, [])
 
     def test_qualification_defaults_and_optional_lists(self):
@@ -464,7 +515,7 @@ class ConfigCompatibilityTests(unittest.TestCase):
             config.compatibility.model,
             "opencode-go/deepseek-v4.1-flash",
         )
-        self.assertEqual(config.compatibility.timeout_sec, 60.0)
+        self.assertEqual(config.compatibility.timeout_sec, 180.0)
         self.assertEqual(
             config.compatibility.soft,
             (

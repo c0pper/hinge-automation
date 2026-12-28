@@ -55,6 +55,10 @@ def sender_persona_payload(**overrides) -> dict:
         "looking_for": "conoscere nuove persone",
         "interests": ["Cooking", "Linux"],
         "bio": "Curious and direct.",
+        "hooks": [
+            "Ho quasi perso la coincidenza tra due voli per il poco tempo tra l'arrivo e la partenza.",
+            "Il mio Netflix personale si chiama Jellyfin.",
+        ],
         "tone": ["Casual", "Dry humor"],
         "emoji": "never",
         "use_my_details": (

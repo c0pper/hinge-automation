@@ -41,7 +41,7 @@ ls -t ~/hinge-autoamation/artifacts/timer/run-*.log | head -1
 '
 ```
 
-`--no-block` is required: the unit is `Type=oneshot` and can run for up to 30
+`--no-block` is required: the unit is `Type=oneshot` and can run for up to 60
 minutes, so plain `start` would wait for the whole live run. The service runs
 live (real likes/comments), not a dry run, and with no `HINGE_MAX_LIKES` cap by
 default, so it continues until Hinge's like/subscription limit.

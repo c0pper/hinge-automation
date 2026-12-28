@@ -8,15 +8,15 @@ of an interrupted profile reuse them instead of calling the model again.
 ## Requirements
 
 ### Requirement: Persistent validated result cache
-The system SHALL persist validated prompt-ranking results, validated compatibility verdicts, and validated generated openers locally under the configured `artifacts_dir` and SHALL reuse them for the same profile on subsequent live runs and dry-runs without calling the model for the cached stage. Cache files SHALL hold only validated model outputs and SHALL NOT contain temporary photo screenshot paths.
+The system SHALL persist validated prompt-ranking results, validated compatibility verdicts, and validated generated openers in the artifact database under the configured `artifacts_dir` and SHALL reuse them for the same profile on subsequent live runs and dry-runs without calling the model for the cached stage. Cache entries SHALL hold only validated model outputs and SHALL NOT contain temporary photo screenshot paths.
 
 #### Scenario: First run saves ranking and opener
 - **WHEN** a qualified profile is ranked and its opener is generated successfully
-- **THEN** the validated ranking result and the validated opener are saved in the cache under `artifacts_dir`
+- **THEN** the validated ranking result and the validated opener are saved as cache entries in the artifact database under `artifacts_dir`
 
 #### Scenario: First run saves compatibility verdict
 - **WHEN** a profile passing the hard rule receives a validated compatibility verdict
-- **THEN** the validated compatibility verdict is saved in the cache under `artifacts_dir`
+- **THEN** the validated compatibility verdict is saved as a cache entry in the artifact database under `artifacts_dir`
 
 #### Scenario: Rerun reuses ranking and opener
 - **WHEN** a run processes the same qualified profile content and configuration after a previous run cached its ranking and opener
@@ -110,12 +110,12 @@ Before returning any cached result, the system SHALL validate it against the cur
 - **THEN** the entry is ignored as a miss and the opener model is called
 
 #### Scenario: Corrupt or unreadable cache file is ignored
-- **WHEN** a cache file contains invalid JSON, has an unexpected shape, or cannot be read
+- **WHEN** a stored cache entry contains invalid JSON, has an unexpected shape, or cannot be read
 - **THEN** the system treats it as a cache miss, regenerates the result, and the run outcome matches a normal cache miss
 
 #### Scenario: Cache miss preserves model failure handling
 - **WHEN** no valid cache entry exists and the compatibility model call fails or returns an invalid result
-- **THEN** the failure is reported and the run continues to ranking and the like flow
+- **THEN** the failure is reported and the run continues to ranking and the like workflow
 
 #### Scenario: Cache miss remains fail-closed for ranking and opener
 - **WHEN** no valid cache entry exists and the ranking or opener model call fails or returns an invalid result
@@ -133,15 +133,10 @@ After a like is confirmed sent, the system SHALL remove the cached compatibility
 - **THEN** the cached compatibility, ranking, and opener entries remain available for the next run
 
 ### Requirement: Cache storage is best effort
-Cache reads, writes, and cleanup SHALL be best effort. If the cache directory
-or a cache file cannot be created, read, written, or removed, the system SHALL
-continue the run, fall back to calling the model as on a miss where needed,
-emit at most a warning, and SHALL NOT change stop reasons, like counts, or
-device actions. Cache writes SHALL be atomic so an interrupted write cannot
-corrupt an existing valid entry.
+Cache reads, writes, and cleanup SHALL be best effort. If the artifact database or a cache entry cannot be opened, created, read, written, or removed, the system SHALL continue the run, fall back to calling the model as on a miss where needed, emit at most a warning, and SHALL NOT change stop reasons, like counts, or device actions. Cache writes SHALL be atomic so an interrupted write cannot corrupt an existing valid entry.
 
 #### Scenario: Unwritable cache directory does not alter the run
-- **WHEN** the cache location cannot be written during a live run
+- **WHEN** the artifact database location cannot be written during a live run
 - **THEN** the run still ranks, generates the opener, performs the normal device flow, and reports its normal stop reason and counts
 
 #### Scenario: Interrupted write does not corrupt an existing entry
