@@ -750,3 +750,211 @@ def vitals_strip_page(
         )
         x += 340
     return nodes
+
+
+def _standout_bottom_nav():
+    return [
+        Node(desc="Discover", center=(54, 1160), bounds=(0, 1121, 108, 1200)),
+        Node(desc="Standouts", center=(162, 1160), bounds=(108, 1121, 216, 1200)),
+        Node(desc="Likes You", center=(270, 1160), bounds=(216, 1121, 324, 1200)),
+        Node(desc="Matches", center=(378, 1160), bounds=(324, 1121, 432, 1200)),
+        Node(desc="Profile Hub", center=(486, 1160), bounds=(432, 1121, 540, 1200)),
+    ]
+
+
+def _standout_header(roses: int = 1):
+    count = f"{roses} rose{'s' if roses != 1 else ''} remaining"
+    return [
+        Node(text="Standouts", center=(102, 181), bounds=(26, 159, 179, 204)),
+        Node(desc="Learn more", center=(210, 181), bounds=(179, 150, 242, 213), clickable=True),
+        Node(desc="Send a Rose", center=(437, 181), bounds=(360, 154, 514, 209)),
+        Node(desc=count, center=(453, 181), bounds=(418, 170, 488, 193)),
+    ]
+
+
+def standouts_carousel_nodes(
+    cards,
+    index: int = 0,
+    *,
+    roses: int = 1,
+) -> list[Node]:
+    """Build the synthetic Standouts carousel showing cards[index] fully."""
+    nodes = [
+        Node(
+            center=(270, 673),
+            bounds=(0, 225, 540, 1121),
+            scrollable=True,
+        )
+    ]
+    card = cards[index]
+    name = card["name"]
+    nodes.extend(
+        [
+            Node(text=name, center=(104, 324), bounds=(74, 302, 135, 347)),
+            Node(desc=card["topic"], center=(253, 831), bounds=(106, 818, 400, 844)),
+            Node(desc=card["answer"], center=(270, 918), bounds=(106, 860, 434, 976)),
+            Node(
+                desc="Like",
+                center=(421, 1023),
+                bounds=(390, 992, 453, 1055),
+                clickable=True,
+            ),
+        ]
+    )
+    if index + 1 < len(cards):
+        next_name = cards[index + 1]["name"]
+        nodes.append(
+            Node(text=next_name, center=(537, 324), bounds=(534, 302, 540, 347))
+        )
+    nodes.extend(_standout_header(roses))
+    nodes.extend(_standout_bottom_nav())
+    return nodes
+
+
+def standouts_end_nodes(*, roses: int = 1) -> list[Node]:
+    """Build the Standouts end screen with the Back to start control."""
+    nodes = [
+        Node(
+            center=(270, 673),
+            bounds=(0, 225, 540, 1121),
+            scrollable=True,
+        ),
+        Node(text="Next refresh in", center=(234, 731), bounds=(173, 720, 295, 743)),
+        Node(text="15 hours", center=(334, 731), bounds=(300, 720, 368, 743)),
+        Node(
+            text="You've seen today's Standouts",
+            center=(270, 832),
+            bounds=(79, 793, 461, 872),
+        ),
+        Node(
+            text="Check back later for a new set of profiles.",
+            center=(270, 923),
+            bounds=(79, 893, 461, 953),
+        ),
+        Node(
+            text="Back to start",
+            center=(270, 1021),
+            bounds=(208, 1008, 332, 1034),
+        ),
+    ]
+    nodes.extend(_standout_header(roses))
+    nodes.extend(_standout_bottom_nav())
+    return nodes
+
+
+def standout_profile_nodes(
+    name: str = "Ros",
+    topic: str = "Do you agree or disagree that",
+    answer: str = "il signore degli anelli è la migliore trilogia",
+    *,
+    extra: Iterable[Node] = (),
+) -> list[Node]:
+    """Build one opened Standouts full profile view."""
+    nodes = [
+        Node(desc="Back", center=(35, 157), bounds=(4, 126, 67, 189), clickable=True),
+        Node(desc="Selfie Verified", center=(293, 157), bounds=(283, 147, 304, 168), clickable=True),
+        Node(desc="More", center=(500, 157), bounds=(469, 126, 532, 189), clickable=True),
+        Node(desc="Skip", center=(66, 1054), bounds=(26, 1014, 107, 1095), clickable=True),
+        Node(text=name, center=(53, 210), bounds=(26, 188, 80, 233)),
+        Node(desc=f"{name}'s photo", center=(270, 430), bounds=(26, 280, 514, 580)),
+        Node(
+            desc=f"Prompt: {topic} Answer: {answer}",
+            center=(270, 760),
+            bounds=(26, 650, 514, 870),
+        ),
+        Node(desc="Like prompt", center=(469, 900), bounds=(438, 869, 501, 932), clickable=True),
+        Node(desc="Lives in: Napoli", center=(270, 980), bounds=(200, 960, 340, 1000)),
+    ]
+    nodes.extend(extra)
+    nodes.extend(_standout_bottom_nav())
+    return nodes
+
+
+def standout_composer_nodes(
+    name: str = "Ros",
+    topic: str = "Do you agree or disagree that",
+    answer: str = "il signore degli anelli è la migliore trilogia",
+    *,
+    with_message: bool = False,
+    include_send: bool = True,
+    extra: Iterable[Node] = (),
+) -> list[Node]:
+    """Build the clipped or scrolled Standouts rose composer."""
+    if include_send:
+        input_node = Node(
+            desc="Edit comment",
+            center=(270, 698),
+            bounds=(47, 653, 493, 743),
+        )
+        send_label = "Send a Rose with message" if with_message else "Send a Rose"
+        send_node = Node(
+            desc=send_label,
+            center=(270, 786),
+            bounds=(47, 759, 493, 814),
+            clickable=True,
+        )
+    else:
+        input_node = Node(
+            desc="Edit comment",
+            center=(270, 1065),
+            bounds=(47, 1020, 493, 1110),
+        )
+        send_node = None
+    nodes = [
+        Node(desc="Back", center=(35, 157), bounds=(4, 126, 67, 189), clickable=True),
+        Node(desc="Selfie Verified", center=(293, 157), bounds=(283, 147, 304, 168), clickable=True),
+        Node(desc="More", center=(500, 157), bounds=(469, 126, 532, 189), clickable=True),
+        Node(desc="Skip", center=(66, 1054), bounds=(26, 1014, 107, 1095), clickable=True),
+        Node(
+            desc=f"Prompt: {topic} Answer: {answer}",
+            center=(270, 495),
+            bounds=(47, 354, 493, 637),
+        ),
+        input_node,
+    ]
+    if send_node is not None:
+        nodes.append(send_node)
+    nodes.extend(extra)
+    nodes.extend(_standout_bottom_nav())
+    return nodes
+
+
+class FakeStandoutSelector:
+    """In-memory Standouts selector with configurable selected candidate."""
+
+    def __init__(
+        self,
+        selected_id: str = "c1",
+        *,
+        error: Exception | None = None,
+        evidence: tuple[str, ...] = ("Shared interests",),
+        reason: str = "Most compatible standout.",
+        order=None,
+    ) -> None:
+        self.selected_id = selected_id
+        self.error = error
+        self.evidence = evidence
+        self.reason = reason
+        self.order = order
+        self.calls: list[dict] = []
+
+    def select(self, profiles, *, sender):
+        self.calls.append({"profiles": list(profiles), "sender": sender})
+        if self.error is not None:
+            raise self.error
+        ids = [f"c{index}" for index in range(1, len(self.calls[-1]["profiles"]) + 1)]
+        selected = self.selected_id
+        if selected not in ids:
+            raise compatibility_mod.InvalidCompatibilityResult(
+                f"test selector selected unknown id {selected}"
+            )
+        if self.order is not None:
+            order = list(self.order)
+        else:
+            order = [selected] + [item for item in ids if item != selected]
+        return compatibility_mod.StandoutSelectionResult(
+            selected_id=selected,
+            order=tuple(order),
+            evidence=tuple(self.evidence),
+            reason=self.reason,
+        )

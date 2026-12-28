@@ -379,5 +379,104 @@ class EvaluatorTests(unittest.TestCase):
                     evaluator.evaluate(_profile(), sender=sender_persona())
 
 
+class StandoutSelectionTests(unittest.TestCase):
+    def test_prompt_and_parser_roundtrip(self):
+        profiles = [
+            _profile(name="Ros"),
+            _profile(name="Ilaria"),
+        ]
+        prompt = compatibility.build_standout_selection_prompt(
+            profiles, sender_persona(), ("Curious",)
+        )
+        self.assertIn('"id": "c1"', prompt)
+        self.assertIn('"id": "c2"', prompt)
+        self.assertIn("Ros", prompt)
+        self.assertIn("Curious", prompt)
+        raw = json.dumps(
+            {
+                "order": ["c2", "c1"],
+                "selected": "c2",
+                "evidence": ["Shared curiosity"],
+                "reason": "Best fit.",
+            }
+        )
+        result = compatibility.parse_standout_selection_response(
+            raw, ["c1", "c2"]
+        )
+        self.assertEqual(result.selected_id, "c2")
+        self.assertEqual(result.order, ("c2", "c1"))
+        self.assertEqual(result.evidence, ("Shared curiosity",))
+        self.assertEqual(result.reason, "Best fit.")
+
+    def test_parser_rejects_invalid_shapes_and_mismatches(self):
+        base = {
+            "order": ["c1", "c2"],
+            "selected": "c1",
+            "evidence": ["x"],
+            "reason": "y",
+        }
+        bad_payloads = [
+            "not json",
+            json.dumps([]),
+            json.dumps({**base, "extra": True}),
+            json.dumps({**base, "order": ["c1"]}),
+            json.dumps({**base, "order": ["c1", "c1"]}),
+            json.dumps({**base, "order": ["c1", "c3"]}),
+            json.dumps({**base, "selected": "c2"}),
+            json.dumps({**base, "evidence": []}),
+            json.dumps({**base, "reason": " "}),
+        ]
+        for raw in bad_payloads:
+            with self.subTest(raw=raw):
+                with self.assertRaises(compatibility.InvalidCompatibilityResult):
+                    compatibility.parse_standout_selection_response(
+                        raw, ["c1", "c2"]
+                    )
+        with self.assertRaises(compatibility.InvalidCompatibilityResult):
+            compatibility.parse_standout_selection_response(
+                json.dumps(base), []
+            )
+
+    def test_selector_calls_client_and_maps_errors(self):
+        raw = json.dumps(
+            {
+                "order": ["c2", "c1"],
+                "selected": "c2",
+                "evidence": ["Nearby"],
+                "reason": "Closer.",
+            }
+        )
+        client = FakeCompatibilityClient(raw)
+        selector = compatibility.StandoutSelector(
+            client, model="test-model", timeout_sec=7.0, soft=("Kind",)
+        )
+        result = selector.select(
+            [_profile(name="Ros"), _profile(name="Ilaria")],
+            sender=sender_persona(),
+        )
+        self.assertEqual(result.selected_id, "c2")
+        call = client.calls[0]
+        self.assertEqual(call["model"], "test-model")
+        self.assertEqual(call["timeout_sec"], 7.0)
+        self.assertEqual(call["images"], [])
+        self.assertIn("Kind", call["prompt"])
+
+        for exc, expected in (
+            (TimeoutError("slow"), compatibility.CompatibilityTimeout),
+            (ranker.RankerTimeout("slow"), compatibility.CompatibilityTimeout),
+            (RuntimeError("down"), compatibility.CompatibilityUnavailable),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                broken = compatibility.StandoutSelector(
+                    FakeCompatibilityClient(error=exc)
+                )
+                with self.assertRaises(expected):
+                    broken.select([_profile()], sender=sender_persona())
+        with self.assertRaises(compatibility.InvalidCompatibilityResult):
+            compatibility.StandoutSelector(
+                FakeCompatibilityClient(raw)
+            ).select([], sender=sender_persona())
+
+
 if __name__ == "__main__":
     unittest.main()

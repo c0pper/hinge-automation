@@ -112,6 +112,31 @@ class ConfigDndTests(unittest.TestCase):
         self.assertTrue(runner.config_from_dict(data).enable_dnd)
 
 
+class ConfigStandoutRoseTests(unittest.TestCase):
+    def test_prioritize_standout_rose_defaults_false_and_parses_booleans(self):
+        data = base_config()
+        self.assertFalse(runner.config_from_dict(data).prioritize_standout_rose)
+        data["prioritize_standout_rose"] = True
+        self.assertTrue(runner.config_from_dict(data).prioritize_standout_rose)
+        data["prioritize_standout_rose"] = False
+        self.assertFalse(runner.config_from_dict(data).prioritize_standout_rose)
+
+    def test_prioritize_standout_rose_rejects_non_booleans(self):
+        for bad in (None, 0, 1, "true", "", [], {}):
+            with self.subTest(bad=bad):
+                data = base_config()
+                data["prioritize_standout_rose"] = bad
+                with self.assertRaises(runner.ConfigError):
+                    runner.config_from_dict(data)
+
+    def test_shipped_config_prioritizes_standout_rose(self):
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertIs(data["prioritize_standout_rose"], True)
+        self.assertTrue(
+            runner.config_from_dict(data).prioritize_standout_rose
+        )
+
+
 class ConfigMaxLikesTests(unittest.TestCase):
     def test_missing_or_null_max_likes_means_unlimited(self):
         data = base_config()

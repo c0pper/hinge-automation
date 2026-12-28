@@ -30,6 +30,9 @@ from hinge_auto.profile import (
 from hinge_auto.ui import Node
 
 DISCOVER_PROFILE = "discover_profile"
+STANDOUTS = "standouts"
+STANDOUT_PROFILE = "standout_profile"
+STANDOUT_COMPOSER = "standout_composer"
 LIMIT_PROMPT = "limit_prompt"
 LIKE_COMPOSER = "like_composer"
 SEND_CONFIRMATION = "send_confirmation"
@@ -59,6 +62,82 @@ SEND_CONFIRMATION_PATTERNS = (
 CONFIRM_SEND_PATTERNS = (
     re.compile(r"^send\s+like\s+anyway$", re.I),
 )
+ROSE_SEND_PATTERNS = (
+    re.compile(r"^send\s+(?:a\s+)?rose(?:\s+with\s+message)?$", re.I),
+)
+
+# --- Standouts selectors ----------------------------------------------------
+# Captured from the Dockerized emulator (2026-12-28):
+# - carousel: header "Standouts", "Learn more", "Send a Rose",
+#   "1 rose remaining", horizontal scrollable container, card "Like" button;
+#   end screen has "You've seen today's Standouts" and "Back to start".
+# - standout profile: top-left "Back", plain "Skip" (no name), photo/prompt
+#   Like controls, no Save button.
+# - standout composer: "Edit comment" plus "Send a Rose" (or
+#   "Send a Rose with message" after typing), clipped until scrolled into view.
+BACK_PATTERN = re.compile(r"^back$", re.I)
+BACK_TO_START_PATTERN = re.compile(r"^back\s+to\s+start$", re.I)
+STANDOUT_SKIP_PATTERN = re.compile(r"^skip$", re.I)
+STANDOUTS_LEARN_MORE_PATTERN = re.compile(r"^learn\s+more$", re.I)
+STANDOUT_END_PATTERNS = (
+    BACK_TO_START_PATTERN,
+    re.compile(r"^you['’]ve\s+seen\s+today['’]s\s+standouts$", re.I),
+)
+ROSE_COUNT_PATTERN = re.compile(
+    r"^(?P<count>\d+)\s+roses?\s+(?:remaining|left)$", re.I
+)
+NO_ROSES_PATTERN = re.compile(
+    r"^(?:no|zero)\s+roses?\b.*$", re.I
+)
+
+
+def rose_count(nodes: Sequence[Node]) -> int | None:
+    """Return the remaining rose count shown in Standouts, or None."""
+    for label in iter_labels(nodes):
+        stripped = label.strip()
+        match = ROSE_COUNT_PATTERN.match(stripped)
+        if match:
+            return int(match.group("count"))
+        if NO_ROSES_PATTERN.match(stripped):
+            return 0
+    return None
+
+
+def is_profile_screen(state: str) -> bool:
+    """Return True for profile views that share scroll-only extraction."""
+    return state in (DISCOVER_PROFILE, STANDOUT_PROFILE)
+
+
+def has_standout_end_marker(nodes: Sequence[Node]) -> bool:
+    return has_label(nodes, STANDOUT_END_PATTERNS)
+
+
+def is_standouts_screen(nodes: Sequence[Node]) -> bool:
+    """Return True when the Standouts carousel (or its end screen) is visible."""
+    if has_label(nodes, BACK_PATTERN):
+        return False
+    if not any(
+        value.strip().casefold() == "standouts" for value in iter_labels(nodes)
+    ):
+        return False
+    return (
+        rose_count(nodes) is not None
+        or has_standout_end_marker(nodes)
+        or has_label(nodes, STANDOUTS_LEARN_MORE_PATTERN)
+    )
+
+
+def find_bottom_nav(nodes: Sequence[Node], label: str) -> Node | None:
+    """Return the bottom-most node with an exact label (navbar buttons)."""
+    needle = label.strip().casefold()
+    matches = [
+        node
+        for node in nodes
+        if any(value.strip().casefold() == needle for value in node.labels())
+    ]
+    if not matches:
+        return None
+    return max(matches, key=lambda node: node.center[1])
 
 
 def iter_labels(nodes: Sequence[Node]) -> Iterable[str]:
@@ -335,6 +414,20 @@ def classify_screen(
         return LIKE_COMPOSER
     if has_label(nodes, SEND_CONFIRMATION_PATTERNS):
         return SEND_CONFIRMATION
+    has_back = has_label(nodes, BACK_PATTERN)
+    if has_back and (
+        has_label(nodes, COMPOSER_INPUT_PATTERNS)
+        or has_label(nodes, ROSE_SEND_PATTERNS)
+    ):
+        return STANDOUT_COMPOSER
+    if is_standouts_screen(nodes):
+        return STANDOUTS
+    if has_back and (
+        has_label(nodes, LIKE_PATTERNS)
+        or has_label(nodes, STANDOUT_SKIP_PATTERN)
+        or has_label(nodes, SAVE_PATTERN)
+    ):
+        return STANDOUT_PROFILE
     has_skip = has_label(nodes, SKIP_PATTERN)
     has_like = has_label(nodes, LIKE_PATTERNS)
     has_save = has_label(nodes, SAVE_PATTERN)

@@ -523,6 +523,7 @@ bound to `127.0.0.1`; do not publish it on a public interface.
 | `openers` | Non-empty list of structured proven opener examples used only as style inspiration for the model-generated opener: each object has `kind` (`text` or `photo`), a non-empty `opener`, and for `text` a non-empty `prompt` plus optional `answer`. Extra/missing fields or unsupported kinds fail startup. Examples are all included in the writer prompt and are never sent directly as comments; no placeholder or template substitution is performed. |
 | `sender` | Required object with the sender's persona and voice context: `gender`, `age`, `city_or_neighbourhood`, `languages`, `job_or_study`, `looking_for`, `interests`, `bio`, `tone`, `emoji`, `use_my_details`, and `never_mention`. Missing or unknown keys and invalid types fail startup. |
 | `max_likes` | Optional non-negative integer run cap; `null` or omitted means no cap, so the run continues until Hinge's free-like/subscription limit. `--max N` overrides it for a single run; `0` stops before processing any profile. |
+| `prioritize_standout_rose` | Optional boolean (default `false`; the shipped `config.json` sets it to `true`). When `true`, before the Discover loop the live run opens Standouts, checks the remaining rose count, scans all Standout profiles, asks the compatibility model to pick the most compatible qualified one, replies to its selected prompt with a rose, and then continues the normal Discover run. When no rose is available or selection fails, the rose is not spent and the run continues with Discover. |
 | `enable_dnd` | Optional boolean (default `true`). When `true`, temporarily enables total-silence Do Not Disturb after preflight and restores the previous interruption filter when the mode exits; `false` issues no Do Not Disturb commands. |
 | `settle_delay_sec` | Pause after taps/typing before polling for the next screen (default `0.5`). |
 | `timeout_sec` | Maximum wait for an expected screen or profile change (default `10.0`). |
@@ -665,6 +666,43 @@ continues to ranking and the like flow and reports the failure in the run
 summary notification, while a valid `unclear` verdict is deliberately
 permissive and allows the like to proceed. A valid `incompatible` verdict still
 skips the profile.
+
+### Standouts rose priority
+
+When `prioritize_standout_rose` is enabled, a live run first checks the
+**Standouts** tab before processing Discover. Standouts availability is read
+from the recorded remaining-rose count in the Standouts header (`N rose(s)
+remaining`). If no positive count is visible (including `0`/`No roses`), the
+run logs that no rose is available, returns to Discover, and continues the
+normal Discover run without spending anything.
+
+When at least one rose is available, the runner moves through the horizontal
+Standouts carousel one card at a time. Opening a card at a safe photo-area point
+shows the full Standout profile using the same scroll-only extraction,
+Campania qualification, and video exclusion as Discover (the top-left `Back`
+control returns to the carousel at the same card). The plain Standouts `Skip`
+control is excluded as chrome and the profile title supplies the name. Only
+qualified candidates are sent together to the configured compatibility model
+(`compatibility.model`, timeout, sender persona, and `compatibility.soft`) in
+one strict-JSON comparison request that must return a complete candidate order,
+the selected id matching the first entry, non-empty evidence, and a reason.
+Hard-rule incompatible profiles are still excluded by the compatibility rules
+when they are qualified; model/service failures, invalid responses, or an
+empty candidate set skip the rose phase without sending a rose.
+
+At the end of the carousel the runner taps `Back to start`, verifies the first
+card, advances to the selected card's original position, and opens it. It then
+runs prompt ranking and opener generation on the selected Standout, taps that
+prompt's own Like control to open the inline composer, types the generated
+opener, scrolls the clipped composer controls into view, and submits with the
+Standout `Send a Rose` / `Send a Rose with message` control (never the normal
+Discover `Send like` control and never the paid `Send a Rose instead?` upsell).
+A confirmed send is logged and counted separately as `Roses sent` in the run
+summary; after the composer closes the runner taps the Discover navigation
+button and proceeds with the normal Discover run, including its audit records
+and like cap. Missing target verification, unconfirmed sends, or unexpected
+screens during the rose phase stop fail-closed using the existing or
+`standout_target_not_found` stop reasons.
 
 Profile text extraction first scrolls the current Discover profile back to the top
 with quick fling-style downward swipe gestures in the central content-safe zone,
@@ -990,16 +1028,16 @@ the same style of read-only stage/profile/model timing logs without any device
 input.
 
 At the end of every live run the tool prints a summary with profiles seen,
-qualified, skipped, likes sent, stop reason, and the screenshot path, plus a
-`Compatibility failure`/`Compatibility failures` line when compatibility model
-evaluation failed during the run. When live-run audit records were persisted it
+qualified, skipped, likes sent, roses sent when greater than zero, stop reason,
+and the screenshot path, plus a `Compatibility failure`/`Compatibility
+failures` line when compatibility model evaluation failed during the run. When live-run audit records were persisted it
 also prints `Run ID: <run-id>` and `Audit DB: <database-path>`; if no record
 could be written, those lines are omitted. Legacy `log_path` summaries, when
 present, still print `Log: <path>`.
 Stop reasons include `limit_reached`, `max_likes_reached`, `unknown_screen`,
 `profile_top_failed`, `qualification_failed`, `opener_generation_failed`,
-`ranking_failed`, `like_target_not_found`, `unconfirmed_send`,
-`skip_unconfirmed`, and `like_flow_failed`. Clean stops (`limit_reached`,
+`ranking_failed`, `like_target_not_found`, `standout_target_not_found`,
+`unconfirmed_send`, `skip_unconfirmed`, and `like_flow_failed`. Clean stops (`limit_reached`,
 `max_likes_reached`) exit `0`; unexpected or failed stops (including
 qualification failures, ranking failures, opener generation failures, and
 missing like targets) exit non-zero. Compatibility model failures do not

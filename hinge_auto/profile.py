@@ -33,7 +33,7 @@ CHROME_PATTERNS = (
         r"^(?:[a-z]+(?:\s+[a-z]+)*)\s+filter(?:\s+options)?(?:,\s*.+)?$", re.I
     ),
     re.compile(r"^like(?:\s+(?:photo|video))?(?:\s+prompt)?$", re.I),
-    re.compile(r"^skip\s+\S.*$", re.I),
+    re.compile(r"^skip(?:\s+\S.*)?$", re.I),
     re.compile(r"^save\s+.+?['’]s\s+profile(?:\s+for\s+later)?$", re.I),
     re.compile(r"^undo\s+last\s+skip$", re.I),
     re.compile(r"^.+?['’]s\s+photo$", re.I),
@@ -366,6 +366,23 @@ def _extract_name(tokens: Sequence[Token]) -> str:
         if match and not save_name:
             save_name = match.group("name").strip()
     return skip_name or save_name
+
+
+def _fallback_header_name(tokens: Sequence[Token]) -> str:
+    """Use the topmost plain content label as the name on chrome variants.
+
+    Standouts profiles expose a plain ``Skip`` control without the profile
+    name and have no Save button, while the profile title (for example
+    ``Ros``) appears as the first content token below the top bar.
+    """
+    for token in tokens:
+        if token.kind != TOKEN_CONTENT:
+            continue
+        label = token.label.strip()
+        if not label or _is_structural_label(label) or is_vital_label(label):
+            continue
+        return label
+    return ""
 
 
 def _vital_display(label: str) -> str | None:
@@ -784,6 +801,7 @@ def extract_profile_from_snapshots(
     *,
     incomplete: bool = False,
     vitals_snapshots: Sequence[Sequence[Node]] = (),
+    name_hint: str = "",
 ) -> Profile:
     """Extract a stitched profile from one or more ordered node snapshots.
 
@@ -795,6 +813,10 @@ def extract_profile_from_snapshots(
     name = ""
     for tokens in ordered:
         name = name or _extract_name(tokens)
+    if not name:
+        name = name_hint.strip()
+    if not name and ordered:
+        name = _fallback_header_name(ordered[0])
     vitals = _combine_vitals(
         [
             _extract_vitals_from_nodes(snapshot, name=name)

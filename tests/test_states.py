@@ -10,6 +10,10 @@ from tests.fixtures import (
     limit_nodes,
     scroll_snapshot,
     send_confirmation_nodes,
+    standout_composer_nodes,
+    standout_profile_nodes,
+    standouts_carousel_nodes,
+    standouts_end_nodes,
     unknown_nodes,
     vitals_nodes,
 )
@@ -271,6 +275,50 @@ class ClassifyScreenTests(unittest.TestCase):
             states.classify_screen(profile + send_confirmation_nodes()),
             states.SEND_CONFIRMATION,
         )
+
+
+
+class StandoutsStateTests(unittest.TestCase):
+    def test_carousel_rose_count_is_read(self):
+        cards = [{"name": "Ros", "topic": "Q", "answer": "A"}]
+        nodes = standouts_carousel_nodes(cards, roses=1)
+        self.assertEqual(states.classify_screen(nodes), states.STANDOUTS)
+        self.assertEqual(states.rose_count(nodes), 1)
+        self.assertEqual(states.find_bottom_nav(nodes, "Standouts").center, (162, 1160))
+
+    def test_zero_roses_still_classifies_as_standouts(self):
+        cards = [{"name": "Ros", "topic": "Q", "answer": "A"}]
+        nodes = standouts_carousel_nodes(cards, roses=0)
+        self.assertEqual(states.rose_count(nodes), 0)
+        self.assertEqual(states.classify_screen(nodes), states.STANDOUTS)
+
+    def test_end_screen_has_standout_marker(self):
+        nodes = standouts_end_nodes(roses=1)
+        self.assertEqual(states.classify_screen(nodes), states.STANDOUTS)
+        self.assertTrue(states.has_standout_end_marker(nodes))
+
+    def test_standout_profile_and_composer_states(self):
+        self.assertEqual(
+            states.classify_screen(standout_profile_nodes()),
+            states.STANDOUT_PROFILE,
+        )
+        clipped = standout_composer_nodes(include_send=False)
+        self.assertEqual(states.classify_screen(clipped), states.STANDOUT_COMPOSER)
+        self.assertEqual(
+            states.classify_screen(standout_composer_nodes()),
+            states.STANDOUT_COMPOSER,
+        )
+        self.assertEqual(
+            states.classify_screen(standout_composer_nodes(with_message=True)),
+            states.STANDOUT_COMPOSER,
+        )
+
+    def test_standout_profile_extracts_title_name_and_excludes_plain_skip(self):
+        profile = states.extract_profile(standout_profile_nodes(name="Ros"))
+        self.assertEqual(profile.name, "Ros")
+        self.assertNotIn("Skip", profile.visible_text)
+        self.assertEqual(len(profile.prompts), 1)
+        self.assertEqual(profile.prompts[0].answer, "il signore degli anelli è la migliore trilogia")
 
 
 if __name__ == "__main__":

@@ -186,6 +186,7 @@ def main(
     ranker_factory: Callable[[runner.Config], Any] | None = None,
     qualifier_factory: Callable[[runner.Config], Any] | None = None,
     compatibility_factory: Callable[[runner.Config], Any] | None = None,
+    standout_selector_factory: Callable[[runner.Config], Any] | None = None,
 ) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "migrate-artifacts":
@@ -323,6 +324,11 @@ def main(
         if compatibility_factory is not None
         else runner.default_compatibility(config)
     )
+    active_standout_selector = (
+        standout_selector_factory(config)
+        if standout_selector_factory is not None
+        else None
+    )
     try:
         with _dnd_session(driver, config, progress):
             result = runner.run(
@@ -334,6 +340,7 @@ def main(
                 ranker=active_ranker,
                 qualifier=active_qualifier,
                 compatibility=active_compatibility,
+                standout_selector=active_standout_selector,
                 progress=progress,
             )
     except (ui.AdbError, OSError) as exc:

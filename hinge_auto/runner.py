@@ -46,6 +46,7 @@ SCROLL_TOP_QUICK_DURATION_MS = 100
 LIKE_TARGET_EXTRA_SCROLLS = 2
 HORIZONTAL_SCROLL_DURATION_MS = 300
 DEFAULT_MAX_HORIZONTAL_SCROLLS = 16
+DEFAULT_MAX_STANDOUTS = 30
 BASE_SCREEN_WIDTH = 1080
 BASE_SCREEN_HEIGHT = 2400
 
@@ -92,6 +93,7 @@ STOP_LIKE_FLOW_FAILED = "like_flow_failed"
 STOP_RANKING_FAILED = "ranking_failed"
 STOP_LIKE_TARGET_NOT_FOUND = "like_target_not_found"
 STOP_QUALIFICATION_FAILED = "qualification_failed"
+STOP_STANDOUT_TARGET_NOT_FOUND = "standout_target_not_found"
 
 DEFAULT_RANKER_MODEL = "opencode-go/deepseek-v4.1-flash"
 DEFAULT_RANKER_TIMEOUT_SEC = 60.0
@@ -136,6 +138,7 @@ class Config:
     max_horizontal_scrolls: int = DEFAULT_MAX_HORIZONTAL_SCROLLS
     ranker_model: str = DEFAULT_RANKER_MODEL
     ranker_timeout_sec: float = DEFAULT_RANKER_TIMEOUT_SEC
+    prioritize_standout_rose: bool = False
     enable_dnd: bool = True
 
 
@@ -309,6 +312,10 @@ def config_from_dict(data: Any) -> Config:
     if not isinstance(ranker_model, str) or not ranker_model.strip():
         raise ConfigError("config.ranker_model must be a non-empty string")
 
+    prioritize_standout_rose = data.get("prioritize_standout_rose", False)
+    if not isinstance(prioritize_standout_rose, bool):
+        raise ConfigError("config.prioritize_standout_rose must be a boolean")
+
     enable_dnd = data.get("enable_dnd", True)
     if not isinstance(enable_dnd, bool):
         raise ConfigError("config.enable_dnd must be a boolean")
@@ -330,6 +337,7 @@ def config_from_dict(data: Any) -> Config:
         ranker_timeout_sec=_require_positive_number(
             data, "ranker_timeout_sec", DEFAULT_RANKER_TIMEOUT_SEC
         ),
+        prioritize_standout_rose=prioritize_standout_rose,
         enable_dnd=enable_dnd,
     )
 
@@ -425,7 +433,7 @@ def _quick_scroll_to_top_steps(
             sleep(config.settle_delay_sec)
         next_nodes = list(driver.dump())
         next_state = states.classify_screen(next_nodes, config.limit_markers)
-        if next_state != states.DISCOVER_PROFILE:
+        if not states.is_profile_screen(next_state):
             yield next_nodes, next_state, False
             return
         next_signature = _top_signature(next_nodes)
@@ -446,7 +454,7 @@ def scroll_to_top(
     """Quick-swipe to the profile top until content stabilizes."""
     current = list(nodes) if nodes is not None else list(driver.dump())
     state = states.classify_screen(current, config.limit_markers)
-    if state != states.DISCOVER_PROFILE:
+    if not states.is_profile_screen(state):
         return ScrollTopResult(current, state, 0, False)
 
     max_attempts = max(config.max_scrolls, 12)
@@ -459,7 +467,7 @@ def scroll_to_top(
         sleep=sleep,
     ):
         scrolls += 1
-        if next_state != states.DISCOVER_PROFILE:
+        if not states.is_profile_screen(next_state):
             return ScrollTopResult(next_nodes, next_state, scrolls, False)
         current = next_nodes
         if stable:
@@ -526,7 +534,8 @@ def _scan_horizontal_vitals(
 ) -> _HorizontalScan:
     """Explore a clear Age-row strip in both directions and end at its left edge."""
     current = list(nodes)
-    result = _HorizontalScan(nodes=current)
+    initial_state = states.classify_screen(current, config.limit_markers)
+    result = _HorizontalScan(nodes=current, screen_state=initial_state)
     container = profile_mod.find_horizontal_vitals_container(current)
     if container is None:
         return result
@@ -550,7 +559,7 @@ def _scan_horizontal_vitals(
             sleep(config.settle_delay_sec)
         next_nodes = list(driver.dump())
         state = states.classify_screen(next_nodes, config.limit_markers)
-        if state != states.DISCOVER_PROFILE:
+        if not states.is_profile_screen(state):
             result.screen_state = state
             result.complete = False
             result.nodes = next_nodes
@@ -559,7 +568,7 @@ def _scan_horizontal_vitals(
 
     def fail_incomplete(fallback: list[ui.Node]) -> _HorizontalScan:
         result.complete = False
-        if result.screen_state == states.DISCOVER_PROFILE:
+        if states.is_profile_screen(result.screen_state):
             result.nodes = fallback
         return result
 
@@ -602,20 +611,22 @@ def extract_full_profile(
     capture_photos: bool = False,
     capture_profile_photo: bool = False,
     ensure_top: bool = False,
+    name_hint: str = "",
     sleep: Callable[[float], None] = time.sleep,
 ) -> ExtractionResult:
-    """Scroll a Discover profile to the bottom using only safe swipe gestures."""
+    """Scroll a profile view to the bottom using only safe swipe gestures."""
     current = list(nodes) if nodes is not None else list(driver.dump())
     state = states.classify_screen(current, config.limit_markers)
     top_scrolls = 0
     top_reached = True
-    if ensure_top and state == states.DISCOVER_PROFILE:
+    initial_state = state
+    if ensure_top and states.is_profile_screen(state):
         top = scroll_to_top(driver, config, nodes=current, sleep=sleep)
         current = top.nodes
         state = top.screen_state
         top_scrolls = top.scrolls
         top_reached = top.reached_top
-        if not top_reached and state == states.DISCOVER_PROFILE:
+        if not top_reached and states.is_profile_screen(state):
             return ExtractionResult(
                 profile=profile_mod.Profile(incomplete=True),
                 screen_state=state,
@@ -625,7 +636,7 @@ def extract_full_profile(
                 start_nodes=current,
                 top_reached=False,
             )
-    if state != states.DISCOVER_PROFILE:
+    if not states.is_profile_screen(state):
         return ExtractionResult(
             profile=profile_mod.Profile(incomplete=True),
             screen_state=state,
@@ -697,7 +708,7 @@ def extract_full_profile(
     consecutive_empty = 0
     complete = False
     scrolls = 0
-    final_state = states.DISCOVER_PROFILE
+    final_state = initial_state
     horizontal_vitals_snapshots: list[list[ui.Node]] = []
     horizontal_swipes = 0
     horizontal_complete = True
@@ -708,21 +719,21 @@ def extract_full_profile(
     ) -> tuple[list[ui.Node] | None, str]:
         nonlocal horizontal_swipes, horizontal_complete, horizontal_scanned
         if horizontal_scanned:
-            return None, states.DISCOVER_PROFILE
+            return None, initial_state
         if profile_mod.find_horizontal_vitals_container(nodes) is None:
-            return None, states.DISCOVER_PROFILE
+            return None, initial_state
         horizontal_scanned = True
         scan = _scan_horizontal_vitals(driver, config, nodes, sleep=sleep)
         horizontal_vitals_snapshots.extend(scan.vitals_snapshots)
         horizontal_swipes += scan.swipes
         if not scan.complete:
             horizontal_complete = False
-        if scan.screen_state != states.DISCOVER_PROFILE:
+        if not states.is_profile_screen(scan.screen_state):
             return None, scan.screen_state
         return scan.nodes, scan.screen_state
 
     restored, scan_state = explore_horizontal(current)
-    aborted = scan_state != states.DISCOVER_PROFILE
+    aborted = not states.is_profile_screen(scan_state)
     if aborted:
         final_state = scan_state
     elif restored is not None:
@@ -735,7 +746,7 @@ def extract_full_profile(
 
     while not aborted and scrolls < config.max_scrolls:
         pre_state = states.classify_screen(current, config.limit_markers)
-        if pre_state != states.DISCOVER_PROFILE:
+        if not states.is_profile_screen(pre_state):
             final_state = pre_state
             break
         driver.swipe(scroll_start, scroll_end, SCROLL_DURATION_MS)
@@ -744,7 +755,7 @@ def extract_full_profile(
             sleep(config.settle_delay_sec)
         next_nodes = list(driver.dump())
         next_state = states.classify_screen(next_nodes, config.limit_markers)
-        if next_state != states.DISCOVER_PROFILE:
+        if not states.is_profile_screen(next_state):
             final_state = next_state
             break
         current = next_nodes
@@ -752,7 +763,7 @@ def extract_full_profile(
         maybe_capture(current)
         maybe_capture_profile_photo(current)
         restored, scan_state = explore_horizontal(current)
-        if scan_state != states.DISCOVER_PROFILE:
+        if not states.is_profile_screen(scan_state):
             final_state = scan_state
             break
         if restored is not None:
@@ -778,6 +789,7 @@ def extract_full_profile(
         snapshots,
         incomplete=not extraction_complete,
         vitals_snapshots=horizontal_vitals_snapshots,
+        name_hint=name_hint,
     )
     extracted = profile_mod.attach_photo_screenshots(extracted, captured)
     return ExtractionResult(
@@ -832,6 +844,17 @@ def default_compatibility(config: Config) -> Any:
         evaluator,
         result_cache.ModelResultCache(config.artifacts_dir),
         model=compatibility.model,
+        soft=compatibility.soft,
+    )
+
+
+def default_standout_selector(config: Config) -> Any:
+    """Create the production Standouts compatibility selector."""
+    compatibility = config.compatibility
+    return compatibility_mod.StandoutSelector(
+        ranker_mod.OpenCodeClient(),
+        model=compatibility.model,
+        timeout_sec=compatibility.timeout_sec,
         soft=compatibility.soft,
     )
 
@@ -1491,11 +1514,22 @@ def inspect_profile(
 
 
 @dataclass
+class StandoutCandidate:
+    """One scanned Standouts profile eligible for the rose selection."""
+
+    index: int
+    card_name: str
+    profile: profile_mod.Profile
+    qualification: location_mod.QualificationResult
+
+
+@dataclass
 class RunResult:
     profiles_seen: int = 0
     qualified: int = 0
     skipped: int = 0
     likes_sent: int = 0
+    roses_sent: int = 0
     stop_reason: str = ""
     screenshot_path: str | None = None
     log_path: str | None = None
@@ -1510,8 +1544,10 @@ class RunResult:
             f"Qualified: {self.qualified}",
             f"Skipped: {self.skipped}",
             f"Likes sent: {self.likes_sent}",
-            f"Stop reason: {self.stop_reason}",
         ]
+        if self.roses_sent:
+            lines.append(f"Roses sent: {self.roses_sent}")
+        lines.append(f"Stop reason: {self.stop_reason}")
         if self.compatibility_failures:
             label = (
                 "Compatibility failure"
@@ -1546,6 +1582,7 @@ class Runner:
         ranker: Any | None = None,
         qualifier: Any | None = None,
         compatibility: Any | None = None,
+        standout_selector: Any | None = None,
         audit_writer: audit_log.AuditWriter | None = None,
         progress: progress_mod.ProgressLog | None = None,
     ) -> None:
@@ -1568,6 +1605,11 @@ class Runner:
             compatibility
             if compatibility is not None
             else default_compatibility(config)
+        )
+        self.standout_selector = (
+            standout_selector
+            if standout_selector is not None
+            else default_standout_selector(config)
         )
         self.audit_writer = (
             audit_writer
@@ -1658,33 +1700,63 @@ class Runner:
         result.log_path = None
         return result
 
-    def _wait_for_composer(self) -> tuple[str, list[ui.Node]]:
-        """Wait for the like composer, scrolling clipped controls into view."""
+    def _wait_for_screen(
+        self, accepted: Sequence[str]
+    ) -> tuple[str, list[ui.Node]]:
+        """Poll until one of the accepted states or the limit prompt appears."""
+        accepted_set = set(accepted)
+        deadline = self._clock() + self.config.timeout_sec
+        while True:
+            nodes = self.driver.dump()
+            state = states.classify_screen(nodes, self.config.limit_markers)
+            if state in accepted_set or state == states.LIMIT_PROMPT:
+                return state, nodes
+            if self._clock() >= deadline:
+                return state, nodes
+            self._sleep(self.config.poll_interval_sec)
+
+    def _wait_for_composer(
+        self, *, rose: bool = False
+    ) -> tuple[str, list[ui.Node]]:
+        """Wait for the like/rose composer, scrolling clipped controls into view."""
         deadline = self._clock() + self.config.timeout_sec
         scroll_attempts = 0
         max_scroll_attempts = 3
+        send_patterns = (
+            states.ROSE_SEND_PATTERNS if rose else states.SEND_PATTERNS
+        )
+        composer_states = (
+            (states.STANDOUT_COMPOSER,)
+            if rose
+            else (states.LIKE_COMPOSER,)
+        )
+        profile_states = (
+            states.DISCOVER_PROFILE,
+            states.STANDOUT_PROFILE,
+            states.UNKNOWN_SCREEN,
+        )
         while True:
             nodes = self.driver.dump()
             state = states.classify_screen(nodes, self.config.limit_markers)
             if state == states.LIMIT_PROMPT:
                 return state, nodes
-            if state == states.LIKE_COMPOSER:
+            if state in composer_states:
                 input_node = states.find_label(
                     nodes, states.COMPOSER_INPUT_PATTERNS
                 )
-                send_node = states.find_label(nodes, states.SEND_PATTERNS)
+                send_node = states.find_label(nodes, send_patterns)
                 controls = [
                     node
                     for node in (input_node, send_node)
                     if node is not None
                 ]
-                needs_scroll = any(
+                needs_scroll = send_node is None or any(
                     not states.is_safe_tap_target(node, nodes)
                     for node in controls
                 )
             else:
                 needs_scroll = (
-                    state in (states.DISCOVER_PROFILE, states.UNKNOWN_SCREEN)
+                    state in profile_states
                     and states.has_label(
                         nodes, states.COMPOSER_INPUT_PATTERNS
                     )
@@ -1697,7 +1769,7 @@ class Runner:
                 self._settle()
                 scroll_attempts += 1
                 continue
-            if state == states.LIKE_COMPOSER and not needs_scroll:
+            if state in composer_states and not needs_scroll:
                 return state, nodes
             if self._clock() >= deadline:
                 return state, nodes
@@ -1739,14 +1811,40 @@ class Runner:
                 return "timeout", state, nodes
             self._sleep(self.config.poll_interval_sec)
 
+    def _wait_for_standout_send_result(
+        self, before_key: tuple[str, str]
+    ) -> tuple[str, str, list[ui.Node]]:
+        """Wait for the rose composer to close after submitting a rose."""
+        deadline = self._clock() + self.config.timeout_sec
+        while True:
+            nodes = self.driver.dump()
+            state = states.classify_screen(nodes, self.config.limit_markers)
+            if state == states.LIMIT_PROMPT:
+                return "limit", state, nodes
+            if state == states.SEND_CONFIRMATION:
+                return "confirmation", state, nodes
+            if state == states.STANDOUT_COMPOSER:
+                pass
+            elif state == states.STANDOUT_PROFILE:
+                profile = states.extract_profile(nodes)
+                if profile.identity() != before_key:
+                    return "sent", state, nodes
+                return "sent", state, nodes
+            elif state in (states.STANDOUTS, states.DISCOVER_PROFILE):
+                return "sent", state, nodes
+            if self._clock() >= deadline:
+                return "timeout", state, nodes
+            self._sleep(self.config.poll_interval_sec)
+
     def _locate_like_target(
         self, prompt: profile_mod.Prompt, start_nodes: Sequence[ui.Node]
     ) -> tuple[ui.Node | None, list[ui.Node], str]:
         """Locate the chosen card's own Like control, scrolling if needed."""
         current = list(start_nodes)
+        state = states.classify_screen(current, self.config.limit_markers)
         control = states.find_card_like_control(current, prompt)
         if control is not None:
-            return control, current, states.DISCOVER_PROFILE
+            return control, current, state
 
         def signature(nodes: Sequence[ui.Node]) -> list[str]:
             return [
@@ -1755,8 +1853,7 @@ class Runner:
             ]
 
         # Scroll back to the top of the profile first with quick swipes.
-        state = states.classify_screen(current, self.config.limit_markers)
-        if state != states.DISCOVER_PROFILE:
+        if not states.is_profile_screen(state):
             return None, current, state
         for next_nodes, next_state, stable in _quick_scroll_to_top_steps(
             self.driver,
@@ -1766,11 +1863,12 @@ class Runner:
             sleep=self._sleep,
         ):
             current = next_nodes
-            if next_state != states.DISCOVER_PROFILE:
+            state = next_state
+            if not states.is_profile_screen(next_state):
                 return None, current, next_state
             control = states.find_card_like_control(current, prompt)
             if control is not None:
-                return control, current, states.DISCOVER_PROFILE
+                return control, current, state
             if stable:
                 break
 
@@ -1782,17 +1880,17 @@ class Runner:
             self.config.max_scrolls + LIKE_TARGET_EXTRA_SCROLLS
         ):
             state = states.classify_screen(current, self.config.limit_markers)
-            if state != states.DISCOVER_PROFILE:
+            if not states.is_profile_screen(state):
                 return None, current, state
             self.driver.swipe(scroll_start, scroll_end, SCROLL_DURATION_MS)
             self._settle()
             current = list(self.driver.dump())
             state = states.classify_screen(current, self.config.limit_markers)
-            if state != states.DISCOVER_PROFILE:
+            if not states.is_profile_screen(state):
                 return None, current, state
             control = states.find_card_like_control(current, prompt)
             if control is not None:
-                return control, current, states.DISCOVER_PROFILE
+                return control, current, state
             next_signature = signature(current)
             if next_signature == previous:
                 empty_scrolls += 1
@@ -1801,7 +1899,670 @@ class Runner:
                 previous = next_signature
             if empty_scrolls >= 2:
                 break
-        return None, current, states.DISCOVER_PROFILE
+        return None, current, state
+
+    @staticmethod
+    def _standout_carousel_container(
+        nodes: Sequence[ui.Node],
+    ) -> ui.Node | None:
+        candidates = [
+            node
+            for node in nodes
+            if node.scrollable
+            and node.bounds[2] > node.bounds[0]
+            and node.bounds[3] > node.bounds[1]
+        ]
+        if not candidates:
+            return None
+        return max(
+            candidates,
+            key=lambda node: (node.bounds[2] - node.bounds[0])
+            * (node.bounds[3] - node.bounds[1]),
+        )
+
+    def _standout_card_tap_node(
+        self, nodes: Sequence[ui.Node]
+    ) -> ui.Node | None:
+        container = self._standout_carousel_container(nodes)
+        if container is None:
+            return None
+        x1, y1, x2, y2 = container.bounds
+        x = (x1 + x2) // 2
+        y = y1 + max(1, (y2 - y1) * 2 // 5)
+        return ui.Node(
+            center=(x, y),
+            bounds=(x - 1, y - 1, x + 1, y + 1),
+            clickable=True,
+        )
+
+    def _standout_swipe_points(
+        self, nodes: Sequence[ui.Node], *, forward: bool = True
+    ) -> tuple[tuple[int, int], tuple[int, int]] | None:
+        container = self._standout_carousel_container(nodes)
+        if container is None:
+            return None
+        x1, y1, x2, y2 = container.bounds
+        width = x2 - x1
+        if width <= 0:
+            return None
+        margin = max(20, min(120, width // 8))
+        left = x1 + margin
+        right = x2 - margin
+        if right <= left:
+            return None
+        y = (y1 + y2) // 2
+        if forward:
+            return (right, y), (left, y)
+        return (left, y), (right, y)
+
+    def _standout_card_name(self, nodes: Sequence[ui.Node]) -> str:
+        container = self._standout_carousel_container(nodes)
+        if container is None:
+            return ""
+        x1, y1, x2, y2 = container.bounds
+        midpoint = (x1 + x2) // 2
+        for token in profile_mod.extract_stable_tokens(nodes):
+            if not (x1 <= token.x < midpoint and y1 <= token.y <= y2):
+                continue
+            label = token.label.strip()
+            if label:
+                return label
+        return ""
+
+    @staticmethod
+    def _same_standout_name(first: str, second: str) -> bool:
+        normalize = lambda value: " ".join(value.casefold().split())
+        return normalize(first) == normalize(second)
+
+    def _leave_standouts_to_discover(
+        self, result: RunResult, nodes: Sequence[ui.Node]
+    ) -> tuple[RunResult | None, list[ui.Node] | None]:
+        state = states.classify_screen(nodes, self.config.limit_markers)
+        if state == states.LIMIT_PROMPT:
+            return self._stop(result, STOP_LIMIT_REACHED), None
+        if state == states.DISCOVER_PROFILE:
+            return None, list(nodes)
+        discover_nav = states.find_bottom_nav(nodes, "Discover")
+        if discover_nav is None:
+            self._log("Standouts: Discover navigation button not found")
+            return self._stop(result, STOP_UNKNOWN_SCREEN), None
+        self.driver.tap(discover_nav)
+        self._settle()
+        next_state, next_nodes = self._wait_for_screen(
+            (states.DISCOVER_PROFILE,)
+        )
+        if next_state == states.LIMIT_PROMPT:
+            return self._stop(result, STOP_LIMIT_REACHED), None
+        if next_state != states.DISCOVER_PROFILE:
+            self._log(
+                f"Standouts: could not return to Discover (state={next_state})"
+            )
+            return self._stop(result, STOP_UNKNOWN_SCREEN), None
+        return None, next_nodes
+
+    def _run_standout_rose(
+        self, result: RunResult, nodes: Sequence[ui.Node]
+    ) -> tuple[RunResult | None, list[ui.Node] | None]:
+        """Prioritize spending one available rose on the best Standout profile."""
+        nav = states.find_bottom_nav(nodes, "Standouts")
+        if nav is None:
+            self._log(
+                "Standouts: navigation button not visible; skipping rose priority"
+            )
+            return None, list(nodes)
+        self._log("Standouts: opening Standouts to check rose availability…")
+        self.driver.tap(nav)
+        self._settle()
+        state, nodes = self._wait_for_screen((states.STANDOUTS,))
+        if state == states.LIMIT_PROMPT:
+            return self._stop(result, STOP_LIMIT_REACHED), None
+        if state != states.STANDOUTS:
+            self._log(f"Standouts: did not open (state={state})")
+            return self._stop(result, STOP_UNKNOWN_SCREEN), None
+        count = states.rose_count(nodes)
+        if count is None:
+            rose_deadline = self._clock() + min(self.config.timeout_sec, 5.0)
+            while count is None and self._clock() < rose_deadline:
+                self._sleep(self.config.poll_interval_sec)
+                next_nodes = list(self.driver.dump())
+                next_state = states.classify_screen(
+                    next_nodes, self.config.limit_markers
+                )
+                if next_state == states.LIMIT_PROMPT:
+                    return self._stop(result, STOP_LIMIT_REACHED), None
+                if next_state != states.STANDOUTS:
+                    self._log(
+                        "Standouts: screen changed while checking rose count "
+                        f"(state={next_state})"
+                    )
+                    return self._stop(result, STOP_UNKNOWN_SCREEN), None
+                nodes = next_nodes
+                count = states.rose_count(nodes)
+        if count is None or count <= 0:
+            shown = "unknown" if count is None else str(count)
+            self._log(
+                f"Standouts: no rose available (count={shown}); "
+                "continuing with Discover"
+            )
+            return self._leave_standouts_to_discover(result, nodes)
+        self._log(
+            f"Standouts: {count} rose{'s' if count != 1 else ''} available; "
+            "scanning profiles…"
+        )
+        if states.has_standout_end_marker(nodes):
+            back_to_start = states.find_label(
+                nodes, states.BACK_TO_START_PATTERN
+            )
+            if back_to_start is None:
+                return (
+                    self._stop(result, STOP_STANDOUT_TARGET_NOT_FOUND),
+                    None,
+                )
+            self.driver.tap(back_to_start)
+            self._settle()
+            state, nodes = self._wait_for_screen((states.STANDOUTS,))
+            if state == states.LIMIT_PROMPT:
+                return self._stop(result, STOP_LIMIT_REACHED), None
+            if state != states.STANDOUTS:
+                return self._stop(result, STOP_UNKNOWN_SCREEN), None
+
+        candidates: list[StandoutCandidate] = []
+        first_card_name = ""
+        card_index = 0
+        while card_index < DEFAULT_MAX_STANDOUTS:
+            state = states.classify_screen(nodes, self.config.limit_markers)
+            if state == states.LIMIT_PROMPT:
+                return self._stop(result, STOP_LIMIT_REACHED), None
+            if state != states.STANDOUTS:
+                self._log(f"Standouts: unexpected screen while scanning ({state})")
+                return self._stop(result, STOP_UNKNOWN_SCREEN), None
+            if states.has_standout_end_marker(nodes):
+                break
+            card_name = self._standout_card_name(nodes)
+            if card_index == 0:
+                first_card_name = card_name
+            self._log(
+                f"Standouts #{card_index + 1}: opening "
+                f"{card_name or '(unnamed)'}…"
+            )
+            tap_node = self._standout_card_tap_node(nodes)
+            if tap_node is None:
+                self._log("Standouts: carousel container not found")
+                return self._stop(result, STOP_UNKNOWN_SCREEN), None
+            self.driver.tap(tap_node)
+            self._settle()
+            state, profile_nodes = self._wait_for_screen(
+                (states.STANDOUT_PROFILE,)
+            )
+            if state == states.LIMIT_PROMPT:
+                return self._stop(result, STOP_LIMIT_REACHED), None
+            if state != states.STANDOUT_PROFILE:
+                self._log(
+                    f"Standouts #{card_index + 1}: profile did not open "
+                    f"(state={state})"
+                )
+                return self._stop(result, STOP_UNKNOWN_SCREEN), None
+            extraction_started = self._clock()
+            extraction = extract_full_profile(
+                self.driver,
+                self.config,
+                nodes=profile_nodes,
+                capture_photos=False,
+                ensure_top=True,
+                name_hint=card_name,
+                sleep=self._sleep,
+            )
+            try:
+                if extraction.screen_state == states.LIMIT_PROMPT:
+                    return self._stop(result, STOP_LIMIT_REACHED), None
+                if extraction.screen_state != states.STANDOUT_PROFILE:
+                    self._log(
+                        f"Standouts #{card_index + 1}: extraction stopped "
+                        f"(state={extraction.screen_state})"
+                    )
+                    return self._stop(result, STOP_UNKNOWN_SCREEN), None
+                profile = extraction.profile
+                label = profile.name or card_name or "(unnamed)"
+                self._log(
+                    f"Standouts #{card_index + 1} {label}: extraction="
+                    f"{'complete' if extraction.complete else 'incomplete'} "
+                    f"| scrolls={extraction.scrolls} "
+                    f"| prompts={len(profile.prompts)} "
+                    f"| vitals: {progress_mod.format_vitals(profile.vitals)} "
+                    f"({self._elapsed(extraction_started):.2f}s)"
+                )
+                if not extraction.top_reached:
+                    self._log(
+                        f"Standouts #{card_index + 1} {label}: top not "
+                        "confirmed; skipping rose candidate"
+                    )
+                else:
+                    q_started = self._clock()
+                    self._log(
+                        f"Standouts #{card_index + 1} {label}: checking "
+                        "Campania residence qualification…"
+                    )
+                    try:
+                        qualification = self.qualifier.qualify(profile)
+                    except Exception:
+                        self._log(
+                            f"Standouts #{card_index + 1} {label}: "
+                            "qualification failed "
+                            f"({self._elapsed(q_started):.2f}s); "
+                            "skipping rose candidate"
+                        )
+                    else:
+                        self._log(
+                            f"Standouts #{card_index + 1} {label}: "
+                            f"{'qualified' if qualification.qualified else 'not qualified'} "
+                            f"| {_format_qualification_log(qualification)} "
+                            f"({self._elapsed(q_started):.2f}s)"
+                        )
+                        if qualification.qualified:
+                            hard = compatibility_mod.evaluate_hard_rule(profile)
+                            if hard is not None:
+                                self._log(
+                                    f"Standouts #{card_index + 1} {label}: "
+                                    "hard-rule incompatible | "
+                                    f"{hard.reason}; skipping rose candidate"
+                                )
+                            elif not ranker_mod.build_candidates(profile):
+                                self._log(
+                                    f"Standouts #{card_index + 1} {label}: "
+                                    "no eligible prompt cards; "
+                                    "skipping rose candidate"
+                                )
+                            else:
+                                candidates.append(
+                                    StandoutCandidate(
+                                        index=card_index,
+                                        card_name=card_name,
+                                        profile=profile,
+                                        qualification=qualification,
+                                    )
+                                )
+            finally:
+                cleanup_photo_captures(extraction.capture_dir)
+            back_node = states.find_label(extraction.nodes, states.BACK_PATTERN)
+            if back_node is None:
+                back_node = states.find_label(
+                    self.driver.dump(), states.BACK_PATTERN
+                )
+            if back_node is None:
+                self._log(f"Standouts #{card_index + 1}: Back control not found")
+                return self._stop(result, STOP_UNKNOWN_SCREEN), None
+            self.driver.tap(back_node)
+            self._settle()
+            state, nodes = self._wait_for_screen((states.STANDOUTS,))
+            if state == states.LIMIT_PROMPT:
+                return self._stop(result, STOP_LIMIT_REACHED), None
+            if state != states.STANDOUTS:
+                self._log(
+                    f"Standouts #{card_index + 1}: did not return to carousel "
+                    f"(state={state})"
+                )
+                return self._stop(result, STOP_UNKNOWN_SCREEN), None
+            card_index += 1
+            if states.has_standout_end_marker(nodes):
+                continue
+            points = self._standout_swipe_points(nodes, forward=True)
+            if points is None:
+                self._log("Standouts: carousel container not found while advancing")
+                return self._stop(result, STOP_UNKNOWN_SCREEN), None
+            self.driver.swipe(points[0], points[1], HORIZONTAL_SCROLL_DURATION_MS)
+            self._settle()
+            state, nodes = self._wait_for_screen((states.STANDOUTS,))
+            if state == states.LIMIT_PROMPT:
+                return self._stop(result, STOP_LIMIT_REACHED), None
+            if state != states.STANDOUTS:
+                self._log(f"Standouts: carousel navigation failed (state={state})")
+                return self._stop(result, STOP_UNKNOWN_SCREEN), None
+
+        if not states.has_standout_end_marker(nodes):
+            for _ in range(DEFAULT_MAX_STANDOUTS):
+                points = self._standout_swipe_points(nodes, forward=True)
+                if points is None:
+                    break
+                self.driver.swipe(
+                    points[0], points[1], HORIZONTAL_SCROLL_DURATION_MS
+                )
+                self._settle()
+                state, nodes = self._wait_for_screen((states.STANDOUTS,))
+                if state == states.LIMIT_PROMPT:
+                    return self._stop(result, STOP_LIMIT_REACHED), None
+                if state != states.STANDOUTS:
+                    return self._stop(result, STOP_UNKNOWN_SCREEN), None
+                if states.has_standout_end_marker(nodes):
+                    break
+
+        if not candidates:
+            self._log(
+                "Standouts: no qualified standout profiles; continuing with Discover"
+            )
+            return self._leave_standouts_to_discover(result, nodes)
+
+        self._log(
+            f"Standouts: choosing most compatible among {len(candidates)} "
+            f"candidates with {self.config.compatibility.model}…"
+        )
+        selection_started = self._clock()
+        try:
+            selection = self.standout_selector.select(
+                [candidate.profile for candidate in candidates],
+                sender=self.config.sender,
+            )
+        except Exception as exc:
+            failure = compatibility_mod.failure_kind(exc)
+            self._log(
+                "Standouts: selection failed "
+                f"({compatibility_mod.format_failure_kinds([failure])}) "
+                f"({self._elapsed(selection_started):.2f}s); skipping rose"
+            )
+            return self._leave_standouts_to_discover(result, nodes)
+        candidate_ids = [
+            f"c{index}" for index in range(1, len(candidates) + 1)
+        ]
+        try:
+            chosen_position = candidate_ids.index(selection.selected_id)
+        except ValueError:
+            self._log(
+                "Standouts: selection returned unknown candidate "
+                f"{selection.selected_id!r}; skipping rose"
+            )
+            return self._leave_standouts_to_discover(result, nodes)
+        selected = candidates[chosen_position]
+        selected_label = selected.profile.name or selected.card_name or "(unnamed)"
+        self._log(
+            f"Standouts: selected {selection.selected_id} {selected_label} | "
+            f"evidence={'; '.join(selection.evidence)} | "
+            f"reason={selection.reason} "
+            f"({self._elapsed(selection_started):.2f}s)"
+        )
+
+        if not states.has_standout_end_marker(nodes):
+            self._log("Standouts: Back to start control not available")
+            return self._stop(result, STOP_STANDOUT_TARGET_NOT_FOUND), None
+        back_to_start = states.find_label(nodes, states.BACK_TO_START_PATTERN)
+        if back_to_start is None:
+            return self._stop(result, STOP_STANDOUT_TARGET_NOT_FOUND), None
+        self.driver.tap(back_to_start)
+        self._settle()
+        state, nodes = self._wait_for_screen((states.STANDOUTS,))
+        if state == states.LIMIT_PROMPT:
+            return self._stop(result, STOP_LIMIT_REACHED), None
+        if state != states.STANDOUTS:
+            return self._stop(result, STOP_UNKNOWN_SCREEN), None
+        if first_card_name and not self._same_standout_name(
+            self._standout_card_name(nodes), first_card_name
+        ):
+            self._log(
+                "Standouts: Back to start did not return to the first card "
+                f"(expected {first_card_name!r}, got "
+                f"{self._standout_card_name(nodes)!r})"
+            )
+            return self._stop(result, STOP_STANDOUT_TARGET_NOT_FOUND), None
+        for _ in range(selected.index):
+            points = self._standout_swipe_points(nodes, forward=True)
+            if points is None:
+                return self._stop(result, STOP_STANDOUT_TARGET_NOT_FOUND), None
+            self.driver.swipe(points[0], points[1], HORIZONTAL_SCROLL_DURATION_MS)
+            self._settle()
+            state, nodes = self._wait_for_screen((states.STANDOUTS,))
+            if state == states.LIMIT_PROMPT:
+                return self._stop(result, STOP_LIMIT_REACHED), None
+            if state != states.STANDOUTS:
+                self._log(
+                    f"Standouts: navigation to selected card failed "
+                    f"(state={state})"
+                )
+                return self._stop(result, STOP_UNKNOWN_SCREEN), None
+        if selected.card_name and not self._same_standout_name(
+            self._standout_card_name(nodes), selected.card_name
+        ):
+            self._log(
+                "Standouts: selected card not at expected position "
+                f"(expected {selected.card_name!r}, got "
+                f"{self._standout_card_name(nodes)!r})"
+            )
+            return self._stop(result, STOP_STANDOUT_TARGET_NOT_FOUND), None
+        tap_node = self._standout_card_tap_node(nodes)
+        if tap_node is None:
+            return self._stop(result, STOP_STANDOUT_TARGET_NOT_FOUND), None
+        self.driver.tap(tap_node)
+        self._settle()
+        state, profile_nodes = self._wait_for_screen((states.STANDOUT_PROFILE,))
+        if state == states.LIMIT_PROMPT:
+            return self._stop(result, STOP_LIMIT_REACHED), None
+        if state != states.STANDOUT_PROFILE:
+            self._log(
+                f"Standouts: selected profile did not open (state={state})"
+            )
+            return self._stop(result, STOP_UNKNOWN_SCREEN), None
+        extraction = extract_full_profile(
+            self.driver,
+            self.config,
+            nodes=profile_nodes,
+            capture_photos=True,
+            ensure_top=True,
+            name_hint=selected.card_name,
+            sleep=self._sleep,
+        )
+        try:
+            if extraction.screen_state == states.LIMIT_PROMPT:
+                return self._stop(result, STOP_LIMIT_REACHED), None
+            if extraction.screen_state != states.STANDOUT_PROFILE:
+                return self._stop(result, STOP_UNKNOWN_SCREEN), None
+            if not extraction.top_reached:
+                return self._stop(result, STOP_PROFILE_TOP_FAILED), None
+            profile = extraction.profile
+            if (
+                selected.profile.name
+                and profile.name
+                and not self._same_standout_name(
+                    selected.profile.name, profile.name
+                )
+            ):
+                self._log(
+                    "Standouts: reopened profile name mismatch "
+                    f"(expected {selected.profile.name!r}, got {profile.name!r})"
+                )
+                return self._stop(result, STOP_STANDOUT_TARGET_NOT_FOUND), None
+            profile_label = profile.name or selected.card_name or "(unnamed)"
+            ranking_started = self._clock()
+            self._log(
+                f"Standout {profile_label}: ranking prompts with "
+                f"{self.config.ranker_model}…"
+            )
+            try:
+                ranked = rank_profile_selection(
+                    profile,
+                    selected.qualification,
+                    self.ranker,
+                    extraction.photo_screenshots,
+                )
+            except ranker_mod.RankingError:
+                self._log(
+                    f"Standout {profile_label}: ranking failed "
+                    f"({self._elapsed(ranking_started):.2f}s)"
+                )
+                return self._stop(result, STOP_RANKING_FAILED), None
+            if ranked is None:
+                return self._stop(result, STOP_RANKING_FAILED), None
+            chosen_prompt = ranked.prompt
+            photo_description = (
+                ranked.result.photo_description
+                if chosen_prompt.kind == "photo"
+                else ""
+            )
+            self._log(
+                f"Standout {profile_label}: selected "
+                f"{_format_selected_prompt(chosen_prompt, photo_description)} "
+                f"| reason={ranked.result.reason} "
+                f"({self._elapsed(ranking_started):.2f}s)"
+            )
+            opener_started = self._clock()
+            self._log(
+                f"Standout {profile_label}: generating opener with "
+                f"{self.config.ranker_model}…"
+            )
+            try:
+                opener_text = self.ranker.write_opener(
+                    ranked.profile,
+                    chosen_prompt,
+                    photo_description=photo_description,
+                    inspiration=self.config.openers,
+                    sender=self.config.sender,
+                    ranking_reason=ranked.result.reason,
+                    photo_path=(
+                        chosen_prompt.screenshot_path
+                        if chosen_prompt.kind == "photo"
+                        else ""
+                    ),
+                )
+            except Exception:
+                self._log(
+                    f"Standout {profile_label}: opener generation failed "
+                    f"({self._elapsed(opener_started):.2f}s)"
+                )
+                return self._stop(result, STOP_OPENER_GENERATION_FAILED), None
+            self._log(
+                f"Standout {profile_label}: opener "
+                f"({self._elapsed(opener_started):.2f}s): {opener_text}"
+            )
+            rose_flow_started = self._clock()
+            self._log(
+                f"Standout {profile_label}: opening rose for "
+                f"{chosen_prompt.like_label}…"
+            )
+            like_node, _, target_state = self._locate_like_target(
+                chosen_prompt, extraction.nodes
+            )
+            if like_node is None:
+                self._log(
+                    f"Standout {profile_label}: like target not found "
+                    f"(state={target_state})"
+                )
+                if target_state == states.LIMIT_PROMPT:
+                    return self._stop(result, STOP_LIMIT_REACHED), None
+                return self._stop(result, STOP_LIKE_TARGET_NOT_FOUND), None
+            self.driver.tap(like_node)
+            self._settle()
+            composer_started = self._clock()
+            composer_state, composer_nodes = self._wait_for_composer(rose=True)
+            if composer_state == states.LIMIT_PROMPT:
+                return self._stop(result, STOP_LIMIT_REACHED), None
+            if composer_state != states.STANDOUT_COMPOSER:
+                self._log(
+                    f"Standout {profile_label}: composer did not open "
+                    f"(state={composer_state})"
+                )
+                reason = (
+                    STOP_UNKNOWN_SCREEN
+                    if composer_state == states.UNKNOWN_SCREEN
+                    else STOP_LIKE_FLOW_FAILED
+                )
+                return self._stop(result, reason), None
+            self._log(
+                f"Standout {profile_label}: rose composer opened "
+                f"({self._elapsed(composer_started):.2f}s)"
+            )
+            input_node = states.find_label(
+                composer_nodes, states.COMPOSER_INPUT_PATTERNS
+            )
+            if input_node is None:
+                self._log(
+                    f"Standout {profile_label}: composer input not found"
+                )
+                return self._stop(result, STOP_LIKE_FLOW_FAILED), None
+            self.driver.tap(input_node)
+            self._settle()
+            self._log(
+                f"Standout {profile_label}: typing opener "
+                f"({len(opener_text)} chars)…"
+            )
+            self.driver.type_text(opener_text)
+            self._settle()
+            after_type_nodes = self.driver.dump()
+            after_type_state = states.classify_screen(
+                after_type_nodes, self.config.limit_markers
+            )
+            if after_type_state == states.LIMIT_PROMPT:
+                return self._stop(result, STOP_LIMIT_REACHED), None
+            if after_type_state == states.UNKNOWN_SCREEN:
+                return self._stop(result, STOP_UNKNOWN_SCREEN), None
+            if after_type_state != states.STANDOUT_COMPOSER:
+                self._log(
+                    f"Standout {profile_label}: rose composer changed after "
+                    f"typing (state={after_type_state})"
+                )
+                return self._stop(result, STOP_LIKE_FLOW_FAILED), None
+            send_node = states.find_label(
+                after_type_nodes, states.ROSE_SEND_PATTERNS
+            )
+            if send_node is None or not states.is_safe_tap_target(
+                send_node, after_type_nodes
+            ):
+                composer_state, after_type_nodes = self._wait_for_composer(
+                    rose=True
+                )
+                if composer_state == states.LIMIT_PROMPT:
+                    return self._stop(result, STOP_LIMIT_REACHED), None
+                if composer_state != states.STANDOUT_COMPOSER:
+                    return self._stop(result, STOP_LIKE_FLOW_FAILED), None
+                send_node = states.find_label(
+                    after_type_nodes, states.ROSE_SEND_PATTERNS
+                )
+            if send_node is None:
+                self._log(
+                    f"Standout {profile_label}: rose send control not found"
+                )
+                return self._stop(result, STOP_LIKE_FLOW_FAILED), None
+            send_started = self._clock()
+            self._log(f"Standout {profile_label}: submitting rose…")
+            before_key = profile.identity()
+            self.driver.tap(send_node)
+            self._settle()
+            outcome, _, post_nodes = self._wait_for_standout_send_result(
+                before_key
+            )
+            if outcome == "limit":
+                return self._stop(result, STOP_LIMIT_REACHED), None
+            if outcome == "confirmation":
+                self._log(
+                    f"Standout {profile_label}: unexpected confirmation sheet "
+                    "after rose send"
+                )
+                return self._stop(result, STOP_LIKE_FLOW_FAILED), None
+            if outcome != "sent":
+                self._log(
+                    f"Standout {profile_label}: rose send not confirmed "
+                    f"(outcome={outcome}) "
+                    f"({self._elapsed(send_started):.2f}s)"
+                )
+                return self._stop(result, STOP_UNCONFIRMED_SEND), None
+            result.roses_sent += 1
+            self._log(
+                f"Standout {profile_label}: rose sent and composer closed "
+                f"(send {self._elapsed(send_started):.2f}s, total flow "
+                f"{self._elapsed(rose_flow_started):.2f}s)"
+            )
+            forget = getattr(self.ranker, "forget", None)
+            if callable(forget):
+                try:
+                    forget(
+                        ranked.profile,
+                        chosen_prompt,
+                        screenshots=extraction.photo_screenshots,
+                        photo_description=photo_description,
+                        inspiration=self.config.openers,
+                        sender=self.config.sender,
+                        ranking_reason=ranked.result.reason,
+                    )
+                except Exception:
+                    pass
+            return self._leave_standouts_to_discover(result, post_nodes)
+        finally:
+            cleanup_photo_captures(extraction.capture_dir)
 
     def _restore_ime(self) -> None:
         restore = getattr(self.driver, "restore_ime", None)
@@ -1900,6 +2661,27 @@ class Runner:
     def _run(self) -> RunResult:
         result = RunResult()
         pending_nodes: list[ui.Node] | None = None
+
+        if self.config.prioritize_standout_rose:
+            initial_nodes = list(self.driver.dump())
+            initial_state = states.classify_screen(
+                initial_nodes, self.config.limit_markers
+            )
+            if initial_state == states.LIMIT_PROMPT:
+                return self._stop(result, STOP_LIMIT_REACHED)
+            if (
+                self.max_likes is not None
+                and result.likes_sent >= self.max_likes
+            ):
+                return self._stop(result, STOP_MAX_LIKES_REACHED)
+            if initial_state != states.DISCOVER_PROFILE:
+                return self._stop(result, STOP_UNKNOWN_SCREEN)
+            stopped, returned_nodes = self._run_standout_rose(
+                result, initial_nodes
+            )
+            if stopped is not None:
+                return stopped
+            pending_nodes = returned_nodes
 
         while True:
             nodes = pending_nodes if pending_nodes is not None else self.driver.dump()
@@ -2375,6 +3157,7 @@ def run(
     ranker: Any | None = None,
     qualifier: Any | None = None,
     compatibility: Any | None = None,
+    standout_selector: Any | None = None,
     audit_writer: audit_log.AuditWriter | None = None,
     progress: progress_mod.ProgressLog | None = None,
 ) -> RunResult:
@@ -2387,6 +3170,7 @@ def run(
         ranker=ranker,
         qualifier=qualifier,
         compatibility=compatibility,
+        standout_selector=standout_selector,
         audit_writer=audit_writer,
         progress=progress,
     ).run()

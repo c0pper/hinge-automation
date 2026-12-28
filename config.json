@@ -168,6 +168,7 @@
     ]
   },
   "max_likes": null,
+  "prioritize_standout_rose": true,
   "enable_dnd": true,
   "settle_delay_sec": 0.5,
   "timeout_sec": 30.0,
