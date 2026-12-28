@@ -89,6 +89,8 @@ class AuditLogWriter:
             kind = payload.get("record")
             if kind == "profile":
                 normalized = stats._normalize_profile(payload)
+            elif kind == "rose":
+                normalized = stats._normalize_rose_record(payload)
             elif kind == "run":
                 normalized = stats._normalize_run_record(payload)
             else:
@@ -97,6 +99,10 @@ class AuditLogWriter:
             with db_mod.transaction(conn):
                 if kind == "profile":
                     changed = storage.insert_profile(
+                        conn, self._run_id, normalized, ignore=True
+                    )
+                elif kind == "rose":
+                    changed = storage.insert_rose(
                         conn, self._run_id, normalized, ignore=True
                     )
                 else:
@@ -240,6 +246,117 @@ class ProfileAuditRecord:
         return data
 
 
+@dataclass
+class RoseAuditRecord:
+    """Mutable Standout rose audit state populated as stages complete."""
+
+    profile_name: str
+    card_index: int | None
+    vitals: list[dict[str, str]]
+    extraction_complete: bool
+    extraction_scrolls: int
+    sequence: int = 1
+    prompts: list[dict[str, Any]] = field(default_factory=list)
+    qualification: dict[str, Any] | None = None
+    selection: dict[str, Any] | None = None
+    ranking: dict[str, Any] | None = None
+    selected_prompt: dict[str, Any] | None = None
+    opener: str | None = None
+
+    def set_qualification(self, qualification: Any) -> None:
+        self.qualification = {
+            "source": qualification.source,
+            "verdict": qualification.verdict,
+            "cues": list(qualification.cue_texts),
+            "evidence": list(qualification.evidence),
+            "reason": qualification.reason,
+        }
+
+    def set_selection(self, selection: Any, candidate_count: int) -> None:
+        self.selection = {
+            "selected_id": selection.selected_id,
+            "order": list(selection.order),
+            "evidence": list(selection.evidence),
+            "reason": selection.reason,
+            "candidate_count": int(candidate_count),
+        }
+
+    def set_ranking(
+        self,
+        result: ranker_mod.RankingResult,
+        candidates: Sequence[ranker_mod.Candidate],
+    ) -> None:
+        by_id = {candidate.id: candidate for candidate in candidates}
+        order = []
+        for candidate_id in result.order:
+            candidate = by_id.get(candidate_id)
+            if candidate is None:
+                order.append({"id": candidate_id, "kind": "", "topic": ""})
+                continue
+            entry: dict[str, Any] = {
+                "id": candidate.id,
+                "kind": candidate.kind,
+                "topic": candidate.topic,
+            }
+            if candidate.answer:
+                entry["answer"] = candidate.answer
+            if candidate.options:
+                entry["options"] = list(candidate.options)
+            if (
+                candidate.id == result.selected_id
+                and candidate.kind == "photo"
+                and result.photo_description
+            ):
+                entry["photo_description"] = result.photo_description
+            order.append(entry)
+        self.ranking = {"order": order, "reason": result.reason}
+
+    def set_selected_prompt(
+        self, prompt: profile_mod.Prompt, photo_description: str = ""
+    ) -> None:
+        if prompt.kind == "photo":
+            self.selected_prompt = {
+                "kind": "photo",
+                "topic": prompt.topic,
+                "photo_description": photo_description,
+            }
+            return
+        self.selected_prompt = {
+            "kind": prompt.kind,
+            "topic": prompt.topic,
+            "answer": prompt.answer,
+            "options": list(prompt.options),
+        }
+
+    def to_dict(self, status: str) -> dict[str, Any]:
+        return {
+            "record": "rose",
+            "sequence": self.sequence,
+            "profile_name": self.profile_name,
+            "card_index": self.card_index,
+            "status": status,
+            "extraction": {
+                "complete": self.extraction_complete,
+                "scrolls": self.extraction_scrolls,
+            },
+            "vitals": [dict(vital) for vital in self.vitals],
+            "prompts": [
+                {
+                    **prompt,
+                    "options": list(prompt.get("options", [])),
+                }
+                if "options" in prompt
+                else dict(prompt)
+                for prompt in self.prompts
+            ],
+            "qualification": self.qualification,
+            "selection": self.selection,
+            "ranking": self.ranking,
+            "selected_prompt": self.selected_prompt,
+            "opener": self.opener,
+        }
+
+
 def _profile_prompt_payload(prompt: profile_mod.Prompt) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "kind": prompt.kind,
@@ -277,6 +394,31 @@ def build_profile_record(
     )
 
 
+def build_rose_record(
+    *,
+    sequence: int = 1,
+    profile: profile_mod.Profile,
+    card_index: int | None,
+    complete: bool,
+    scrolls: int,
+) -> RoseAuditRecord:
+    """Create the base rose record with standalone profile fields."""
+    return RoseAuditRecord(
+        sequence=sequence,
+        profile_name=profile.name,
+        card_index=card_index,
+        vitals=[
+            {"label": vital.label, "value": vital.value}
+            for vital in profile.vitals
+        ],
+        prompts=[
+            _profile_prompt_payload(prompt) for prompt in profile.prompts
+        ],
+        extraction_complete=complete,
+        extraction_scrolls=scrolls,
+    )
+
+
 def build_run_record(
     *,
     profiles_seen: int,
@@ -286,6 +428,11 @@ def build_run_record(
     stop_reason: str,
     screenshot_path: str | None,
     log_path: str | None = None,
+    roses_sent: int = 0,
+    rose_status: str = "not_attempted",
+    rose_remaining: int | None = None,
+    rose_candidates_scanned: int = 0,
+    rose_candidates_eligible: int = 0,
 ) -> dict[str, Any]:
     """Create the final summary record for one live run."""
     record: dict[str, Any] = {
@@ -294,6 +441,11 @@ def build_run_record(
         "qualified": qualified,
         "skipped": skipped,
         "likes_sent": likes_sent,
+        "roses_sent": roses_sent,
+        "rose_status": rose_status,
+        "rose_remaining": rose_remaining,
+        "rose_candidates_scanned": rose_candidates_scanned,
+        "rose_candidates_eligible": rose_candidates_eligible,
         "stop_reason": stop_reason,
         "screenshot_path": screenshot_path,
     }

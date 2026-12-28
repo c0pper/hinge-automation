@@ -13,6 +13,7 @@ export const SECTION_IDS = Object.freeze({
   runs: 'overview-runs',
   runHeader: 'run-header',
   runSummary: 'run-summary',
+  runRose: 'run-rose',
   runProfiles: 'run-profiles',
 })
 
@@ -29,6 +30,7 @@ export const VITALS_GROUP_NAV_ITEMS = Object.freeze([
 export const RUN_DETAIL_NAV_ITEMS = Object.freeze([
   { id: SECTION_IDS.runHeader, label: 'Run header & meta' },
   { id: SECTION_IDS.runSummary, label: 'Summary comparison' },
+  { id: SECTION_IDS.runRose, label: 'Standout rose' },
   { id: SECTION_IDS.runProfiles, label: 'Profiles' },
 ])
 

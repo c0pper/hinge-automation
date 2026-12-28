@@ -1184,6 +1184,22 @@ td {
   font-size: 0.9rem;
   word-break: break-all;
 }
+.rose-status-success {
+  color: var(--md-sys-color-primary);
+}
+
+.rose-status-warning {
+  color: var(--md-sys-color-error);
+}
+
+.rose-status-muted {
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.rose-section {
+  margin-top: 1rem;
+}
+
 
 .comparison-note {
   font-size: 0.875rem;

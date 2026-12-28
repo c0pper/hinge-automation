@@ -53,7 +53,21 @@ class DatabaseFoundationTests(unittest.TestCase):
             )
         }
         self.assertTrue(
-            {"artifact_meta", "runs", "profiles", "model_cache"}.issubset(tables)
+            {"artifact_meta", "runs", "profiles", "model_cache", "roses"}.issubset(
+                tables
+            )
+        )
+        run_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(runs)")
+        }
+        self.assertTrue(
+            {
+                "roses_sent",
+                "rose_status",
+                "rose_remaining",
+                "rose_candidates_scanned",
+                "rose_candidates_eligible",
+            }.issubset(run_columns)
         )
         self.assertIsInstance(
             conn.execute("PRAGMA journal_mode").fetchone()[0], str
@@ -91,6 +105,164 @@ class DatabaseFoundationTests(unittest.TestCase):
             conn.execute("SELECT value FROM legacy_marker").fetchone()[0],
             "kept",
         )
+        conn.close()
+
+    def test_run_rose_summary_and_rose_record_round_trip_and_cascade(self):
+        path = self.artifacts / "hinge.db"
+        conn = db.open_database(path, create=True)
+        assert conn is not None
+        run_id = "run-20261228-120000-000000"
+        with db.transaction(conn):
+            storage.insert_run_record(
+                conn,
+                run_id,
+                {
+                    "profiles_seen": 1,
+                    "qualified": 1,
+                    "skipped": 0,
+                    "likes_sent": 1,
+                    "roses_sent": 1,
+                    "rose_status": "sent",
+                    "rose_remaining": 1,
+                    "rose_candidates_scanned": 4,
+                    "rose_candidates_eligible": 2,
+                    "stop_reason": "max_likes_reached",
+                    "screenshot_path": None,
+                },
+            )
+            inserted = storage.insert_rose(
+                conn,
+                run_id,
+                {
+                    "sequence": 1,
+                    "profile_name": "Ilaria",
+                    "card_index": 2,
+                    "status": "sent",
+                    "extraction": {"complete": True, "scrolls": 3},
+                    "vitals": [{"label": "Lives in", "value": "Napoli"}],
+                    "prompts": [
+                        {"kind": "text", "topic": "First round", "answer": "A"}
+                    ],
+                    "qualification": {
+                        "source": "deterministic",
+                        "verdict": "in_campania",
+                    },
+                    "selection": {
+                        "selected_id": "c2",
+                        "order": ["c2", "c1"],
+                        "evidence": ["Shared humor"],
+                        "reason": "Best fit.",
+                        "candidate_count": 2,
+                    },
+                    "ranking": {
+                        "order": [
+                            {
+                                "id": "p1",
+                                "kind": "text",
+                                "topic": "First round",
+                            }
+                        ],
+                        "reason": "Ranked.",
+                    },
+                    "selected_prompt": {
+                        "kind": "text",
+                        "topic": "First round",
+                        "answer": "A",
+                        "options": [],
+                    },
+                    "opener": "Ciao!",
+                },
+            )
+            db.bump_revision(conn)
+        self.assertTrue(inserted)
+        row = storage.fetch_run_rows(conn)[0]
+        self.assertEqual(row["roses_sent"], 1)
+        self.assertEqual(row["rose_status"], "sent")
+        self.assertEqual(row["rose_remaining"], 1)
+        self.assertEqual(row["rose_candidates_scanned"], 4)
+        self.assertEqual(row["rose_candidates_eligible"], 2)
+        roses = storage.fetch_roses_by_run(conn)[run_id]
+        self.assertEqual(len(roses), 1)
+        self.assertEqual(roses[0]["profile_name"], "Ilaria")
+        self.assertEqual(roses[0]["card_index"], 2)
+        self.assertEqual(roses[0]["status"], "sent")
+        self.assertEqual(roses[0]["selection"]["evidence"], ["Shared humor"])
+        self.assertEqual(roses[0]["ranking"]["reason"], "Ranked.")
+        self.assertEqual(roses[0]["opener"], "Ciao!")
+        with db.transaction(conn):
+            storage.delete_run_rows(conn, run_id)
+        self.assertEqual(storage.fetch_run_rows(conn), [])
+        self.assertEqual(storage.fetch_roses_by_run(conn), {})
+        conn.close()
+
+    def test_legacy_run_import_defaults_rose_summary_to_nulls(self):
+        path = self.artifacts / "hinge.db"
+        conn = db.open_database(path, create=True)
+        assert conn is not None
+        run_id = "run-20261223-120000-000000"
+        with db.transaction(conn):
+            storage.insert_run_record(
+                conn,
+                run_id,
+                {
+                    "profiles_seen": 0,
+                    "qualified": 0,
+                    "skipped": 0,
+                    "likes_sent": 0,
+                    "stop_reason": "limit_reached",
+                    "screenshot_path": None,
+                },
+            )
+        row = storage.fetch_run_rows(conn)[0]
+        self.assertIsNone(row["roses_sent"])
+        self.assertIsNone(row["rose_status"])
+        self.assertIsNone(row["rose_remaining"])
+        self.assertIsNone(row["rose_candidates_scanned"])
+        self.assertIsNone(row["rose_candidates_eligible"])
+        self.assertEqual(storage.fetch_roses_by_run(conn), {})
+        conn.close()
+
+    def test_v1_database_upgrades_to_v2_preserving_rows(self):
+        self.artifacts.mkdir()
+        path = self.artifacts / "hinge.db"
+        legacy = sqlite3.connect(str(path))
+        legacy.executescript(db._MIGRATION_V1)
+        legacy.execute("PRAGMA user_version = 1")
+        legacy.execute(
+            "INSERT INTO runs(run_id, start_time, state, stop_reason) "
+            "VALUES ('run-20261223-120000-000000', "
+            "'2026-12-23T12:00:00', 'completed', 'limit_reached')"
+        )
+        legacy.execute(
+            "INSERT INTO profiles(run_id, sequence, profile_name, status) "
+            "VALUES ('run-20261223-120000-000000', 1, 'Sofia', 'sent')"
+        )
+        legacy.commit()
+        legacy.close()
+
+        conn = db.open_database(path, create=False)
+        self.assertIsNotNone(conn)
+        assert conn is not None
+        self.assertEqual(
+            conn.execute("PRAGMA user_version").fetchone()[0], 2
+        )
+        run = conn.execute(
+            "SELECT profile_name FROM profiles WHERE run_id = ?",
+            ("run-20261223-120000-000000",),
+        ).fetchone()
+        self.assertEqual(run[0], "Sofia")
+        row = conn.execute(
+            "SELECT state, stop_reason, roses_sent, rose_status "
+            "FROM runs WHERE run_id = ?",
+            ("run-20261223-120000-000000",),
+        ).fetchone()
+        self.assertEqual((row[0], row[1], row[2], row[3]), (
+            "completed", "limit_reached", None, None
+        ))
+        roses = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='roses'"
+        ).fetchone()
+        self.assertIsNotNone(roses)
         conn.close()
 
     def test_newer_schema_is_refused_without_modifying_file(self):

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping
 
 DEFAULT_DB_FILENAME = "hinge.db"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DB_PATH_ENV = "HINGE_DB_PATH"
 _TIMESTAMP_FORMAT = "%Y%m%d-%H%M%S-%f"
 _RUN_ID_RE = re.compile(r"^run-(?P<ts>\d{8}-\d{6}-\d{6})$")
@@ -69,7 +69,36 @@ CREATE INDEX IF NOT EXISTS profiles_status_idx ON profiles(status);
 CREATE INDEX IF NOT EXISTS runs_start_time_idx ON runs(start_time);
 """
 
-MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _MIGRATION_V1),)
+_MIGRATION_V2 = """
+ALTER TABLE runs ADD COLUMN roses_sent INTEGER;
+ALTER TABLE runs ADD COLUMN rose_status TEXT;
+ALTER TABLE runs ADD COLUMN rose_remaining INTEGER;
+ALTER TABLE runs ADD COLUMN rose_candidates_scanned INTEGER;
+ALTER TABLE runs ADD COLUMN rose_candidates_eligible INTEGER;
+
+CREATE TABLE IF NOT EXISTS roses (
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  sequence INTEGER NOT NULL DEFAULT 1,
+  profile_name TEXT NOT NULL DEFAULT '',
+  card_index INTEGER,
+  status TEXT NOT NULL DEFAULT 'unknown',
+  extraction_complete INTEGER NOT NULL DEFAULT 0,
+  extraction_scrolls INTEGER NOT NULL DEFAULT 0,
+  qualification_json TEXT,
+  selection_json TEXT,
+  ranking_json TEXT,
+  selected_prompt_json TEXT,
+  prompts_json TEXT NOT NULL DEFAULT '[]',
+  vitals_json TEXT NOT NULL DEFAULT '[]',
+  opener TEXT,
+  PRIMARY KEY (run_id, sequence)
+);
+"""
+
+MIGRATIONS: tuple[tuple[int, str], ...] = (
+    (1, _MIGRATION_V1),
+    (2, _MIGRATION_V2),
+)
 
 
 class SchemaVersionError(RuntimeError):

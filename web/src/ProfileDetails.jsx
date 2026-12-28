@@ -3,6 +3,7 @@ import { formatLabel, statusTone } from './ui.jsx'
 export default function ProfileDetails({ profile, redact }) {
   const qualification = profile.qualification
   const compatibility = profile.compatibility
+  const selection = profile.selection
   const selected = profile.selected_prompt
   const ranking = profile.ranking
   const prompts = profile.prompts || []
@@ -58,48 +59,85 @@ export default function ProfileDetails({ profile, redact }) {
           )}
         </section>
 
-        <section className="profile-section">
-          <h4 className="section-subtitle">Compatibility</h4>
-          {compatibility ? (
-            <>
-              <p>
-                <span
-                  className={`m3-status m3-status-${statusTone(compatibility.verdict)}`}
-                >
-                  <span className="m3-status-dot" aria-hidden="true" />
-                  {formatLabel(compatibility.verdict || 'unknown')}
-                </span>{' '}
-                <span className="muted">
-                  source: {compatibility.source || 'unknown'}
-                </span>
+        {selection ? (
+          <section className="profile-section">
+            <h4 className="section-subtitle">Compatibility selection</h4>
+            <p>
+              <span className="kind-tag">
+                selected {selection.selected_id || '—'}
+              </span>{' '}
+              <span className="muted">
+                {selection.candidate_count ?? 0} candidates compared
+              </span>
+            </p>
+            {(selection.order || []).length > 0 && (
+              <p className="muted">
+                Order: {(selection.order || []).join(' → ')}
               </p>
-              {redact ? (
-                <p className="muted">
-                  Evidence and reason hidden (redacted).
+            )}
+            {redact ? (
+              <p className="muted">Evidence and reason hidden (redacted).</p>
+            ) : (
+              <>
+                {selection.reason && <p>{selection.reason}</p>}
+                {(selection.evidence || []).length > 0 && (
+                  <details className="m3-details">
+                    <summary>
+                      {(selection.evidence || []).length} evidence
+                    </summary>
+                    <p>
+                      <strong>Evidence:</strong>{' '}
+                      {(selection.evidence || []).join('; ')}
+                    </p>
+                  </details>
+                )}
+              </>
+            )}
+          </section>
+        ) : (
+          <section className="profile-section">
+            <h4 className="section-subtitle">Compatibility</h4>
+            {compatibility ? (
+              <>
+                <p>
+                  <span
+                    className={`m3-status m3-status-${statusTone(compatibility.verdict)}`}
+                  >
+                    <span className="m3-status-dot" aria-hidden="true" />
+                    {formatLabel(compatibility.verdict || 'unknown')}
+                  </span>{' '}
+                  <span className="muted">
+                    source: {compatibility.source || 'unknown'}
+                  </span>
                 </p>
-              ) : (
-                <>
-                  {compatibility.reason && (
-                    <p>{compatibility.reason}</p>
-                  )}
-                  {(compatibility.evidence || []).length > 0 && (
-                    <details className="m3-details">
-                      <summary>
-                        {(compatibility.evidence || []).length} evidence
-                      </summary>
-                      <p>
-                        <strong>Evidence:</strong>{' '}
-                        {(compatibility.evidence || []).join('; ')}
-                      </p>
-                    </details>
-                  )}
-                </>
-              )}
-            </>
-          ) : (
-            <p className="muted">Compatibility not reached.</p>
-          )}
-        </section>
+                {redact ? (
+                  <p className="muted">
+                    Evidence and reason hidden (redacted).
+                  </p>
+                ) : (
+                  <>
+                    {compatibility.reason && (
+                      <p>{compatibility.reason}</p>
+                    )}
+                    {(compatibility.evidence || []).length > 0 && (
+                      <details className="m3-details">
+                        <summary>
+                          {(compatibility.evidence || []).length} evidence
+                        </summary>
+                        <p>
+                          <strong>Evidence:</strong>{' '}
+                          {(compatibility.evidence || []).join('; ')}
+                        </p>
+                      </details>
+                    )}
+                  </>
+                )}
+              </>
+            ) : (
+              <p className="muted">Compatibility not reached.</p>
+            )}
+          </section>
+        )}
 
         {prompts.length > 0 && (
           <section className="profile-section">

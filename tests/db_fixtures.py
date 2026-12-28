@@ -43,6 +43,13 @@ def seed_records(
                     )
                     results.append(inserted)
                     changed = changed or inserted
+                elif kind == "rose":
+                    normalized = stats._normalize_rose_record(record)
+                    inserted = storage.insert_rose(
+                        conn, run_id, normalized, ignore=True
+                    )
+                    results.append(inserted)
+                    changed = changed or inserted
                 elif kind == "run":
                     normalized = stats._normalize_run_record(record)
                     inserted = storage.insert_run_record(

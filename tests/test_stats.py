@@ -98,6 +98,63 @@ def run_record(
     }
 
 
+def rose_record(
+    name: str = "Ilaria",
+    *,
+    card_index: int = 1,
+    status: str = "sent",
+    opener: str | None = "Ciao!",
+) -> dict:
+    return {
+        "record": "rose",
+        "sequence": 1,
+        "profile_name": name,
+        "card_index": card_index,
+        "status": status,
+        "extraction": {"complete": True, "scrolls": 3},
+        "vitals": [{"label": "Lives in", "value": "Napoli"}],
+        "prompts": [
+            {
+                "kind": "text",
+                "topic": "First round is on me if",
+                "answer": "Fingi di farmi una proposta.",
+            }
+        ],
+        "qualification": {
+            "source": "deterministic",
+            "verdict": "in_campania",
+            "cues": ["Lives in: Napoli"],
+            "evidence": [],
+            "reason": "fixture",
+        },
+        "selection": {
+            "selected_id": "c2",
+            "order": ["c2", "c1"],
+            "evidence": ["Shared humor"],
+            "reason": "Most compatible.",
+            "candidate_count": 2,
+        },
+        "ranking": {
+            "order": [
+                {
+                    "id": "p1",
+                    "kind": "text",
+                    "topic": "First round is on me if",
+                    "answer": "Fingi di farmi una proposta.",
+                }
+            ],
+            "reason": "fixture",
+        },
+        "selected_prompt": {
+            "kind": "text",
+            "topic": "First round is on me if",
+            "answer": "Fingi di farmi una proposta.",
+            "options": [],
+        },
+        "opener": opener,
+    }
+
+
 def write_legacy_log(
     directory: Path, stamp: str, records: list[dict | str]
 ) -> Path:
@@ -1147,6 +1204,336 @@ class StatsDeleteTests(unittest.TestCase):
         self.assertTrue(photo_dir.exists())
         self.assertIsNotNone(scanner.get_run(run_id, now=NOW))
         self.assertEqual(scanner.get_stats(now=NOW)["totals"]["runs"], 1)
+
+
+class RoseStatsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.artifacts = Path(self.tmp.name) / "artifacts"
+        self.artifacts.mkdir()
+
+    def test_sent_rose_run_exposes_summary_and_detail_without_profile_drift(self):
+        stamp = "20261228-120000-000000"
+        db_fixtures.seed_records(
+            self.artifacts,
+            stamp,
+            [
+                profile_record(1, "Sofia"),
+                rose_record("Ilaria"),
+                {
+                    **run_record(
+                        profiles_seen=1,
+                        qualified=1,
+                        skipped=0,
+                        likes_sent=1,
+                        stop_reason="max_likes_reached",
+                        stop_ts="20261228-120100-000000",
+                    ),
+                    "roses_sent": 1,
+                    "rose_status": "sent",
+                    "rose_remaining": 1,
+                    "rose_candidates_scanned": 4,
+                    "rose_candidates_eligible": 2,
+                },
+            ],
+        )
+        scanner = stats.StatsScanner(self.artifacts)
+        run = scanner.get_run(f"run-{stamp}", now=NOW)
+        self.assertIsNotNone(run)
+        assert run is not None
+        self.assertEqual(run["roses_sent"], 1)
+        self.assertEqual(run["rose_status"], "sent")
+        self.assertEqual(run["rose_remaining"], 1)
+        self.assertEqual(run["rose_candidates_scanned"], 4)
+        self.assertEqual(run["rose_candidates_eligible"], 2)
+        self.assertEqual(run["rose"]["profile_name"], "Ilaria")
+        self.assertEqual(run["rose"]["card_index"], 1)
+        self.assertEqual(run["rose"]["selection"]["reason"], "Most compatible.")
+        self.assertEqual(run["rose"]["opener"], "Ciao!")
+        self.assertEqual(run["profile_counts"]["likes_sent"], 1)
+        self.assertFalse(run["summary_mismatch"])
+        summary = scanner.list_runs(now=NOW)[0]
+        self.assertNotIn("rose", summary)
+        self.assertNotIn("profiles", summary)
+
+    def test_unavailable_failed_and_legacy_runs_defaults(self):
+        unavailable_stamp = "20261228-120000-000001"
+        db_fixtures.seed_records(
+            self.artifacts,
+            unavailable_stamp,
+            [
+                {
+                    **run_record(
+                        profiles_seen=0,
+                        qualified=0,
+                        skipped=0,
+                        likes_sent=0,
+                        stop_reason="limit_reached",
+                        stop_ts="20261228-120100-000000",
+                    ),
+                    "roses_sent": 0,
+                    "rose_status": "unavailable",
+                    "rose_remaining": 0,
+                    "rose_candidates_scanned": 0,
+                    "rose_candidates_eligible": 0,
+                }
+            ],
+        )
+        failed_stamp = "20261228-120001-000000"
+        db_fixtures.seed_records(
+            self.artifacts,
+            failed_stamp,
+            [
+                rose_record("Ilaria", status="ranking_failed", opener=None),
+                {
+                    **run_record(
+                        profiles_seen=0,
+                        qualified=0,
+                        skipped=0,
+                        likes_sent=0,
+                        stop_reason="ranking_failed",
+                        stop_ts="20261228-120200-000000",
+                    ),
+                    "roses_sent": 0,
+                    "rose_status": "failed",
+                    "rose_remaining": 1,
+                    "rose_candidates_scanned": 2,
+                    "rose_candidates_eligible": 2,
+                },
+            ],
+        )
+        legacy_stamp = "20261228-120002-000000"
+        write_log(
+            self.artifacts,
+            legacy_stamp,
+            [
+                profile_record(1, "Legacy"),
+                run_record(
+                    profiles_seen=1,
+                    qualified=1,
+                    skipped=0,
+                    likes_sent=1,
+                    stop_reason="max_likes_reached",
+                    stop_ts="20261228-120300-000000",
+                ),
+            ],
+        )
+        scanner = stats.StatsScanner(self.artifacts)
+        by_id = {run["run_id"]: run for run in scanner.scan(now=NOW)}
+        unavailable = by_id[f"run-{unavailable_stamp}"]
+        self.assertEqual(unavailable["rose_status"], "unavailable")
+        self.assertEqual(unavailable["rose_remaining"], 0)
+        self.assertIsNone(unavailable["rose"])
+        failed = by_id[f"run-{failed_stamp}"]
+        self.assertEqual(failed["rose_status"], "failed")
+        self.assertEqual(failed["roses_sent"], 0)
+        self.assertEqual(failed["rose"]["status"], "ranking_failed")
+        legacy = by_id[f"run-{legacy_stamp}"]
+        self.assertEqual(legacy["roses_sent"], 0)
+        self.assertEqual(legacy["rose_status"], "not_attempted")
+        self.assertIsNone(legacy["rose_remaining"])
+        self.assertEqual(legacy["rose_candidates_scanned"], 0)
+        self.assertEqual(legacy["rose_candidates_eligible"], 0)
+        self.assertIsNone(legacy["rose"])
+
+    def test_in_progress_rose_record_visible_before_final_run_record(self):
+        stamp = "20261228-120000-000002"
+        db_fixtures.seed_records(
+            self.artifacts,
+            stamp,
+            [profile_record(1, "Live"), rose_record("Ilaria")],
+        )
+        scanner = stats.StatsScanner(self.artifacts)
+        run = scanner.get_run(f"run-{stamp}", now=NOW)
+        self.assertIsNotNone(run)
+        assert run is not None
+        self.assertEqual(run["state"], "in_progress")
+        self.assertEqual(run["roses_sent"], 1)
+        self.assertEqual(run["rose_status"], "sent")
+        self.assertEqual(run["rose"]["profile_name"], "Ilaria")
+
+    def test_stats_include_rose_totals_and_status_breakdown(self):
+        sent_stamp = "20261228-120000-000010"
+        db_fixtures.seed_records(
+            self.artifacts,
+            sent_stamp,
+            [
+                profile_record(1, "Sofia"),
+                rose_record("Ilaria"),
+                {
+                    **run_record(
+                        profiles_seen=1,
+                        qualified=1,
+                        skipped=0,
+                        likes_sent=1,
+                        stop_reason="max_likes_reached",
+                        stop_ts="20261228-120100-000000",
+                    ),
+                    "roses_sent": 1,
+                    "rose_status": "sent",
+                    "rose_remaining": 1,
+                    "rose_candidates_scanned": 2,
+                    "rose_candidates_eligible": 2,
+                },
+            ],
+        )
+        unavailable_stamp = "20261228-120001-000010"
+        db_fixtures.seed_records(
+            self.artifacts,
+            unavailable_stamp,
+            [
+                {
+                    **run_record(
+                        profiles_seen=0,
+                        qualified=0,
+                        skipped=0,
+                        likes_sent=0,
+                        stop_reason="limit_reached",
+                        stop_ts="20261228-120200-000000",
+                    ),
+                    "roses_sent": 0,
+                    "rose_status": "unavailable",
+                    "rose_remaining": 0,
+                    "rose_candidates_scanned": 0,
+                    "rose_candidates_eligible": 0,
+                }
+            ],
+        )
+        legacy_stamp = "20261228-120002-000010"
+        write_log(
+            self.artifacts,
+            legacy_stamp,
+            [
+                run_record(
+                    profiles_seen=0,
+                    qualified=0,
+                    skipped=0,
+                    likes_sent=0,
+                    stop_reason="limit_reached",
+                    stop_ts="20261228-120300-000000",
+                )
+            ],
+        )
+        result = stats.StatsScanner(self.artifacts).get_stats(now=NOW)
+        self.assertEqual(result["totals"]["roses_sent"], 1)
+        self.assertEqual(result["totals"]["summary_roses_sent"], 1)
+        self.assertEqual(
+            result["breakdowns"]["rose_statuses"],
+            {"not_attempted": 1, "sent": 1, "unavailable": 1},
+        )
+        self.assertEqual(result["totals"]["likes_sent"], 1)
+        self.assertEqual(result["totals"]["profiles_seen"], 1)
+
+    def test_legacy_only_stats_report_rose_defaults(self):
+        write_log(
+            self.artifacts,
+            "20261228-120000-000020",
+            [
+                profile_record(1, "Legacy"),
+                run_record(
+                    profiles_seen=1,
+                    qualified=1,
+                    skipped=0,
+                    likes_sent=1,
+                    stop_reason="max_likes_reached",
+                    stop_ts="20261228-120100-000000",
+                ),
+            ],
+        )
+        result = stats.StatsScanner(self.artifacts).get_stats(now=NOW)
+        self.assertEqual(result["totals"]["roses_sent"], 0)
+        self.assertEqual(result["totals"]["summary_roses_sent"], 0)
+        self.assertEqual(
+            result["breakdowns"]["rose_statuses"], {"not_attempted": 1}
+        )
+
+    def test_redact_run_masks_rose_name_opener_and_selection_prose(self):
+        stamp = "20261228-120000-000030"
+        db_fixtures.seed_records(
+            self.artifacts,
+            stamp,
+            [
+                rose_record("Ilaria"),
+                {
+                    **run_record(
+                        profiles_seen=0,
+                        qualified=0,
+                        skipped=0,
+                        likes_sent=0,
+                        stop_reason="max_likes_reached",
+                        stop_ts="20261228-120100-000000",
+                    ),
+                    "roses_sent": 1,
+                    "rose_status": "sent",
+                    "rose_remaining": 1,
+                    "rose_candidates_scanned": 2,
+                    "rose_candidates_eligible": 2,
+                },
+            ],
+        )
+        scanner = stats.StatsScanner(self.artifacts)
+        run = scanner.get_run(f"run-{stamp}", now=NOW)
+        self.assertIsNotNone(run)
+        assert run is not None
+        redacted = stats.redact_run(run)
+        rose = redacted["rose"]
+        self.assertEqual(rose["profile_name"], "Rose profile")
+        self.assertIsNone(rose["opener"])
+        self.assertNotIn("evidence", rose["selection"])
+        self.assertNotIn("reason", rose["selection"])
+        self.assertEqual(rose["selection"]["selected_id"], "c2")
+        self.assertEqual(rose["selection"]["candidate_count"], 2)
+        self.assertEqual(rose["card_index"], 1)
+        self.assertEqual(rose["status"], "sent")
+        self.assertEqual(rose["vitals"], [{"label": "Lives in", "value": "Napoli"}])
+        self.assertEqual(
+            rose["prompts"][0]["topic"], "First round is on me if"
+        )
+        self.assertEqual(redacted["roses_sent"], 1)
+        self.assertEqual(redacted["rose_status"], "sent")
+        self.assertEqual(run["rose"]["profile_name"], "Ilaria")
+        self.assertEqual(run["rose"]["selection"]["reason"], "Most compatible.")
+
+    def test_delete_run_cascades_rose_detail_rows(self):
+        stamp = "20261228-120000-000031"
+        run_id = f"run-{stamp}"
+        db_fixtures.seed_records(
+            self.artifacts,
+            stamp,
+            [
+                rose_record("Ilaria"),
+                {
+                    **run_record(
+                        profiles_seen=0,
+                        qualified=0,
+                        skipped=0,
+                        likes_sent=0,
+                        stop_reason="max_likes_reached",
+                        stop_ts="20261228-120100-000000",
+                    ),
+                    "roses_sent": 1,
+                    "rose_status": "sent",
+                    "rose_remaining": 1,
+                    "rose_candidates_scanned": 2,
+                    "rose_candidates_eligible": 2,
+                },
+            ],
+        )
+        scanner = stats.StatsScanner(self.artifacts)
+        scanner.delete_run(run_id, now=NOW)
+        self.assertIsNone(scanner.get_run(run_id, now=NOW))
+        self.assertEqual(scanner.get_stats(now=NOW)["totals"]["roses_sent"], 0)
+        conn = db_mod.open_database(
+            db_fixtures.database_path(self.artifacts),
+            create=False,
+            readonly=True,
+        )
+        assert conn is not None
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM roses").fetchone()[0], 0
+        )
+        conn.close()
 
 
 if __name__ == "__main__":

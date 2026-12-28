@@ -162,8 +162,8 @@ served by the new SPA bundle.
 The dashboard also has section navigation. On screens at least `1024px` wide,
 a sticky sidebar beside the content lists the Overview sections (KPIs, Metric
 Breakdowns, Extraction, Profile Vitals, nested Profile Vitals groups, and
-Runs); on run detail it lists the run header/meta, summary comparison, and
-Profiles sections. Below `1024px`, a floating burger button stays fixed on
+Runs); on run detail it lists the run header/meta, summary comparison,
+Standout rose, and Profiles sections. Below `1024px`, a floating burger button stays fixed on
 screen while scrolling (bottom-right) and opens an off-canvas drawer with a
 backdrop; it closes on item selection, backdrop click, Escape, or the close
 button, and Escape returns focus to the burger. Navigation is
@@ -252,13 +252,19 @@ summary, flagging any mismatch instead of hiding it.
 API endpoints (local JSON; interactive docs at `/docs`):
 
 - `GET /api/health`
-- `GET /api/stats` — totals, extraction stats, profile-vitals analytics,
-  breakdowns (including `compatibility_verdicts` and `compatibility_sources`),
-  run summaries
-- `GET /api/runs` — run index
+- `GET /api/stats` — totals (including `roses_sent` and `summary_roses_sent`),
+  extraction stats, profile-vitals analytics, breakdowns (including
+  `compatibility_verdicts`, `compatibility_sources`, and `rose_statuses`), run
+  summaries
+- `GET /api/runs` — run index, including per-run `roses_sent`, `rose_status`,
+  `rose_remaining`, `rose_candidates_scanned`, and `rose_candidates_eligible`
 - `GET /api/runs/{run_id}` — run detail and profile records, including the
-  normalized `compatibility` object or null per profile and a `photo_url` for
-  each profile whose saved thumbnail exists (otherwise `null`)
+  normalized `compatibility` object or null per profile, a `photo_url` for each
+  profile whose saved thumbnail exists (otherwise `null`), and an optional
+  `rose` object for the selected Standout rose record (`profile_name`,
+  `card_index`, `status`, `extraction`, `vitals`, `prompts`, `qualification`,
+  `selection`, `ranking`, `selected_prompt`, `opener`) or null when none was
+  selected
 - `DELETE /api/runs/{run_id}` — hard-delete one completed run and its safe
   associated artifacts when deletion is enabled (`HINGE_ALLOW_RUN_DELETE=1`);
   returns `204` on success, `403` when deletion is disabled, `404` for
@@ -278,8 +284,9 @@ API endpoints (local JSON; interactive docs at `/docs`):
 `GET /api/stats` includes a `delete_enabled` boolean. It is `false` unless the
 server was started with `HINGE_ALLOW_RUN_DELETE=1`; read routes never modify
 stored records or assets. When enabled, `DELETE /api/runs/{run_id}` removes only
-that completed run's database record and profile records, its safely resolved
-stop screenshot, and its `profile-photos/<run_id>/` directory. In-progress
+that completed run's database record, profile records, and rose record (via
+cascade), its safely resolved stop screenshot, and its
+`profile-photos/<run_id>/` directory. In-progress
 runs, unknown or malformed IDs, unsafe recorded paths, and failures follow the
 status contract above, and legacy `run-*.jsonl` files, shared model-cache
 entries in the database, `debug`, `timer`, other runs, and unrelated files are
@@ -321,6 +328,31 @@ over reached profiles (excluding `not_reached`; shown as `—` when no profiles
 have reached compatibility). Run-detail profile cards show a compatibility
 badge beside the qualification badge.
 
+Rose activity is additive to the existing Discover metrics: legacy runs with
+no stored rose fields report `roses_sent` 0, `rose_status` `not_attempted`,
+`rose_remaining` null, zero scanned/eligible counts, and `rose: null` in run
+detail. `summary_roses_sent` comes from final run summaries while
+`totals.roses_sent` counts sent rose records, so an in-progress run's
+successfully sent rose is visible before its final run record is written. Run
+summaries never include the selected standalone's name or opener; those appear
+only in run-detail `rose` data (and are redacted when requested).
+
+The Overview includes a **Roses Sent** KPI using the rose total with a
+comparison hint when summed run summaries differ (`Run summaries: N`) and an
+empty/default context of `Sent from Standouts`, plus a **Rose outcomes**
+breakdown card from `breakdowns.rose_statuses` (empty text `No rose activity
+yet.`). The Runs table has a **Roses** numeric column, and run detail shows
+rose metadata (`Roses sent`, `Rose status`, `Rose remaining` when recorded, and
+`Rose candidates` scanned/eligible). Run detail includes a **Standout rose**
+section: with a rose record it renders the selected profile card with card
+number, status, extraction, vitals, qualification, compatibility selection
+reason/evidence/order, prompts, ranking, selected prompt, and opener; without a
+record it shows a status-specific empty message (or `No standout rose record
+for this run.` for legacy runs). In redacted mode the rose name is masked,
+opener and selection prose are hidden with an explicit `Rose prose hidden
+(redacted)` / `Evidence and reason hidden (redacted).` note, while counts,
+statuses, card number, and non-identifying details remain visible.
+
 The Overview also includes a **Profile Vitals** section aggregated read-only from
 the `vitals` already recorded in profile audit records: age and height
 histograms with summaries, gender, sexuality, relationship type, dating
@@ -351,7 +383,11 @@ openers** toggle in the UI) to replace profile names with `Profile <sequence>`
 and remove opener text while keeping counts and other stats intact. Redacted
 profile compatibility objects keep `source` and `verdict` but omit
 `evidence` and `reason`, and the UI shows compatibility source/verdict while
-hiding those prose details with a hidden note. For run detail, redaction also
+hiding those prose details with a hidden note. Redacted run detail also masks
+the rose record's name to `Rose profile`, sets its `opener` to null, and omits
+`selection.evidence` and `selection.reason` while retaining rose counts,
+statuses, card index, selection order/candidate count, and non-identifying
+profile details. For run detail, redaction also
 clears the profile `photo` reference and `photo_url` and the dashboard hides
 profile thumbnails instead of requesting them. For `/api/stats`, redaction also
 omits sensitive vital dimensions (sexuality, ethnicity, religion, politics) and
@@ -1100,12 +1136,41 @@ record has these fixed fields:
   `profile-photos/run-20261224-120000-000000/2.png`. No absolute or temporary
   screenshot paths are recorded.
 
+The final run record also carries the rose-phase summary: `roses_sent` (0 or
+1), `rose_status` (`not_attempted`, `unavailable`, `no_candidates`,
+`selection_failed`, `sent`, or `failed`), `rose_remaining` (observed remaining
+count when checked, otherwise `null`), `rose_candidates_scanned`, and
+`rose_candidates_eligible`. Legacy records without these fields are read as
+`roses_sent` 0, `rose_status` `not_attempted`, `rose_remaining` `null`, and
+scanned/eligible counts 0.
+
+When the Standouts rose phase selects a standout profile, one optional
+terminal rose profile record is written best-effort at a terminal outcome:
+`status` is `sent` after a confirmed rose or the applicable run stop reason
+(for example `ranking_failed`, `opener_generation_failed`,
+`like_target_not_found`, `unconfirmed_send`, `like_flow_failed`, or
+`standout_target_not_found`). Runs with no selected standout (disabled rose
+phase, unavailable rose, no eligible candidate, or selection failure) write no
+rose profile record. Its fields are:
+
+- `record`: `"rose"`; `sequence`: 1; `profile_name`; `card_index`: zero-based
+  Standouts carousel position; `status`: terminal outcome; `vitals`; `prompts`;
+  `extraction`: `{"complete": bool, "scrolls": int}`.
+- `qualification`: normalized qualification object as for profiles.
+- `selection`: `{"selected_id", "order": [...], "evidence": [...],
+  "reason": "...", "candidate_count": int}` from the compatibility selector.
+- `ranking`, `selected_prompt`, and `opener`: reached ranking/opener fields,
+  or `null` when the run stopped before those stages.
+- No photos or temporary screenshot paths are stored on rose records.
+
 A final run record is persisted for every logged live run that reaches a stop
 condition, including stops before any profile is processed:
 
 ```json
 {"record": "run", "profiles_seen": 1, "qualified": 1, "skipped": 0,
- "likes_sent": 1, "stop_reason": "max_likes_reached",
+ "likes_sent": 1, "roses_sent": 0, "rose_status": "not_attempted",
+ "rose_remaining": null, "rose_candidates_scanned": 0,
+ "rose_candidates_eligible": 0, "stop_reason": "max_likes_reached",
  "screenshot_path": "artifacts/stop-max_likes_reached-20261223-152536-712620.png"}
 ```
 

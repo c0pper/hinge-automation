@@ -58,6 +58,27 @@ class Compatibility(BaseModel):
         return data
 
 
+class RoseSelection(BaseModel):
+    selected_id: str
+    order: list[str] = Field(default_factory=list)
+    evidence: list[str] | None = None
+    reason: str | None = None
+    candidate_count: int = 0
+
+    @model_serializer(mode="plain")
+    def _serialize(self) -> dict[str, object]:
+        data: dict[str, object] = {
+            "selected_id": self.selected_id,
+            "order": list(self.order),
+            "candidate_count": self.candidate_count,
+        }
+        if self.evidence is not None:
+            data["evidence"] = self.evidence
+        if self.reason is not None:
+            data["reason"] = self.reason
+        return data
+
+
 class RankingItem(BaseModel):
     id: str
     kind: str
@@ -85,6 +106,21 @@ class ProfilePrompt(BaseModel):
     topic: str
     answer: str | None = None
     options: list[str] = Field(default_factory=list)
+
+
+class RoseRecord(BaseModel):
+    sequence: int = 1
+    profile_name: str
+    card_index: int | None = None
+    status: str
+    extraction: Extraction
+    vitals: list[Vital] = Field(default_factory=list)
+    prompts: list[ProfilePrompt] = Field(default_factory=list)
+    qualification: Qualification | None = None
+    selection: RoseSelection | None = None
+    ranking: Ranking | None = None
+    selected_prompt: SelectedPrompt | None = None
+    opener: str | None = None
 
 
 class ProfileRecord(BaseModel):
@@ -118,6 +154,11 @@ class RunSummary(BaseModel):
     state: Literal["completed", "in_progress"]
     stop_reason: str | None = None
     summary: RunCounts | None = None
+    roses_sent: int = 0
+    rose_status: str = "not_attempted"
+    rose_remaining: int | None = None
+    rose_candidates_scanned: int = 0
+    rose_candidates_eligible: int = 0
     screenshot_path: str | None = None
     log_path: str | None = None
     profile_counts: RunCounts
@@ -125,6 +166,7 @@ class RunSummary(BaseModel):
 
 
 class RunDetail(RunSummary):
+    rose: RoseRecord | None = None
     profiles: list[ProfileRecord] = Field(default_factory=list)
 
 
@@ -145,6 +187,8 @@ class Totals(BaseModel):
     summary_qualified: int
     summary_skipped: int
     summary_likes_sent: int
+    roses_sent: int = 0
+    summary_roses_sent: int = 0
 
 
 class ExtractionStats(BaseModel):
@@ -302,6 +346,7 @@ class Breakdowns(BaseModel):
     qualification_verdicts: dict[str, int] = Field(default_factory=dict)
     compatibility_verdicts: dict[str, int] = Field(default_factory=dict)
     compatibility_sources: dict[str, int] = Field(default_factory=dict)
+    rose_statuses: dict[str, int] = Field(default_factory=dict)
     prompt_kinds: dict[str, int] = Field(default_factory=dict)
 
 

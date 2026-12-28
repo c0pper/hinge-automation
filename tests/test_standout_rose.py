@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from hinge_auto import compatibility, location, runner, states
+from hinge_auto import compatibility, location, ranker as ranker_mod, runner, states
 from tests.fixtures import (
     FakeAuditWriter,
     FakeCompatibilityEvaluator,
@@ -244,16 +244,86 @@ class StandoutRoseRunnerTests(unittest.TestCase):
         driver = StandoutFlowDriver(cards_three(), roses=1)
         selector = FakeStandoutSelector(selected_id="c2")
         ranker = FakeRanker()
+        writer = FakeAuditWriter()
         config = make_config(
             max_likes=1, openers=(opener_example("Ma sei mio padre"),)
         )
         result, _ = self.run_with_clock(
-            driver, config, standout_selector=selector, ranker=ranker
+            driver,
+            config,
+            standout_selector=selector,
+            ranker=ranker,
+            audit_writer=writer,
         )
 
         self.assertEqual(result.stop_reason, runner.STOP_MAX_LIKES_REACHED)
         self.assertEqual(result.roses_sent, 1)
+        self.assertEqual(result.rose_status, "sent")
+        self.assertEqual(result.rose_remaining, 1)
+        self.assertEqual(result.rose_candidates_scanned, 3)
+        self.assertEqual(result.rose_candidates_eligible, 3)
         self.assertEqual(result.likes_sent, 1)
+        self.assertEqual(
+            [record["record"] for record in writer.records],
+            ["rose", "profile", "run"],
+        )
+        rose_record, _, run_record = writer.records
+        self.assertEqual(rose_record["profile_name"], "Ilaria")
+        self.assertEqual(rose_record["card_index"], 1)
+        self.assertEqual(rose_record["status"], "sent")
+        self.assertEqual(
+            rose_record["vitals"],
+            [{"label": "Lives in", "value": "Napoli"}],
+        )
+        self.assertEqual(
+            rose_record["prompts"],
+            [
+                {
+                    "kind": "text",
+                    "topic": "First round is on me if",
+                    "answer": "Fingi di farmi una proposta di matrimonio",
+                }
+            ],
+        )
+        self.assertEqual(
+            rose_record["qualification"]["verdict"], "in_campania"
+        )
+        self.assertEqual(
+            rose_record["selection"],
+            {
+                "selected_id": "c2",
+                "order": ["c2", "c1", "c3"],
+                "evidence": ["Shared interests"],
+                "reason": "Most compatible standout.",
+                "candidate_count": 3,
+            },
+        )
+        self.assertEqual(
+            rose_record["ranking"]["order"][0]["topic"],
+            "First round is on me if",
+        )
+        self.assertEqual(
+            rose_record["selected_prompt"],
+            {
+                "kind": "text",
+                "topic": "First round is on me if",
+                "answer": "Fingi di farmi una proposta di matrimonio",
+                "options": [],
+            },
+        )
+        self.assertEqual(
+            rose_record["opener"],
+            "Opener generato per Ilaria: First round is on me if",
+        )
+        self.assertEqual(
+            run_record["roses_sent"],
+            1,
+        )
+        self.assertEqual(run_record["rose_status"], "sent")
+        self.assertEqual(run_record["rose_remaining"], 1)
+        self.assertEqual(run_record["rose_candidates_scanned"], 3)
+        self.assertEqual(run_record["rose_candidates_eligible"], 3)
+        self.assertEqual(run_record["likes_sent"], 1)
         self.assertEqual(driver.rose_sends, 1)
         self.assertEqual(len(selector.calls), 1)
         self.assertEqual(
@@ -283,16 +353,30 @@ class StandoutRoseRunnerTests(unittest.TestCase):
         driver = StandoutFlowDriver(cards_three(), roses=0)
         selector = FakeStandoutSelector()
         ranker = FakeRanker()
+        writer = FakeAuditWriter()
         config = make_config(
             max_likes=1, openers=(opener_example("Ma sei mio padre"),)
         )
         result, _ = self.run_with_clock(
-            driver, config, standout_selector=selector, ranker=ranker
+            driver,
+            config,
+            standout_selector=selector,
+            ranker=ranker,
+            audit_writer=writer,
         )
 
         self.assertEqual(result.stop_reason, runner.STOP_MAX_LIKES_REACHED)
         self.assertEqual(result.roses_sent, 0)
+        self.assertEqual(result.rose_status, "unavailable")
+        self.assertEqual(result.rose_remaining, 0)
+        self.assertEqual(result.rose_candidates_scanned, 0)
+        self.assertEqual(result.rose_candidates_eligible, 0)
         self.assertEqual(result.likes_sent, 1)
+        self.assertEqual(
+            [record["record"] for record in writer.records], ["profile", "run"]
+        )
+        self.assertEqual(writer.records[-1]["rose_status"], "unavailable")
+        self.assertEqual(writer.records[-1]["roses_sent"], 0)
         self.assertEqual(driver.rose_sends, 0)
         self.assertEqual(selector.calls, [])
         self.assertEqual(
@@ -305,16 +389,26 @@ class StandoutRoseRunnerTests(unittest.TestCase):
         selector = FakeStandoutSelector(
             error=compatibility.CompatibilityUnavailable("model down")
         )
+        writer = FakeAuditWriter()
         config = make_config(
             max_likes=1, openers=(opener_example("Ma sei mio padre"),)
         )
         result, _ = self.run_with_clock(
-            driver, config, standout_selector=selector
+            driver,
+            config,
+            standout_selector=selector,
+            audit_writer=writer,
         )
 
         self.assertEqual(result.stop_reason, runner.STOP_MAX_LIKES_REACHED)
         self.assertEqual(result.roses_sent, 0)
+        self.assertEqual(result.rose_status, "selection_failed")
+        self.assertEqual(result.rose_remaining, 1)
+        self.assertEqual(result.rose_candidates_scanned, 3)
+        self.assertEqual(result.rose_candidates_eligible, 3)
         self.assertEqual(result.likes_sent, 1)
+        self.assertNotIn("rose", [r["record"] for r in writer.records])
+        self.assertEqual(writer.records[-1]["rose_status"], "selection_failed")
         self.assertEqual(driver.rose_sends, 0)
         self.assertEqual(len(selector.calls), 1)
         self.assertEqual(len(selector.calls[0]["profiles"]), 3)
@@ -366,6 +460,118 @@ class StandoutRoseRunnerTests(unittest.TestCase):
         self.assertEqual(
             driver.typed[0],
             "Opener generato per Ilaria: First round is on me if",
+        )
+
+    def test_no_candidates_records_status_and_no_rose_record(self):
+        driver = StandoutFlowDriver(cards_three(), roses=1)
+        selector = FakeStandoutSelector()
+        writer = FakeAuditWriter()
+        not_qualified = location.QualificationResult(
+            qualified=False,
+            source="deterministic",
+            verdict="not_campania",
+            reason="No Campania cues.",
+        )
+        qualified = location.QualificationResult(
+            qualified=True,
+            source="deterministic",
+            verdict="in_campania",
+            reason="Campania cue.",
+        )
+        qualifier = FakeQualifier(
+            results=(not_qualified, not_qualified, not_qualified, qualified)
+        )
+        config = make_config(
+            max_likes=1, openers=(opener_example("Ma sei mio padre"),)
+        )
+        result, _ = self.run_with_clock(
+            driver,
+            config,
+            standout_selector=selector,
+            qualifier=qualifier,
+            audit_writer=writer,
+        )
+        self.assertEqual(result.stop_reason, runner.STOP_MAX_LIKES_REACHED)
+        self.assertEqual(result.roses_sent, 0)
+        self.assertEqual(result.rose_status, "no_candidates")
+        self.assertEqual(result.rose_candidates_scanned, 3)
+        self.assertEqual(result.rose_candidates_eligible, 0)
+        self.assertEqual(selector.calls, [])
+        self.assertNotIn("rose", [r["record"] for r in writer.records])
+        self.assertEqual(writer.records[-1]["rose_status"], "no_candidates")
+        self.assertEqual(result.likes_sent, 1)
+
+    def test_post_selection_failure_writes_failed_rose_record_with_stop_reason(self):
+        driver = StandoutFlowDriver(cards_three(), roses=1)
+        selector = FakeStandoutSelector(selected_id="c2")
+        ranker = FakeRanker(
+            error=ranker_mod.RankerUnavailable("ranking model down")
+        )
+        writer = FakeAuditWriter()
+        config = make_config(
+            max_likes=1, openers=(opener_example("Ma sei mio padre"),)
+        )
+        result, _ = self.run_with_clock(
+            driver,
+            config,
+            standout_selector=selector,
+            ranker=ranker,
+            audit_writer=writer,
+        )
+        self.assertEqual(result.stop_reason, runner.STOP_RANKING_FAILED)
+        self.assertEqual(result.roses_sent, 0)
+        self.assertEqual(result.rose_status, "failed")
+        self.assertEqual(driver.rose_sends, 0)
+        self.assertEqual(
+            [record["record"] for record in writer.records], ["rose", "run"]
+        )
+        rose_record, run_record = writer.records
+        self.assertEqual(rose_record["status"], runner.STOP_RANKING_FAILED)
+        self.assertEqual(rose_record["profile_name"], "Ilaria")
+        self.assertEqual(rose_record["card_index"], 1)
+        self.assertEqual(rose_record["selection"]["selected_id"], "c2")
+        self.assertIsNone(rose_record["ranking"])
+        self.assertIsNone(rose_record["selected_prompt"])
+        self.assertIsNone(rose_record["opener"])
+        self.assertEqual(run_record["roses_sent"], 0)
+        self.assertEqual(run_record["rose_status"], "failed")
+        self.assertEqual(run_record["rose_candidates_scanned"], 3)
+        self.assertEqual(run_record["rose_candidates_eligible"], 3)
+        self.assertEqual(run_record["stop_reason"], runner.STOP_RANKING_FAILED)
+
+    def test_rose_and_run_audit_write_failures_do_not_alter_sent_run(self):
+        class FailingAuditWriter(FakeAuditWriter):
+            def write(self, record):
+                kind = dict(record).get("record")
+                if kind in ("rose", "run"):
+                    raise RuntimeError("audit boom")
+                return super().write(record)
+
+        driver = StandoutFlowDriver(cards_three(), roses=1)
+        selector = FakeStandoutSelector(selected_id="c2")
+        writer = FailingAuditWriter()
+        config = make_config(
+            max_likes=1, openers=(opener_example("Ma sei mio padre"),)
+        )
+        result, _ = self.run_with_clock(
+            driver,
+            config,
+            standout_selector=selector,
+            audit_writer=writer,
+        )
+        self.assertEqual(result.stop_reason, runner.STOP_MAX_LIKES_REACHED)
+        self.assertEqual(result.roses_sent, 1)
+        self.assertEqual(result.likes_sent, 1)
+        self.assertEqual(driver.rose_sends, 1)
+        self.assertEqual(
+            driver.typed,
+            [
+                "Opener generato per Ilaria: First round is on me if",
+                "Opener generato per Sofia: Il mio posto preferito",
+            ],
+        )
+        self.assertEqual(
+            [record["record"] for record in writer.records], ["profile"]
         )
 
 

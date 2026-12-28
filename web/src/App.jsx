@@ -2,6 +2,12 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import LoginScreen from './Login.jsx'
 import ProfileVitals from './Vitals.jsx'
 import ProfileDetails from './ProfileDetails.jsx'
+import {
+  normalizeRoseSummary,
+  roseEmptyMessage,
+  roseKpiHint,
+  roseStatusTone,
+} from './rose.js'
 import ProfilesPage from './Profiles.jsx'
 import {
   apiFetch,
@@ -379,7 +385,47 @@ function ProfileCard({ profile, redact }) {
   )
 }
 
+function RoseCard({ rose, redact }) {
+  const selection = rose.selection
+  const extraction = rose.extraction || { complete: false, scrolls: 0 }
+  return (
+    <article className="m3-card profile-card rose-card">
+      <header className="profile-header">
+        <div className="profile-title-row">
+          <span className="sequence-pill">Rose</span>
+          {rose.card_index != null && (
+            <span className="meta-chip">Card #{rose.card_index + 1}</span>
+          )}
+          <h3 className="font-display profile-name">
+            {rose.profile_name || 'Unnamed standout'}
+          </h3>
+        </div>
+        <StatusPill value={rose.status} />
+      </header>
+      <div className="profile-meta">
+        <span className="meta-chip">
+          Extraction: {extraction.complete ? 'complete' : 'incomplete'} ·{' '}
+          {extraction.scrolls} scrolls
+        </span>
+        {selection && (
+          <span className="meta-chip">
+            Candidates compared: {selection.candidate_count ?? 0}
+          </span>
+        )}
+        {redact && (
+          <span className="m3-status m3-status-muted">
+            <span className="m3-status-dot" aria-hidden="true" />
+            Rose prose hidden (redacted)
+          </span>
+        )}
+      </div>
+      <ProfileDetails profile={rose} redact={redact} />
+    </article>
+  )
+}
+
 function RunDetail({ run, redact, onBack, onCopy, deleteEnabled, onDelete }) {
+  const roseSummary = normalizeRoseSummary(run)
   return (
     <div className="detail-stack">
       <div className="detail-topbar" id={SECTION_IDS.runHeader}>
@@ -455,6 +501,32 @@ function RunDetail({ run, redact, onBack, onCopy, deleteEnabled, onDelete }) {
             <p className="meta-label">Run ID / log</p>
             <p className="font-mono meta-value">{run.log_file || run.run_id}</p>
           </div>
+          <div>
+            <p className="meta-label">Roses sent</p>
+            <p className="meta-value tabular-nums">{roseSummary.rosesSent}</p>
+          </div>
+          <div>
+            <p className="meta-label">Rose status</p>
+            <p
+              className={`meta-value rose-status rose-status-${roseStatusTone(roseSummary.roseStatus)}`}
+            >
+              {formatLabel(roseSummary.roseStatus)}
+            </p>
+          </div>
+          {roseSummary.roseRemaining != null && (
+            <div>
+              <p className="meta-label">Rose remaining</p>
+              <p className="meta-value tabular-nums">
+                {roseSummary.roseRemaining}
+              </p>
+            </div>
+          )}
+          <div>
+            <p className="meta-label">Rose candidates</p>
+            <p className="meta-value tabular-nums">
+              {roseSummary.scanned} scanned · {roseSummary.eligible} eligible
+            </p>
+          </div>
           {run.screenshot_path && (
             <div className="meta-item-wide">
               <p className="meta-label">Stop screenshot</p>
@@ -466,6 +538,19 @@ function RunDetail({ run, redact, onBack, onCopy, deleteEnabled, onDelete }) {
 
       <section className="m3-card section-card">
         <SummaryComparison run={run} />
+      </section>
+
+      <section className="rose-section" id={SECTION_IDS.runRose}>
+        <div className="profiles-head">
+          <SectionHead icon="favorite" title="Standout rose" />
+        </div>
+        {run.rose ? (
+          <RoseCard rose={run.rose} redact={redact} />
+        ) : (
+          <div className="m3-card section-card">
+            <p className="muted">{roseEmptyMessage(run)}</p>
+          </div>
+        )}
       </section>
 
       <section className="profiles-section" id={SECTION_IDS.runProfiles}>
@@ -648,6 +733,7 @@ function RunTable({ runs, onSelect, onCopy, deleteEnabled, onDelete }) {
               <th>Stop reason</th>
               <th className="num-col">Profiles</th>
               <th className="num-col">Likes</th>
+              <th className="num-col">Roses</th>
               <th>Duration</th>
               <th>Status</th>
               <th>Summary</th>
@@ -690,6 +776,9 @@ function RunTable({ runs, onSelect, onCopy, deleteEnabled, onDelete }) {
                 </td>
                 <td className="tabular-nums num-col">
                   {run.profile_counts.likes_sent}
+                </td>
+                <td className="tabular-nums num-col">
+                  {normalizeRoseSummary(run).rosesSent}
                 </td>
                 <td className="tabular-nums">
                   {formatDuration(run.duration_seconds)}
@@ -793,6 +882,12 @@ function Overview({
           }
         />
         <KpiCard
+          label="Roses Sent"
+          icon="favorite"
+          value={totals.roses_sent ?? 0}
+          hint={roseKpiHint(totals)}
+        />
+        <KpiCard
           label="Profiles Processed"
           icon="group"
           value={totals.profiles_seen}
@@ -864,6 +959,12 @@ function Overview({
           icon="fact_check"
           data={breakdowns.profile_statuses}
           emptyText="No profile records yet."
+        />
+        <BreakdownCard
+          title="Rose outcomes"
+          icon="favorite"
+          data={breakdowns.rose_statuses}
+          emptyText="No rose activity yet."
         />
         <BreakdownCard
           title="Qualification verdicts"

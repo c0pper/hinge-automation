@@ -1530,6 +1530,10 @@ class RunResult:
     skipped: int = 0
     likes_sent: int = 0
     roses_sent: int = 0
+    rose_status: str = "not_attempted"
+    rose_remaining: int | None = None
+    rose_candidates_scanned: int = 0
+    rose_candidates_eligible: int = 0
     stop_reason: str = ""
     screenshot_path: str | None = None
     log_path: str | None = None
@@ -1652,6 +1656,15 @@ class Runner:
             return
         self._audit_write(record.to_dict(status))
 
+    def _write_rose(
+        self,
+        record: audit_log.RoseAuditRecord | None,
+        status: str,
+    ) -> None:
+        if record is None:
+            return
+        self._audit_write(record.to_dict(status))
+
     def _save_profile_photo(
         self, extraction: ExtractionResult, sequence: int
     ) -> str | None:
@@ -1672,24 +1685,33 @@ class Runner:
         result: RunResult,
         reason: str,
         profile_record: audit_log.ProfileAuditRecord | None = None,
+        *,
+        rose_record: audit_log.RoseAuditRecord | None = None,
     ) -> RunResult:
         result.stop_reason = reason
         self._log(
             f"Stop condition: {reason} | profiles_seen={result.profiles_seen} "
             f"qualified={result.qualified} skipped={result.skipped} "
-            f"likes_sent={result.likes_sent}"
+            f"likes_sent={result.likes_sent} roses_sent={result.roses_sent} "
+            f"rose_status={result.rose_status}"
         )
         path = self._screenshot_path(reason)
         self.driver.screenshot(path)
         result.screenshot_path = str(path)
         self._log(f"Saved stop screenshot: {path}")
         self._write_profile(profile_record, reason)
+        self._write_rose(rose_record, reason)
         self._audit_write(
             audit_log.build_run_record(
                 profiles_seen=result.profiles_seen,
                 qualified=result.qualified,
                 skipped=result.skipped,
                 likes_sent=result.likes_sent,
+                roses_sent=result.roses_sent,
+                rose_status=result.rose_status,
+                rose_remaining=result.rose_remaining,
+                rose_candidates_scanned=result.rose_candidates_scanned,
+                rose_candidates_eligible=result.rose_candidates_eligible,
                 stop_reason=result.stop_reason,
                 screenshot_path=result.screenshot_path,
             )
@@ -2011,6 +2033,7 @@ class Runner:
             )
             return None, list(nodes)
         self._log("Standouts: opening Standouts to check rose availability…")
+        result.rose_status = "failed"
         self.driver.tap(nav)
         self._settle()
         state, nodes = self._wait_for_screen((states.STANDOUTS,))
@@ -2040,11 +2063,14 @@ class Runner:
                 count = states.rose_count(nodes)
         if count is None or count <= 0:
             shown = "unknown" if count is None else str(count)
+            result.rose_status = "unavailable"
+            result.rose_remaining = count if count is not None else None
             self._log(
                 f"Standouts: no rose available (count={shown}); "
                 "continuing with Discover"
             )
             return self._leave_standouts_to_discover(result, nodes)
+        result.rose_remaining = count
         self._log(
             f"Standouts: {count} rose{'s' if count != 1 else ''} available; "
             "scanning profiles…"
@@ -2102,6 +2128,7 @@ class Runner:
                     f"(state={state})"
                 )
                 return self._stop(result, STOP_UNKNOWN_SCREEN), None
+            result.rose_candidates_scanned += 1
             extraction_started = self._clock()
             extraction = extract_full_profile(
                 self.driver,
@@ -2181,6 +2208,9 @@ class Runner:
                                         qualification=qualification,
                                     )
                                 )
+                                result.rose_candidates_eligible = len(
+                                    candidates
+                                )
             finally:
                 cleanup_photo_captures(extraction.capture_dir)
             back_node = states.find_label(extraction.nodes, states.BACK_PATTERN)
@@ -2236,6 +2266,8 @@ class Runner:
                     break
 
         if not candidates:
+            result.rose_status = "no_candidates"
+            result.rose_candidates_eligible = 0
             self._log(
                 "Standouts: no qualified standout profiles; continuing with Discover"
             )
@@ -2253,6 +2285,7 @@ class Runner:
             )
         except Exception as exc:
             failure = compatibility_mod.failure_kind(exc)
+            result.rose_status = "selection_failed"
             self._log(
                 "Standouts: selection failed "
                 f"({compatibility_mod.format_failure_kinds([failure])}) "
@@ -2265,6 +2298,7 @@ class Runner:
         try:
             chosen_position = candidate_ids.index(selection.selected_id)
         except ValueError:
+            result.rose_status = "selection_failed"
             self._log(
                 "Standouts: selection returned unknown candidate "
                 f"{selection.selected_id!r}; skipping rose"
@@ -2348,13 +2382,26 @@ class Runner:
             sleep=self._sleep,
         )
         try:
-            if extraction.screen_state == states.LIMIT_PROMPT:
-                return self._stop(result, STOP_LIMIT_REACHED), None
-            if extraction.screen_state != states.STANDOUT_PROFILE:
-                return self._stop(result, STOP_UNKNOWN_SCREEN), None
-            if not extraction.top_reached:
-                return self._stop(result, STOP_PROFILE_TOP_FAILED), None
             profile = extraction.profile
+            rose_record = audit_log.build_rose_record(
+                sequence=1,
+                profile=profile,
+                card_index=selected.index,
+                complete=extraction.complete,
+                scrolls=extraction.scrolls,
+            )
+            rose_record.set_qualification(selected.qualification)
+            rose_record.set_selection(selection, len(candidates))
+
+            def stop_rose(reason: str) -> tuple[RunResult, None]:
+                return self._stop(result, reason, rose_record=rose_record), None
+
+            if extraction.screen_state == states.LIMIT_PROMPT:
+                return stop_rose(STOP_LIMIT_REACHED)
+            if extraction.screen_state != states.STANDOUT_PROFILE:
+                return stop_rose(STOP_UNKNOWN_SCREEN)
+            if not extraction.top_reached:
+                return stop_rose(STOP_PROFILE_TOP_FAILED)
             if (
                 selected.profile.name
                 and profile.name
@@ -2366,7 +2413,7 @@ class Runner:
                     "Standouts: reopened profile name mismatch "
                     f"(expected {selected.profile.name!r}, got {profile.name!r})"
                 )
-                return self._stop(result, STOP_STANDOUT_TARGET_NOT_FOUND), None
+                return stop_rose(STOP_STANDOUT_TARGET_NOT_FOUND)
             profile_label = profile.name or selected.card_name or "(unnamed)"
             ranking_started = self._clock()
             self._log(
@@ -2385,15 +2432,20 @@ class Runner:
                     f"Standout {profile_label}: ranking failed "
                     f"({self._elapsed(ranking_started):.2f}s)"
                 )
-                return self._stop(result, STOP_RANKING_FAILED), None
+                return stop_rose(STOP_RANKING_FAILED)
             if ranked is None:
-                return self._stop(result, STOP_RANKING_FAILED), None
+                return stop_rose(STOP_RANKING_FAILED)
             chosen_prompt = ranked.prompt
             photo_description = (
                 ranked.result.photo_description
                 if chosen_prompt.kind == "photo"
                 else ""
             )
+            ranking_candidates = ranker_mod.build_candidates(
+                profile, extraction.photo_screenshots
+            )
+            rose_record.set_ranking(ranked.result, ranking_candidates)
+            rose_record.set_selected_prompt(chosen_prompt, photo_description)
             self._log(
                 f"Standout {profile_label}: selected "
                 f"{_format_selected_prompt(chosen_prompt, photo_description)} "
@@ -2424,7 +2476,8 @@ class Runner:
                     f"Standout {profile_label}: opener generation failed "
                     f"({self._elapsed(opener_started):.2f}s)"
                 )
-                return self._stop(result, STOP_OPENER_GENERATION_FAILED), None
+                return stop_rose(STOP_OPENER_GENERATION_FAILED)
+            rose_record.opener = opener_text
             self._log(
                 f"Standout {profile_label}: opener "
                 f"({self._elapsed(opener_started):.2f}s): {opener_text}"
@@ -2443,14 +2496,14 @@ class Runner:
                     f"(state={target_state})"
                 )
                 if target_state == states.LIMIT_PROMPT:
-                    return self._stop(result, STOP_LIMIT_REACHED), None
-                return self._stop(result, STOP_LIKE_TARGET_NOT_FOUND), None
+                    return stop_rose(STOP_LIMIT_REACHED)
+                return stop_rose(STOP_LIKE_TARGET_NOT_FOUND)
             self.driver.tap(like_node)
             self._settle()
             composer_started = self._clock()
             composer_state, composer_nodes = self._wait_for_composer(rose=True)
             if composer_state == states.LIMIT_PROMPT:
-                return self._stop(result, STOP_LIMIT_REACHED), None
+                return stop_rose(STOP_LIMIT_REACHED)
             if composer_state != states.STANDOUT_COMPOSER:
                 self._log(
                     f"Standout {profile_label}: composer did not open "
@@ -2461,7 +2514,7 @@ class Runner:
                     if composer_state == states.UNKNOWN_SCREEN
                     else STOP_LIKE_FLOW_FAILED
                 )
-                return self._stop(result, reason), None
+                return stop_rose(reason)
             self._log(
                 f"Standout {profile_label}: rose composer opened "
                 f"({self._elapsed(composer_started):.2f}s)"
@@ -2473,7 +2526,7 @@ class Runner:
                 self._log(
                     f"Standout {profile_label}: composer input not found"
                 )
-                return self._stop(result, STOP_LIKE_FLOW_FAILED), None
+                return stop_rose(STOP_LIKE_FLOW_FAILED)
             self.driver.tap(input_node)
             self._settle()
             self._log(
@@ -2487,15 +2540,15 @@ class Runner:
                 after_type_nodes, self.config.limit_markers
             )
             if after_type_state == states.LIMIT_PROMPT:
-                return self._stop(result, STOP_LIMIT_REACHED), None
+                return stop_rose(STOP_LIMIT_REACHED)
             if after_type_state == states.UNKNOWN_SCREEN:
-                return self._stop(result, STOP_UNKNOWN_SCREEN), None
+                return stop_rose(STOP_UNKNOWN_SCREEN)
             if after_type_state != states.STANDOUT_COMPOSER:
                 self._log(
                     f"Standout {profile_label}: rose composer changed after "
                     f"typing (state={after_type_state})"
                 )
-                return self._stop(result, STOP_LIKE_FLOW_FAILED), None
+                return stop_rose(STOP_LIKE_FLOW_FAILED)
             send_node = states.find_label(
                 after_type_nodes, states.ROSE_SEND_PATTERNS
             )
@@ -2506,9 +2559,9 @@ class Runner:
                     rose=True
                 )
                 if composer_state == states.LIMIT_PROMPT:
-                    return self._stop(result, STOP_LIMIT_REACHED), None
+                    return stop_rose(STOP_LIMIT_REACHED)
                 if composer_state != states.STANDOUT_COMPOSER:
-                    return self._stop(result, STOP_LIKE_FLOW_FAILED), None
+                    return stop_rose(STOP_LIKE_FLOW_FAILED)
                 send_node = states.find_label(
                     after_type_nodes, states.ROSE_SEND_PATTERNS
                 )
@@ -2516,7 +2569,7 @@ class Runner:
                 self._log(
                     f"Standout {profile_label}: rose send control not found"
                 )
-                return self._stop(result, STOP_LIKE_FLOW_FAILED), None
+                return stop_rose(STOP_LIKE_FLOW_FAILED)
             send_started = self._clock()
             self._log(f"Standout {profile_label}: submitting rose…")
             before_key = profile.identity()
@@ -2526,21 +2579,23 @@ class Runner:
                 before_key
             )
             if outcome == "limit":
-                return self._stop(result, STOP_LIMIT_REACHED), None
+                return stop_rose(STOP_LIMIT_REACHED)
             if outcome == "confirmation":
                 self._log(
                     f"Standout {profile_label}: unexpected confirmation sheet "
                     "after rose send"
                 )
-                return self._stop(result, STOP_LIKE_FLOW_FAILED), None
+                return stop_rose(STOP_LIKE_FLOW_FAILED)
             if outcome != "sent":
                 self._log(
                     f"Standout {profile_label}: rose send not confirmed "
                     f"(outcome={outcome}) "
                     f"({self._elapsed(send_started):.2f}s)"
                 )
-                return self._stop(result, STOP_UNCONFIRMED_SEND), None
+                return stop_rose(STOP_UNCONFIRMED_SEND)
             result.roses_sent += 1
+            result.rose_status = "sent"
+            self._write_rose(rose_record, "sent")
             self._log(
                 f"Standout {profile_label}: rose sent and composer closed "
                 f"(send {self._elapsed(send_started):.2f}s, total flow "
@@ -2563,7 +2618,6 @@ class Runner:
             return self._leave_standouts_to_discover(result, post_nodes)
         finally:
             cleanup_photo_captures(extraction.capture_dir)
-
     def _restore_ime(self) -> None:
         restore = getattr(self.driver, "restore_ime", None)
         if not callable(restore):

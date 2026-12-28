@@ -36,6 +36,36 @@ class AuditLogWriterTests(unittest.TestCase):
         }
 
     @staticmethod
+    def rose_payload(status: str = "sent") -> dict:
+        return {
+            "record": "rose",
+            "sequence": 1,
+            "profile_name": "Ilaria",
+            "card_index": 2,
+            "status": status,
+            "extraction": {"complete": True, "scrolls": 3},
+            "vitals": [{"label": "Lives in", "value": "Napoli"}],
+            "prompts": [
+                {
+                    "kind": "text",
+                    "topic": "First round is on me if",
+                    "answer": "Fingi di farmi una proposta.",
+                }
+            ],
+            "qualification": None,
+            "selection": {
+                "selected_id": "c2",
+                "order": ["c2", "c1"],
+                "evidence": ["Shared humor"],
+                "reason": "Most compatible.",
+                "candidate_count": 2,
+            },
+            "ranking": None,
+            "selected_prompt": None,
+            "opener": "Ciao!",
+        }
+
+    @staticmethod
     def run_payload() -> dict:
         return {
             "record": "run",
@@ -61,6 +91,7 @@ class AuditLogWriterTests(unittest.TestCase):
         self.assertFalse(writer.written)
 
         self.assertTrue(writer.write(self.profile_payload()))
+        self.assertTrue(writer.write(self.rose_payload()))
         self.assertTrue(writer.write(self.run_payload()))
         writer.close()
 
@@ -79,6 +110,17 @@ class AuditLogWriterTests(unittest.TestCase):
         self.assertEqual(run["summary"]["likes_sent"], 1)
         self.assertEqual(run["profiles"][0]["profile_name"], "Sofia")
         self.assertEqual(run["profiles"][0]["opener"], "perché")
+        from hinge_auto import db as db_mod, storage
+
+        conn = db_mod.open_database(
+            self.artifacts_dir / "hinge.db", create=False, readonly=True
+        )
+        assert conn is not None
+        roses = storage.fetch_roses_by_run(conn)["run-20261223-120000-123456"]
+        conn.close()
+        self.assertEqual(roses[0]["profile_name"], "Ilaria")
+        self.assertEqual(roses[0]["selection"]["reason"], "Most compatible.")
+        self.assertEqual(roses[0]["status"], "sent")
 
     def test_written_is_exposed_only_after_first_successful_write(self):
         writer = audit_log.AuditLogWriter(
@@ -459,6 +501,148 @@ class ProfileAuditRecordTests(unittest.TestCase):
             {key: value for key, value in with_photo.items() if key != "photo"},
             without,
         )
+
+
+class RoseAuditRecordTests(unittest.TestCase):
+    def test_sent_rose_record_includes_selection_and_reached_fields(self):
+        from hinge_auto import compatibility
+
+        prompt = profile_mod.Prompt(
+            kind="text",
+            topic="First round is on me if",
+            answer="Fingi di farmi una proposta.",
+        )
+        profile = profile_mod.Profile(
+            name="Ilaria",
+            prompts=(prompt,),
+            vitals=(
+                profile_mod.Vital("Age", "30"),
+                profile_mod.Vital("Lives in", "Napoli"),
+            ),
+        )
+        record = audit_log.build_rose_record(
+            sequence=1,
+            profile=profile,
+            card_index=2,
+            complete=True,
+            scrolls=4,
+        )
+        record.set_qualification(_qualification())
+        record.set_selection(
+            compatibility.StandoutSelectionResult(
+                selected_id="c2",
+                order=("c2", "c1"),
+                evidence=("Shared humor", "Local"),
+                reason="Most compatible.",
+            ),
+            candidate_count=3,
+        )
+        result = ranker_mod.RankingResult(
+            selected_id="p1",
+            order=("p1",),
+            reason="Best conversation starter.",
+        )
+        record.set_ranking(result, ranker_mod.build_candidates(profile))
+        record.set_selected_prompt(prompt)
+        record.opener = "Sei pronta per il bucaneve?"
+        self.assertEqual(
+            record.to_dict("sent"),
+            {
+                "record": "rose",
+                "sequence": 1,
+                "profile_name": "Ilaria",
+                "card_index": 2,
+                "status": "sent",
+                "extraction": {"complete": True, "scrolls": 4},
+                "vitals": [
+                    {"label": "Age", "value": "30"},
+                    {"label": "Lives in", "value": "Napoli"},
+                ],
+                "prompts": [
+                    {
+                        "kind": "text",
+                        "topic": "First round is on me if",
+                        "answer": "Fingi di farmi una proposta.",
+                    }
+                ],
+                "qualification": {
+                    "source": "deterministic",
+                    "verdict": "in_campania",
+                    "cues": ["Lives in: Napoli"],
+                    "evidence": ["Lives in: Napoli"],
+                    "reason": "Test qualifier reason.",
+                },
+                "selection": {
+                    "selected_id": "c2",
+                    "order": ["c2", "c1"],
+                    "evidence": ["Shared humor", "Local"],
+                    "reason": "Most compatible.",
+                    "candidate_count": 3,
+                },
+                "ranking": {
+                    "order": [
+                        {
+                            "id": "p1",
+                            "kind": "text",
+                            "topic": "First round is on me if",
+                            "answer": "Fingi di farmi una proposta.",
+                        }
+                    ],
+                    "reason": "Best conversation starter.",
+                },
+                "selected_prompt": {
+                    "kind": "text",
+                    "topic": "First round is on me if",
+                    "answer": "Fingi di farmi una proposta.",
+                    "options": [],
+                },
+                "opener": "Sei pronta per il bucaneve?",
+            },
+        )
+
+    def test_failed_rose_record_preserves_only_reached_fields(self):
+        prompt = profile_mod.Prompt(
+            kind="text", topic="First round", answer="Answer."
+        )
+        profile = profile_mod.Profile(
+            name="Ilaria", prompts=(prompt,), vitals=()
+        )
+        record = audit_log.build_rose_record(
+            profile=profile, card_index=0, complete=False, scrolls=2
+        )
+        record.set_qualification(_qualification())
+        data = record.to_dict("ranking_failed")
+        self.assertEqual(data["status"], "ranking_failed")
+        self.assertIsNone(data["selection"])
+        self.assertIsNone(data["ranking"])
+        self.assertIsNone(data["selected_prompt"])
+        self.assertIsNone(data["opener"])
+
+    def test_malformed_rose_normalization_is_lenient(self):
+        from hinge_auto import stats
+
+        normalized = stats._normalize_rose_record(
+            {
+                "record": "rose",
+                "profile_name": 123,
+                "card_index": True,
+                "selection": {"order": "bad", "evidence": [1, "ok"]},
+                "extraction": "bad",
+                "prompts": "bad",
+                "vitals": [{"label": "Age", "value": 30}, "bad"],
+                "ranking": "bad",
+            }
+        )
+        self.assertEqual(normalized["sequence"], 1)
+        self.assertEqual(normalized["profile_name"], "")
+        self.assertIsNone(normalized["card_index"])
+        self.assertEqual(normalized["selection"]["order"], [])
+        self.assertEqual(normalized["selection"]["evidence"], ["ok"])
+        self.assertEqual(normalized["extraction"], {"complete": False, "scrolls": 0})
+        self.assertEqual(normalized["prompts"], [])
+        self.assertEqual(normalized["vitals"], [{"label": "Age", "value": ""}])
+        self.assertIsNone(normalized["ranking"])
+        self.assertEqual(normalized["status"], "unknown")
 
 
 if __name__ == "__main__":

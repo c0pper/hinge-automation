@@ -79,6 +79,19 @@ def _as_str_list(value: Any) -> list[str]:
     return [item for item in value if isinstance(item, str)]
 
 
+def _optional_int(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _normalize_qualification(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -258,6 +271,50 @@ def _normalize_profile(record: Mapping[str, Any]) -> dict[str, Any]:
     return profile
 
 
+def _normalize_selection(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    raw_count = raw.get("candidate_count")
+    candidate_count = (
+        _as_int(raw_count)
+        if isinstance(raw_count, (int, str)) and not isinstance(raw_count, bool)
+        else 0
+    )
+    return {
+        "selected_id": _as_str(raw.get("selected_id")),
+        "order": _as_str_list(raw.get("order")),
+        "evidence": _as_str_list(raw.get("evidence")),
+        "reason": _as_str(raw.get("reason")),
+        "candidate_count": candidate_count,
+    }
+
+
+def _normalize_rose_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    base = _normalize_profile(
+        {**record, "sequence": record.get("sequence", 1)}
+    )
+    raw_card_index = record.get("card_index")
+    card_index = (
+        _as_int(raw_card_index)
+        if isinstance(raw_card_index, int) and not isinstance(raw_card_index, bool)
+        else None
+    )
+    return {
+        "sequence": base["sequence"] or 1,
+        "profile_name": base["profile_name"],
+        "card_index": card_index,
+        "status": base["status"] or "unknown",
+        "extraction": base["extraction"],
+        "vitals": base["vitals"],
+        "prompts": base["prompts"],
+        "qualification": base["qualification"],
+        "selection": _normalize_selection(record.get("selection")),
+        "ranking": base["ranking"],
+        "selected_prompt": base["selected_prompt"],
+        "opener": base["opener"],
+    }
+
+
 def resolve_profile_photo(
     artifacts_dir: str | Path, photo: Any
 ) -> Path | None:
@@ -387,11 +444,21 @@ def _resolve_profile_photo_dir(
 
 
 def _normalize_run_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    rose_status = record.get("rose_status")
     return {
         "profiles_seen": _as_int(record.get("profiles_seen")),
         "qualified": _as_int(record.get("qualified")),
         "skipped": _as_int(record.get("skipped")),
         "likes_sent": _as_int(record.get("likes_sent")),
+        "roses_sent": _optional_int(record.get("roses_sent")),
+        "rose_status": rose_status if isinstance(rose_status, str) else None,
+        "rose_remaining": _optional_int(record.get("rose_remaining")),
+        "rose_candidates_scanned": _optional_int(
+            record.get("rose_candidates_scanned")
+        ),
+        "rose_candidates_eligible": _optional_int(
+            record.get("rose_candidates_eligible")
+        ),
         "stop_reason": (
             record.get("stop_reason")
             if isinstance(record.get("stop_reason"), str)
@@ -498,6 +565,12 @@ def _build_run(
         "state": state,
         "stop_reason": stop_reason,
         "summary": summary,
+        "roses_sent": 0,
+        "rose_status": "not_attempted",
+        "rose_remaining": None,
+        "rose_candidates_scanned": 0,
+        "rose_candidates_eligible": 0,
+        "rose": None,
         "screenshot_path": screenshot_path,
         "log_path": run_record.get("log_path") if run_record else None,
         "profile_counts": counts,
@@ -507,8 +580,12 @@ def _build_run(
 
 
 def summarize_run(run: Mapping[str, Any]) -> dict[str, Any]:
-    """Return run metadata without per-profile records."""
-    return {key: value for key, value in run.items() if key != "profiles"}
+    """Return run metadata without per-profile or rose detail records."""
+    return {
+        key: value
+        for key, value in run.items()
+        if key not in ("profiles", "rose", "_summary_roses_sent")
+    }
 
 
 def redact_profile(profile: Mapping[str, Any]) -> dict[str, Any]:
@@ -528,12 +605,29 @@ def redact_profile(profile: Mapping[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+def redact_rose(rose: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of a rose record with identifying prose removed."""
+    cleaned = dict(rose)
+    cleaned["profile_name"] = "Rose profile"
+    cleaned["opener"] = None
+    selection = cleaned.get("selection")
+    if isinstance(selection, dict):
+        redacted_selection = dict(selection)
+        redacted_selection.pop("evidence", None)
+        redacted_selection.pop("reason", None)
+        cleaned["selection"] = redacted_selection
+    return cleaned
+
+
 def redact_run(run: Mapping[str, Any]) -> dict[str, Any]:
     """Return a copy of a run with profile names masked and openers removed."""
     redacted = dict(run)
     redacted["profiles"] = [
         redact_profile(profile) for profile in run.get("profiles", [])
     ]
+    rose = run.get("rose")
+    if isinstance(rose, dict):
+        redacted["rose"] = redact_rose(rose)
     return redacted
 
 
@@ -565,6 +659,7 @@ class StatsScanner:
                 revision = db_mod.current_revision(conn)
                 run_rows = storage.fetch_run_rows(conn)
                 profiles_by_run = storage.fetch_profiles_by_run(conn)
+                roses_by_run = storage.fetch_roses_by_run(conn)
         finally:
             conn.close()
         runs: list[dict[str, Any]] = []
@@ -610,6 +705,30 @@ class StatsScanner:
                 if isinstance(log_path, str) and log_path
                 else None
             )
+            rose_records = roses_by_run.get(run_id, [])
+            rose = (
+                _normalize_rose_record(rose_records[0])
+                if rose_records
+                else None
+            )
+            stored_roses_sent = _optional_int(row["roses_sent"])
+            stored_rose_status = row["rose_status"]
+            if stored_roses_sent is not None:
+                roses_sent = stored_roses_sent
+            else:
+                roses_sent = sum(
+                    1
+                    for record in rose_records
+                    if record.get("status") == "sent"
+                )
+            if isinstance(stored_rose_status, str) and stored_rose_status:
+                rose_status = stored_rose_status
+            elif rose is not None:
+                rose_status = (
+                    "sent" if rose.get("status") == "sent" else "failed"
+                )
+            else:
+                rose_status = "not_attempted"
             runs.append(
                 {
                     "run_id": run_id,
@@ -620,6 +739,19 @@ class StatsScanner:
                     "state": state,
                     "stop_reason": stop_reason,
                     "summary": summary,
+                    "_summary_roses_sent": stored_roses_sent or 0,
+                    "roses_sent": roses_sent,
+                    "rose_status": rose_status,
+                    "rose_remaining": _optional_int(row["rose_remaining"]),
+                    "rose_candidates_scanned": _optional_int(
+                        row["rose_candidates_scanned"]
+                    )
+                    or 0,
+                    "rose_candidates_eligible": _optional_int(
+                        row["rose_candidates_eligible"]
+                    )
+                    or 0,
+                    "rose": rose,
                     "screenshot_path": screenshot_path,
                     "log_path": log_path,
                     "profile_counts": counts,
@@ -741,9 +873,19 @@ class StatsScanner:
         stop_reasons: Counter[str] = Counter()
         compatibility_verdicts: Counter[str] = Counter()
         compatibility_sources: Counter[str] = Counter()
+        rose_statuses: Counter[str] = Counter()
+        roses_sent_total = 0
+        summary_roses_sent = 0
         for run in runs:
             if run.get("stop_reason"):
                 stop_reasons[run["stop_reason"]] += 1
+            rose_statuses[run.get("rose_status") or "not_attempted"] += 1
+            rose = run.get("rose")
+            if isinstance(rose, dict) and rose.get("status") == "sent":
+                roses_sent_total += 1
+            summary_roses_sent += _as_int(
+                run.get("_summary_roses_sent", 0)
+            )
         for profile in all_profiles:
             statuses[profile.get("status") or "unknown"] += 1
             qualification = profile.get("qualification")
@@ -809,6 +951,8 @@ class StatsScanner:
                 "summary_qualified": summary_totals["qualified"],
                 "summary_skipped": summary_totals["skipped"],
                 "summary_likes_sent": summary_totals["likes_sent"],
+                "roses_sent": roses_sent_total,
+                "summary_roses_sent": summary_roses_sent,
             },
             "extraction": extraction,
             "vitals": vitals,
@@ -823,6 +967,7 @@ class StatsScanner:
                 "compatibility_sources": dict(
                     sorted(compatibility_sources.items())
                 ),
+                "rose_statuses": dict(sorted(rose_statuses.items())),
                 "prompt_kinds": dict(sorted(prompt_kinds.items())),
             },
             "runs": [summarize_run(run) for run in runs],

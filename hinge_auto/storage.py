@@ -55,6 +55,23 @@ def _as_str(value: Any, default: str = "") -> str:
     return value if isinstance(value, str) else default
 
 
+def _optional_int(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _optional_str(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
 def _profile_columns(
     run_id: str, profile: Mapping[str, Any]
 ) -> tuple[Any, ...]:
@@ -88,6 +105,85 @@ def _profile_columns(
         if isinstance(profile.get("photo"), str) and profile.get("photo")
         else None,
     )
+
+
+def _rose_columns(
+    run_id: str, rose: Mapping[str, Any]
+) -> tuple[Any, ...]:
+    extraction = rose.get("extraction")
+    extraction = extraction if isinstance(extraction, dict) else {}
+    return (
+        run_id,
+        _as_int(rose.get("sequence"), 1) or 1,
+        _as_str(rose.get("profile_name")),
+        _optional_int(rose.get("card_index")),
+        _as_str(rose.get("status")) or "unknown",
+        1 if extraction.get("complete") else 0,
+        _as_int(extraction.get("scrolls")),
+        db_mod.json_dumps(rose.get("qualification"))
+        if rose.get("qualification") is not None
+        else None,
+        db_mod.json_dumps(rose.get("selection"))
+        if rose.get("selection") is not None
+        else None,
+        db_mod.json_dumps(rose.get("ranking"))
+        if rose.get("ranking") is not None
+        else None,
+        db_mod.json_dumps(rose.get("selected_prompt"))
+        if rose.get("selected_prompt") is not None
+        else None,
+        db_mod.json_dumps(rose.get("prompts") or []),
+        db_mod.json_dumps(rose.get("vitals") or []),
+        rose.get("opener")
+        if isinstance(rose.get("opener"), str)
+        else None,
+    )
+
+
+def insert_rose(
+    conn: sqlite3.Connection,
+    run_id: str,
+    rose: Mapping[str, Any],
+    *,
+    ignore: bool = True,
+) -> bool:
+    """Insert one normalized Standout rose audit record; caller owns transaction."""
+    before = conn.total_changes
+    ensure_run_row(conn, run_id)
+    verb = "INSERT OR IGNORE" if ignore else "INSERT"
+    conn.execute(
+        f"""
+        {verb} INTO roses(
+          run_id, sequence, profile_name, card_index, status,
+          extraction_complete, extraction_scrolls, qualification_json,
+          selection_json, ranking_json, selected_prompt_json, prompts_json,
+          vitals_json, opener
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        _rose_columns(run_id, rose),
+    )
+    return conn.total_changes > before
+
+
+def rose_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    rose: dict[str, Any] = {
+        "sequence": _as_int(row["sequence"], 1),
+        "profile_name": _as_str(row["profile_name"]),
+        "card_index": _optional_int(row["card_index"]),
+        "status": _as_str(row["status"]) or "unknown",
+        "extraction": {
+            "complete": bool(row["extraction_complete"]),
+            "scrolls": _as_int(row["extraction_scrolls"]),
+        },
+        "vitals": db_mod.json_loads(row["vitals_json"], []) or [],
+        "prompts": db_mod.json_loads(row["prompts_json"], []) or [],
+        "qualification": db_mod.json_loads(row["qualification_json"]),
+        "selection": db_mod.json_loads(row["selection_json"]),
+        "ranking": db_mod.json_loads(row["ranking_json"]),
+        "selected_prompt": db_mod.json_loads(row["selected_prompt_json"]),
+        "opener": row["opener"] if isinstance(row["opener"], str) else None,
+    }
+    return rose
 
 
 def ensure_run_row(
@@ -164,6 +260,11 @@ def insert_run_record(
         _as_int(run_record.get("qualified")),
         _as_int(run_record.get("skipped")),
         _as_int(run_record.get("likes_sent")),
+        _optional_int(run_record.get("roses_sent")),
+        _optional_str(run_record.get("rose_status")),
+        _optional_int(run_record.get("rose_remaining")),
+        _optional_int(run_record.get("rose_candidates_scanned")),
+        _optional_int(run_record.get("rose_candidates_eligible")),
         screenshot_path,
         log_path,
     )
@@ -174,8 +275,13 @@ def insert_run_record(
             INSERT OR IGNORE INTO runs(
               run_id, start_time, stop_time, state, stop_reason,
               profiles_seen, qualified, skipped, likes_sent,
+              roses_sent, rose_status, rose_remaining,
+              rose_candidates_scanned, rose_candidates_eligible,
               screenshot_path, log_path
-            ) VALUES (?, ?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (
+              ?, ?, ?, 'completed', ?, ?, ?, ?, ?,
+              ?, ?, ?, ?, ?, ?, ?
+            )
             """,
             values,
         )
@@ -185,8 +291,13 @@ def insert_run_record(
             INSERT INTO runs(
               run_id, start_time, stop_time, state, stop_reason,
               profiles_seen, qualified, skipped, likes_sent,
+              roses_sent, rose_status, rose_remaining,
+              rose_candidates_scanned, rose_candidates_eligible,
               screenshot_path, log_path
-            ) VALUES (?, ?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (
+              ?, ?, ?, 'completed', ?, ?, ?, ?, ?,
+              ?, ?, ?, ?, ?, ?, ?
+            )
             ON CONFLICT(run_id) DO UPDATE SET
               start_time = COALESCE(runs.start_time, excluded.start_time),
               stop_time = excluded.stop_time,
@@ -196,6 +307,19 @@ def insert_run_record(
               qualified = excluded.qualified,
               skipped = excluded.skipped,
               likes_sent = excluded.likes_sent,
+              roses_sent = COALESCE(excluded.roses_sent, runs.roses_sent),
+              rose_status = COALESCE(excluded.rose_status, runs.rose_status),
+              rose_remaining = COALESCE(
+                excluded.rose_remaining, runs.rose_remaining
+              ),
+              rose_candidates_scanned = COALESCE(
+                excluded.rose_candidates_scanned,
+                runs.rose_candidates_scanned
+              ),
+              rose_candidates_eligible = COALESCE(
+                excluded.rose_candidates_eligible,
+                runs.rose_candidates_eligible
+              ),
               screenshot_path = excluded.screenshot_path,
               log_path = COALESCE(excluded.log_path, runs.log_path)
             """,
@@ -232,6 +356,8 @@ def fetch_run_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
         conn.execute(
             "SELECT run_id, start_time, stop_time, state, stop_reason, "
             "profiles_seen, qualified, skipped, likes_sent, "
+            "roses_sent, rose_status, rose_remaining, "
+            "rose_candidates_scanned, rose_candidates_eligible, "
             "screenshot_path, log_path FROM runs"
         ).fetchall()
     )
@@ -250,6 +376,21 @@ def fetch_profiles_by_run(
     ).fetchall()
     for row in rows:
         grouped.setdefault(row["run_id"], []).append(profile_from_row(row))
+    return grouped
+
+
+def fetch_roses_by_run(
+    conn: sqlite3.Connection,
+) -> dict[str, list[dict[str, Any]]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    rows = conn.execute(
+        "SELECT run_id, sequence, profile_name, card_index, status, "
+        "extraction_complete, extraction_scrolls, qualification_json, "
+        "selection_json, ranking_json, selected_prompt_json, prompts_json, "
+        "vitals_json, opener FROM roses ORDER BY run_id, sequence"
+    ).fetchall()
+    for row in rows:
+        grouped.setdefault(row["run_id"], []).append(rose_from_row(row))
     return grouped
 
 

@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests import db_fixtures
+
 try:
     from fastapi.testclient import TestClient
 
@@ -97,6 +99,57 @@ def _run(stamp: str = "20261223-120000-000000") -> dict:
         "stop_reason": "max_likes_reached",
         "screenshot_path": f"artifacts/stop-max_likes_reached-{stamp}.png",
         "log_path": f"artifacts/run-{stamp}.jsonl",
+    }
+
+
+def _rose(name: str = "Ilaria", opener: str = "Ciao rose!") -> dict:
+    return {
+        "record": "rose",
+        "sequence": 1,
+        "profile_name": name,
+        "card_index": 1,
+        "status": "sent",
+        "extraction": {"complete": True, "scrolls": 3},
+        "vitals": [{"label": "Lives in", "value": "Napoli"}],
+        "prompts": [
+            {
+                "kind": "text",
+                "topic": "First round is on me if",
+                "answer": "Fingi di farmi una proposta.",
+            }
+        ],
+        "qualification": {
+            "source": "deterministic",
+            "verdict": "in_campania",
+            "cues": ["Lives in: Napoli"],
+            "evidence": [],
+            "reason": "fixture",
+        },
+        "selection": {
+            "selected_id": "c2",
+            "order": ["c2", "c1"],
+            "evidence": ["Shared humor"],
+            "reason": "Most compatible.",
+            "candidate_count": 2,
+        },
+        "ranking": {
+            "order": [
+                {
+                    "id": "p1",
+                    "kind": "text",
+                    "topic": "First round is on me if",
+                    "answer": "Fingi di farmi una proposta.",
+                }
+            ],
+            "reason": "fixture",
+        },
+        "selected_prompt": {
+            "kind": "text",
+            "topic": "First round is on me if",
+            "answer": "Fingi di farmi una proposta.",
+            "options": [],
+        },
+        "opener": opener,
     }
 
 
@@ -759,6 +812,203 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(data["totals"]["profiles_seen"], 2)
         self.assertEqual(data["runs"][0]["state"], "completed")
 
+
+    def test_rose_stats_run_detail_redaction_and_delete(self):
+        stamp = "20261228-120000-000000"
+        run_id = f"run-{stamp}"
+        run = {
+            **_run(stamp),
+            "roses_sent": 1,
+            "rose_status": "sent",
+            "rose_remaining": 1,
+            "rose_candidates_scanned": 2,
+            "rose_candidates_eligible": 2,
+        }
+        db_fixtures.seed_records(
+            self.artifacts, stamp, [_profile(), _rose(), run]
+        )
+
+        stats_data = self.client.get("/api/stats").json()
+        self.assertEqual(stats_data["totals"]["roses_sent"], 1)
+        self.assertEqual(stats_data["totals"]["summary_roses_sent"], 1)
+        self.assertEqual(
+            stats_data["breakdowns"]["rose_statuses"], {"sent": 1}
+        )
+
+        runs_data = self.client.get("/api/runs").json()
+        summary = runs_data["runs"][0]
+        self.assertEqual(summary["roses_sent"], 1)
+        self.assertEqual(summary["rose_status"], "sent")
+        self.assertEqual(summary["rose_remaining"], 1)
+        self.assertEqual(summary["rose_candidates_scanned"], 2)
+        self.assertEqual(summary["rose_candidates_eligible"], 2)
+        self.assertNotIn("rose", summary)
+        self.assertNotIn("Ilaria", json.dumps(runs_data))
+        self.assertNotIn("Ciao rose!", json.dumps(runs_data))
+
+        detail = self.client.get(f"/api/runs/{run_id}").json()
+        rose = detail["rose"]
+        self.assertEqual(rose["profile_name"], "Ilaria")
+        self.assertEqual(rose["card_index"], 1)
+        self.assertEqual(rose["status"], "sent")
+        self.assertEqual(rose["selection"]["selected_id"], "c2")
+        self.assertEqual(rose["selection"]["evidence"], ["Shared humor"])
+        self.assertEqual(rose["selection"]["reason"], "Most compatible.")
+        self.assertEqual(rose["opener"], "Ciao rose!")
+        self.assertEqual(detail["rose_status"], "sent")
+
+        redacted = self.client.get(
+            f"/api/runs/{run_id}?redact=true"
+        ).json()
+        redacted_rose = redacted["rose"]
+        self.assertEqual(redacted_rose["profile_name"], "Rose profile")
+        self.assertIsNone(redacted_rose["opener"])
+        self.assertEqual(
+            redacted_rose["selection"],
+            {
+                "selected_id": "c2",
+                "order": ["c2", "c1"],
+                "candidate_count": 2,
+            },
+        )
+        self.assertEqual(redacted_rose["card_index"], 1)
+        self.assertEqual(redacted_rose["status"], "sent")
+        self.assertEqual(redacted["roses_sent"], 1)
+        self.assertEqual(redacted["rose_status"], "sent")
+        serialized = json.dumps(redacted)
+        self.assertNotIn("Ilaria", serialized)
+        self.assertNotIn("Ciao rose!", serialized)
+        self.assertNotIn("Shared humor", serialized)
+        self.assertNotIn("Most compatible.", serialized)
+
+        client = self._delete_client(allow_delete=True)
+        response = client.delete(f"/api/runs/{run_id}")
+        self.assertEqual(response.status_code, 204)
+        self.assertEqual(client.get(f"/api/runs/{run_id}").status_code, 404)
+        after = self.client.get("/api/stats").json()
+        self.assertEqual(after["totals"]["roses_sent"], 0)
+        conn = db_fixtures.connect(self.artifacts)
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM roses").fetchone()[0], 0
+        )
+        conn.close()
+
+    def test_legacy_run_detail_has_default_rose_fields(self):
+        _write_log(
+            self.artifacts,
+            "20261228-120000-000001",
+            [_profile(), _run("20261228-120000-000001")],
+        )
+        detail = self.client.get(
+            "/api/runs/run-20261228-120000-000001"
+        ).json()
+        self.assertEqual(detail["roses_sent"], 0)
+        self.assertEqual(detail["rose_status"], "not_attempted")
+        self.assertIsNone(detail["rose_remaining"])
+        self.assertEqual(detail["rose_candidates_scanned"], 0)
+        self.assertEqual(detail["rose_candidates_eligible"], 0)
+        self.assertIsNone(detail["rose"])
+    def test_rose_activity_end_to_end_mixed_runs_redaction_and_delete(self):
+        sent_stamp = "20261228-120000-000100"
+        sent_run = {
+            **_run(sent_stamp),
+            "roses_sent": 1,
+            "rose_status": "sent",
+            "rose_remaining": 1,
+            "rose_candidates_scanned": 3,
+            "rose_candidates_eligible": 2,
+        }
+        db_fixtures.seed_records(
+            self.artifacts,
+            sent_stamp,
+            [_profile(1, "Sofia"), _rose("Ilaria"), sent_run],
+        )
+        unavailable_stamp = "20261228-120001-000100"
+        db_fixtures.seed_records(
+            self.artifacts,
+            unavailable_stamp,
+            [
+                {
+                    **_run(unavailable_stamp),
+                    "profiles_seen": 0,
+                    "qualified": 0,
+                    "likes_sent": 0,
+                    "roses_sent": 0,
+                    "rose_status": "unavailable",
+                    "rose_remaining": 0,
+                    "rose_candidates_scanned": 0,
+                    "rose_candidates_eligible": 0,
+                }
+            ],
+        )
+        failed_stamp = "20261228-120002-000100"
+        db_fixtures.seed_records(
+            self.artifacts,
+            failed_stamp,
+            [
+                {
+                    **_run(failed_stamp),
+                    "profiles_seen": 0,
+                    "qualified": 0,
+                    "likes_sent": 0,
+                    "roses_sent": 0,
+                    "rose_status": "selection_failed",
+                    "rose_remaining": 1,
+                    "rose_candidates_scanned": 2,
+                    "rose_candidates_eligible": 2,
+                }
+            ],
+        )
+        legacy_stamp = "20261228-120003-000100"
+        _write_log(
+            self.artifacts,
+            legacy_stamp,
+            [_profile(1, "Legacy"), _run(legacy_stamp)],
+        )
+
+        stats_data = self.client.get("/api/stats").json()
+        self.assertEqual(stats_data["totals"]["runs"], 4)
+        self.assertEqual(stats_data["totals"]["roses_sent"], 1)
+        self.assertEqual(stats_data["totals"]["summary_roses_sent"], 1)
+        self.assertEqual(stats_data["totals"]["profiles_seen"], 2)
+        self.assertEqual(stats_data["totals"]["likes_sent"], 2)
+        self.assertEqual(
+            stats_data["breakdowns"]["rose_statuses"],
+            {
+                "not_attempted": 1,
+                "selection_failed": 1,
+                "sent": 1,
+                "unavailable": 1,
+            },
+        )
+        sent_id = f"run-{sent_stamp}"
+        detail = self.client.get(f"/api/runs/{sent_id}").json()
+        self.assertEqual(detail["rose"]["profile_name"], "Ilaria")
+        self.assertEqual(detail["rose"]["selection"]["candidate_count"], 2)
+        redacted = self.client.get(f"/api/runs/{sent_id}?redact=true").json()
+        self.assertEqual(redacted["rose"]["profile_name"], "Rose profile")
+        self.assertIsNone(redacted["rose"]["opener"])
+        self.assertNotIn("evidence", redacted["rose"]["selection"])
+        self.assertNotIn("reason", redacted["rose"]["selection"])
+        failed_id = f"run-{failed_stamp}"
+        failed_detail = self.client.get(f"/api/runs/{failed_id}").json()
+        self.assertEqual(failed_detail["rose_status"], "selection_failed")
+        self.assertIsNone(failed_detail["rose"])
+
+        client = self._delete_client(allow_delete=True)
+        self.assertEqual(client.delete(f"/api/runs/{sent_id}").status_code, 204)
+        after = self.client.get("/api/stats").json()
+        self.assertEqual(after["totals"]["roses_sent"], 0)
+        self.assertEqual(after["totals"]["summary_roses_sent"], 0)
+        self.assertEqual(
+            after["breakdowns"]["rose_statuses"],
+            {
+                "not_attempted": 1,
+                "selection_failed": 1,
+                "unavailable": 1,
+            },
+        )
+        self.assertEqual(client.get(f"/api/runs/{sent_id}").status_code, 404)
 
 @unittest.skipUnless(HAVE_WEB_EXTRA, "web extra not installed")
 class DashboardAuthApiTests(unittest.TestCase):
