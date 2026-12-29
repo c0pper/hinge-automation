@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import tempfile
 import time
@@ -978,6 +979,32 @@ def _format_selected_prompt(
     return base
 
 
+def _choose_option_index(
+    prompt: profile_mod.Prompt, opener_text: str
+) -> int:
+    """Pick the prompt-poll option most referenced by the generated opener."""
+    if prompt.kind != "option" or len(prompt.options) <= 1:
+        return 0
+    opener_tokens = {
+        token
+        for token in re.findall(r"\w+", opener_text.casefold())
+        if len(token) >= 3
+    }
+    best_index = 0
+    best_score = 0
+    for index, option in enumerate(prompt.options):
+        option_tokens = {
+            token
+            for token in re.findall(r"\w+", option.casefold())
+            if len(token) >= 3
+        }
+        score = len(option_tokens & opener_tokens)
+        if score > best_score:
+            best_index = index
+            best_score = score
+    return best_index
+
+
 def _format_qualification_log(
     result: location_mod.QualificationResult,
 ) -> str:
@@ -1865,6 +1892,21 @@ class Runner:
                 return "limit", state, nodes
             if state == states.SEND_CONFIRMATION:
                 return "confirmation", state, nodes
+            if state == states.ROSE_SENT_CONFIRMATION:
+                dismiss = states.find_label(
+                    nodes, states.ROSE_SENT_DISMISS_PATTERNS
+                )
+                if dismiss is None:
+                    return "confirmation", state, nodes
+                self._log(
+                    "Standouts: rose sent confirmation shown; dismissing with "
+                    "Not now…"
+                )
+                self.driver.tap(dismiss)
+                self._settle()
+                if self._clock() >= deadline:
+                    return "sent", states.ROSE_SENT_CONFIRMATION, nodes
+                continue
             if state == states.STANDOUT_COMPOSER:
                 pass
             elif state == states.STANDOUT_PROFILE:
@@ -1879,12 +1921,18 @@ class Runner:
             self._sleep(self.config.poll_interval_sec)
 
     def _locate_like_target(
-        self, prompt: profile_mod.Prompt, start_nodes: Sequence[ui.Node]
+        self,
+        prompt: profile_mod.Prompt,
+        start_nodes: Sequence[ui.Node],
+        *,
+        option_index: int = 0,
     ) -> tuple[ui.Node | None, list[ui.Node], str]:
         """Locate the chosen card's own Like control, scrolling if needed."""
         current = list(start_nodes)
         state = states.classify_screen(current, self.config.limit_markers)
-        control = states.find_card_like_control(current, prompt)
+        control = states.find_card_like_control(
+            current, prompt, option_index=option_index
+        )
         if control is not None:
             return control, current, state
 
@@ -1908,7 +1956,9 @@ class Runner:
             state = next_state
             if not states.is_profile_screen(next_state):
                 return None, current, next_state
-            control = states.find_card_like_control(current, prompt)
+            control = states.find_card_like_control(
+                current, prompt, option_index=option_index
+            )
             if control is not None:
                 return control, current, state
             if stable:
@@ -1930,7 +1980,9 @@ class Runner:
             state = states.classify_screen(current, self.config.limit_markers)
             if not states.is_profile_screen(state):
                 return None, current, state
-            control = states.find_card_like_control(current, prompt)
+            control = states.find_card_like_control(
+                current, prompt, option_index=option_index
+            )
             if control is not None:
                 return control, current, state
             next_signature = signature(current)
@@ -2334,19 +2386,76 @@ class Runner:
             f"({self._elapsed(selection_started):.2f}s)"
         )
 
-        if not states.has_standout_end_marker(nodes):
-            self._log("Standouts: Back to start control not available")
-            return self._stop(result, STOP_STANDOUT_TARGET_NOT_FOUND), None
-        back_to_start = states.find_label(nodes, states.BACK_TO_START_PATTERN)
-        if back_to_start is None:
-            return self._stop(result, STOP_STANDOUT_TARGET_NOT_FOUND), None
-        self.driver.tap(back_to_start)
-        self._settle()
-        state, nodes = self._wait_for_screen((states.STANDOUTS,))
+        # The model call can take a minute or more; re-read the live screen
+        # instead of trusting the carousel/end-screen nodes captured before it.
+        nodes = list(self.driver.dump())
+        state = states.classify_screen(nodes, self.config.limit_markers)
         if state == states.LIMIT_PROMPT:
             return self._stop(result, STOP_LIMIT_REACHED), None
         if state != states.STANDOUTS:
+            self._log(
+                "Standouts: screen changed during compatibility selection "
+                f"(state={state})"
+            )
             return self._stop(result, STOP_UNKNOWN_SCREEN), None
+        back_to_start = states.find_label(nodes, states.BACK_TO_START_PATTERN)
+        if back_to_start is not None:
+            self.driver.tap(back_to_start)
+            self._settle()
+            state, nodes = self._wait_for_screen((states.STANDOUTS,))
+            if state == states.LIMIT_PROMPT:
+                return self._stop(result, STOP_LIMIT_REACHED), None
+            if state != states.STANDOUTS:
+                return self._stop(result, STOP_UNKNOWN_SCREEN), None
+        else:
+            if states.has_standout_end_marker(nodes):
+                self._log(
+                    "Standouts: Back to start control not found after selection"
+                )
+                return self._stop(result, STOP_STANDOUT_TARGET_NOT_FOUND), None
+            # Hinge may return from the end screen to a card during the model
+            # call. Walk backwards until the first card is visible again.
+            if first_card_name and not self._same_standout_name(
+                self._standout_card_name(nodes), first_card_name
+            ):
+                self._log(
+                    "Standouts: returning to the first card by reverse swipes…"
+                )
+                reached_first = False
+                for _ in range(
+                    max(DEFAULT_MAX_STANDOUTS, scan_limit)
+                ):
+                    points = self._standout_swipe_points(nodes, forward=False)
+                    if points is None:
+                        break
+                    self.driver.swipe(
+                        points[0], points[1], HORIZONTAL_SCROLL_DURATION_MS
+                    )
+                    self._settle()
+                    state, nodes = self._wait_for_screen((states.STANDOUTS,))
+                    if state == states.LIMIT_PROMPT:
+                        return self._stop(result, STOP_LIMIT_REACHED), None
+                    if state != states.STANDOUTS:
+                        self._log(
+                            "Standouts: reverse navigation to the first card "
+                            f"failed (state={state})"
+                        )
+                        return self._stop(result, STOP_UNKNOWN_SCREEN), None
+                    if self._same_standout_name(
+                        self._standout_card_name(nodes), first_card_name
+                    ):
+                        reached_first = True
+                        break
+                if not reached_first:
+                    self._log(
+                        "Standouts: could not return to the first card "
+                        f"(expected {first_card_name!r}, got "
+                        f"{self._standout_card_name(nodes)!r})"
+                    )
+                    return (
+                        self._stop(result, STOP_STANDOUT_TARGET_NOT_FOUND),
+                        None,
+                    )
         if first_card_name and not self._same_standout_name(
             self._standout_card_name(nodes), first_card_name
         ):
@@ -2508,8 +2617,19 @@ class Runner:
                 f"Standout {profile_label}: opening rose for "
                 f"{chosen_prompt.like_label}…"
             )
+            option_index = _choose_option_index(chosen_prompt, opener_text)
+            if chosen_prompt.kind == "option" and option_index < len(
+                chosen_prompt.options
+            ):
+                self._log(
+                    f"Standout {profile_label}: selected option "
+                    f"{option_index + 1}/{len(chosen_prompt.options)}: "
+                    f"{chosen_prompt.options[option_index]}"
+                )
             like_node, _, target_state = self._locate_like_target(
-                chosen_prompt, extraction.nodes
+                chosen_prompt,
+                extraction.nodes,
+                option_index=option_index,
             )
             if like_node is None:
                 self._log(
@@ -3049,8 +3169,19 @@ class Runner:
                     f"Profile #{profile_number} {profile_label}: opening like for "
                     f"{chosen_prompt.like_label}…"
                 )
+                option_index = _choose_option_index(chosen_prompt, opener_text)
+                if chosen_prompt.kind == "option" and option_index < len(
+                    chosen_prompt.options
+                ):
+                    self._log(
+                        f"Profile #{profile_number} {profile_label}: selected "
+                        f"option {option_index + 1}/{len(chosen_prompt.options)}: "
+                        f"{chosen_prompt.options[option_index]}"
+                    )
                 like_node, _, target_state = self._locate_like_target(
-                    chosen_prompt, extraction.nodes
+                    chosen_prompt,
+                    extraction.nodes,
+                    option_index=option_index,
                 )
                 if like_node is None:
                     self._log(

@@ -10,7 +10,73 @@ MAX_LIKES="${HINGE_MAX_LIKES:-}"
 source "$REPO_DIR/scripts/emulator_lib.sh"
 
 emulator_init_logs "run"
-emulator_set_traps
+
+DEFAULT_PAUSE_CONTAINERS=(
+    immich_server
+    immich_machine_learning
+    immich_postgres
+    immich_redis
+    nextcloud-aio-mastercontainer
+    nextcloud-aio-apache
+    nextcloud-aio-nextcloud
+    nextcloud-aio-database
+    nextcloud-aio-redis
+    nextcloud-aio-collabora
+    nextcloud-aio-imaginary
+    nextcloud-aio-notify-push
+    paperless-ngx-webserver-1
+    paperless-ngx-broker-1
+    open-webui
+)
+if [ "${HINGE_PAUSE_CONTAINERS+x}" = x ]; then
+    read -r -a PAUSE_CONTAINERS <<< "$HINGE_PAUSE_CONTAINERS"
+else
+    PAUSE_CONTAINERS=("${DEFAULT_PAUSE_CONTAINERS[@]}")
+fi
+PAUSED_CONTAINERS=()
+
+pause_heavy_containers() {
+    local container state
+    for container in "${PAUSE_CONTAINERS[@]}"; do
+        [ -n "$container" ] || continue
+        state="$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)"
+        if [ "$state" != "true" ]; then
+            emulator_log "Pause skipped (not running): $container"
+            continue
+        fi
+        if timeout 20 docker stop -t 10 "$container" >/dev/null 2>&1; then
+            PAUSED_CONTAINERS+=("$container")
+            emulator_log "Paused heavy container: $container"
+        else
+            emulator_log "Warning: failed to pause container: $container"
+        fi
+    done
+}
+
+restore_paused_containers() {
+    local container
+    if [ "${#PAUSED_CONTAINERS[@]}" -eq 0 ]; then
+        return 0
+    fi
+    for container in "${PAUSED_CONTAINERS[@]}"; do
+        if timeout 30 docker start "$container" >/dev/null 2>&1; then
+            emulator_log "Restored paused container: $container"
+        else
+            emulator_log "Warning: failed to restore container: $container"
+        fi
+    done
+    PAUSED_CONTAINERS=()
+}
+
+cleanup_run() {
+    emulator_cleanup
+    restore_paused_containers
+}
+
+trap cleanup_run EXIT
+trap 'exit 143' TERM INT
+
+pause_heavy_containers
 
 emulator_remove_stale
 emulator_start_container || exit 1

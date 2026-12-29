@@ -70,6 +70,7 @@ exited` non-zero, or an adb error), report the log tail and the VM's
 
 ## Notes
 
+- The runner pauses configured heavy media/AI containers before booting the emulator and restores the running ones on cleanup to reduce VM memory/swap pressure; `HINGE_PAUSE_CONTAINERS` overrides the list (empty disables it).
 - The service runs whatever snapshot is on the VM. If local code changes must
   be live for this run, sync first with the `sync-docker-vm` skill (it refuses
   while the service or container is active).

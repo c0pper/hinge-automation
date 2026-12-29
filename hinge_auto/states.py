@@ -33,6 +33,7 @@ DISCOVER_PROFILE = "discover_profile"
 STANDOUTS = "standouts"
 STANDOUT_PROFILE = "standout_profile"
 STANDOUT_COMPOSER = "standout_composer"
+ROSE_SENT_CONFIRMATION = "rose_sent_confirmation"
 LIMIT_PROMPT = "limit_prompt"
 LIKE_COMPOSER = "like_composer"
 SEND_CONFIRMATION = "send_confirmation"
@@ -65,6 +66,12 @@ CONFIRM_SEND_PATTERNS = (
 ROSE_SEND_PATTERNS = (
     re.compile(r"^send\s+(?:a\s+)?rose(?:\s+with\s+message)?$", re.I),
 )
+ROSE_SENT_CONFIRMATION_PATTERNS = (
+    re.compile(r"^sent!\s+your next free rose\b.*$", re.I | re.S),
+)
+ROSE_SENT_DISMISS_PATTERNS = (
+    re.compile(r"^not\s+now$", re.I),
+)
 
 # --- Standouts selectors ----------------------------------------------------
 # Captured from the Dockerized emulator (2026-12-28):
@@ -75,6 +82,7 @@ ROSE_SEND_PATTERNS = (
 #   Like controls, no Save button.
 # - standout composer: "Edit comment" plus "Send a Rose" (or
 #   "Send a Rose with message" after typing), clipped until scrolled into view.
+OPTION_LABEL_PATTERN = re.compile(r"^option\s*:\s*(?P<option>.+)$", re.I | re.S)
 BACK_PATTERN = re.compile(r"^back$", re.I)
 BACK_TO_START_PATTERN = re.compile(r"^back\s+to\s+start$", re.I)
 STANDOUT_SKIP_PATTERN = re.compile(r"^skip$", re.I)
@@ -109,7 +117,13 @@ def is_profile_screen(state: str) -> bool:
 
 
 def has_standout_end_marker(nodes: Sequence[Node]) -> bool:
-    return has_label(nodes, STANDOUT_END_PATTERNS)
+    """Return True only when the visible Back to start control is present.
+
+    Hinge can preload the off-screen end-card text ("You've seen today's
+    Standouts") while the last profile card is still centered, so matching the
+    text alone falsely treats the last card as the end screen.
+    """
+    return has_label(nodes, BACK_TO_START_PATTERN)
 
 
 def is_standouts_screen(nodes: Sequence[Node]) -> bool:
@@ -287,8 +301,12 @@ def _save_pick(candidates: Sequence[Node]) -> Node:
     )
 
 
+def _normalize_option_text(value: str) -> str:
+    return " ".join(value.split()).casefold()
+
+
 def find_card_like_control(
-    nodes: Sequence[Node], prompt: Prompt
+    nodes: Sequence[Node], prompt: Prompt, *, option_index: int = 0
 ) -> Node | None:
     """Find the Like control belonging to the chosen prompt card.
 
@@ -304,6 +322,46 @@ def find_card_like_control(
     anchor_node = find_card_anchor(nodes, prompt)
     if anchor_node is None:
         return None
+    if prompt.kind == "option":
+        if not prompt.options:
+            return None
+        chosen = min(max(option_index, 0), len(prompt.options) - 1)
+        wanted = _normalize_option_text(prompt.options[chosen])
+        anchor_top = _node_top(anchor_node)
+        option_nodes: list[Node] = []
+        for node in nodes:
+            matched = False
+            for value in node.labels():
+                match = OPTION_LABEL_PATTERN.match(value.strip())
+                if match and _normalize_option_text(
+                    match.group("option")
+                ) == wanted:
+                    matched = True
+                    break
+            if not matched or _node_top(node) < anchor_top:
+                continue
+            blocked = False
+            for other in nodes:
+                if other is node or other is anchor_node:
+                    continue
+                if other.center[1] >= node.center[1]:
+                    continue
+                if _node_top(other) <= anchor_top:
+                    continue
+                if any(_prompt_heading_label(v) for v in other.labels()):
+                    blocked = True
+                    break
+            if not blocked:
+                option_nodes.append(node)
+        if not option_nodes:
+            return None
+        selected = min(
+            option_nodes,
+            key=lambda node: (node.center[1] - anchor_top, node.center[0]),
+        )
+        if not is_safe_tap_target(selected, nodes):
+            return None
+        return selected
     like_nodes: list[Node] = []
     for node in nodes:
         if any(
@@ -408,6 +466,8 @@ def classify_screen(
     """
     if is_limit_screen(nodes, limit_markers):
         return LIMIT_PROMPT
+    if has_label(nodes, ROSE_SENT_CONFIRMATION_PATTERNS):
+        return ROSE_SENT_CONFIRMATION
     # `Send like`/`Send Like` is unique to the composer; recognize it even
     # when the comment field label is clipped or not exposed by the dump.
     if has_label(nodes, SEND_PATTERNS):

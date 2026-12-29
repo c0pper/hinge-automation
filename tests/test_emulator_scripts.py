@@ -58,6 +58,28 @@ if [ "$1" = "run" ]; then
     done
     exit 0
 fi
+if [ "$1" = "inspect" ]; then
+    container="${!#}"
+    if [ -f "$STATE/running_containers" ] && grep -Fxq "$container" "$STATE/running_containers"; then
+        echo true
+    else
+        echo false
+    fi
+    exit 0
+fi
+if [ "$1" = "stop" ]; then
+    container="${!#}"
+    echo "$container" >> "$STATE/docker_stop.log"
+    if [ -f "$STATE/failing_stop" ] && grep -Fxq "$container" "$STATE/failing_stop"; then
+        exit 1
+    fi
+    exit 0
+fi
+if [ "$1" = "start" ]; then
+    container="${!#}"
+    echo "$container" >> "$STATE/docker_start.log"
+    exit 0
+fi
 if [ "$1" = "ps" ]; then
     if [ -f "$STATE/started" ]; then echo container-id; fi
     exit 0
@@ -161,7 +183,13 @@ exec {shlex.quote(sys.executable)} "$@"
         env = {
             key: value
             for key, value in os.environ.items()
-            if key not in ("HINGE_NTFY_URL", "ADB", "ANDROID_SERIAL")
+            if key
+            not in (
+                "HINGE_NTFY_URL",
+                "ADB",
+                "ANDROID_SERIAL",
+                "HINGE_PAUSE_CONTAINERS",
+            )
         }
         env.update(
             {
@@ -499,6 +527,54 @@ class LoginHelperScriptTests(unittest.TestCase):
                         }
                     }
                 },
+            )
+
+    def test_runner_pauses_and_restores_running_heavy_containers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeEmulatorEnvironment(Path(tmp), marker_xml("Like photo"))
+            (fake.state / "running_containers").write_text(
+                "immich_server\nimmich_postgres\nnextcloud-aio-nextcloud\n"
+                "hinge-stats-dashboard\n",
+                encoding="utf-8",
+            )
+            (fake.state / "failing_stop").write_text(
+                "immich_postgres\n", encoding="utf-8"
+            )
+            env = fake.env()
+            env["HINGE_PAUSE_CONTAINERS"] = (
+                "immich_server immich_postgres nextcloud-aio-nextcloud "
+                "absent-container"
+            )
+            result = subprocess.run(
+                [str(RUNNER)],
+                cwd=REPO_DIR,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            self.assertEqual(
+                (fake.state / "docker_stop.log").read_text(
+                    encoding="utf-8"
+                ).splitlines(),
+                ["immich_server", "immich_postgres", "nextcloud-aio-nextcloud"],
+            )
+            self.assertEqual(
+                (fake.state / "docker_start.log").read_text(
+                    encoding="utf-8"
+                ).splitlines(),
+                ["immich_server", "nextcloud-aio-nextcloud"],
+            )
+            logs = list(fake.log_dir.glob("run-*.log"))
+            log_text = logs[0].read_text(encoding="utf-8")
+            self.assertIn("Paused heavy container: immich_server", log_text)
+            self.assertIn(
+                "Warning: failed to pause container: immich_postgres", log_text
+            )
+            self.assertIn("Restored paused container: immich_server", log_text)
+            self.assertIn(
+                "Pause skipped (not running): absent-container", log_text
             )
 
 

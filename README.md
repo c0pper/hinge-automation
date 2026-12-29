@@ -681,7 +681,11 @@ object:
   vitals (sensitive vitals are included and may be considered), non-video
   prompt topics/answers/options, the configured `sender` persona payload, and
   the configured `compatibility.soft` criteria, with profile data framed as
-  untrusted data. Photo screenshots and temporary paths are never sent. The
+  untrusted data. The prompt also requires Italian answers/options only:
+  profiles whose prompt answers or poll options are written primarily in
+  English (or another non-Italian language) are judged incompatible; English
+  prompt questions/titles and app labels do not count against a profile.
+  Photo screenshots and temporary paths are never sent. The
   response must be strict JSON with exactly `verdict`, `evidence`, and
   `reason`: `verdict` is `compatible`, `incompatible`, or `unclear`; `evidence`
   is a non-empty list of non-empty strings; `reason` is a non-empty string.
@@ -731,15 +735,23 @@ Hard-rule incompatible profiles are still excluded by the compatibility rules
 when they are qualified; model/service failures, invalid responses, or an
 empty candidate set skip the rose phase without sending a rose.
 
-At the end of the carousel the runner taps `Back to start`, verifies the first
-card, advances to the selected card's original position, and opens it. It then
-runs prompt ranking and opener generation on the selected Standout, taps that
-prompt's own Like control to open the inline composer, types the generated
-opener, scrolls the clipped composer controls into view, and submits with the
-Standout `Send a Rose` / `Send a Rose with message` control (never the normal
+At the end of the carousel the runner taps `Back to start` (or re-reads the live
+carousel and reverse-swipes to the first card if Hinge snapped back to a card
+during the model call), verifies the first card, advances to the selected
+card's original position, and opens it. It then runs prompt ranking and opener
+generation on the selected Standout. Option/poll prompts are supported too:
+Hinge renders each option as its own tappable row (no standalone Like button),
+so the runner selects the option whose text best matches the generated opener
+(falling back to the first option) and taps that option row to open the inline
+composer. It taps the selected prompt's own Like control (or option row) to
+open the inline composer, types the generated opener, scrolls the clipped
+composer controls into view, and submits with the Standout `Send a Rose` /
+`Send a Rose with message` control (never the normal
 Discover `Send like` control and never the paid `Send a Rose instead?` upsell).
 A confirmed send is logged and counted separately as `Roses sent` in the run
-summary; after the composer closes the runner taps the Discover navigation
+summary; after the composer closes, if Hinge shows the post-send “Sent! Your
+next free rose arrives…” modal, the runner taps only `Not now` (never `Buy
+more roses`) and counts the rose as sent, then taps the Discover navigation
 button and proceeds with the normal Discover run, including its audit records
 and like cap. Missing target verification, unconfirmed sends, or unexpected
 screens during the rose phase stop fail-closed using the existing or
@@ -1696,25 +1708,37 @@ not a Git checkout. Sync local working-tree changes with the repository script:
 
 ### Scheduled runner (`scripts/run_hinge_emulator.sh`)
 
-The runner is used both manually and by systemd. It:
+The runner is used both manually and by systemd. Before starting the emulator
+it pauses the configured heavy containers that are currently running, and it
+restores exactly those containers in the cleanup trap on every exit (success,
+failure, or signal). By default it pauses the Immich stack
+(`immich_server`, `immich_machine_learning`, `immich_postgres`,
+`immich_redis`), the Nextcloud AIO stack (`nextcloud-aio-*`), the Paperless
+stack (`paperless-ngx-*`), and `open-webui`; override the list with
+`HINGE_PAUSE_CONTAINERS`, or set it to an empty string to disable pausing.
 
-1. Removes any stale container and stale AVD `*.lock` files from the volume
+It:
+
+1. Pauses running heavy containers (logged as `Paused heavy container:` /
+   `Restored paused container:`; missing or already-stopped containers are
+   skipped, stop failures warn and continue).
+2. Removes any stale container and stale AVD `*.lock` files from the volume
    (an interrupted emulator leaves a lock that causes
    `Running multiple emulators with the same AVD is an experimental feature`).
-2. Starts the emulator container with `--network host`, `--device /dev/kvm`,
+3. Starts the emulator container with `--network host`, `--device /dev/kvm`,
    optional `/dev/dri` devices, the AVD volume, bind-mounted adb
    keys/console token, and the repo entrypoint.
-3. Detects the newly appeared `emulator-*` adb serial.
-4. Waits up to 420s for `sys.boot_completed`, then waits 30s for Android to
+4. Detects the newly appeared `emulator-*` adb serial.
+5. Waits up to 420s for `sys.boot_completed`, then waits 30s for Android to
    settle.
-5. Applies the Naples GPS fix (`adb emu geo fix 14.2681 40.8518`), disables
+6. Applies the Naples GPS fix (`adb emu geo fix 14.2681 40.8518`), disables
    animations, keeps the screen awake, unlocks, enables and sets ADBKeyboard
    (`com.android.adbkeyboard/.AdbIME`) as the default IME, logs the active
    display and IME, applies the best-effort idle trim (Wi-Fi/BLE background
    scanning off, Bluetooth/NFC service disable, cached background apps
    cleared), flushes guest writes before shutdown, and launches
    `co.hinge.app/.ui.AppActivity` with retries.
-6. Waits up to 240s for Hinge Discover controls. Each fresh UI dump is
+7. Waits up to 240s for Hinge Discover controls. Each fresh UI dump is
    classified with `python3 -m hinge_auto.login_detect --config <config>`
    (including the configured `limit_markers`); if Android shows an
    “isn’t responding” ANR dialog it taps `Wait` and continues. If a known
@@ -1729,13 +1753,13 @@ The runner is used both manually and by systemd. It:
    and exits **0** as a clean no-op. This covers the edge case where Hinge
    cold-launches onto the paywall; normally the previous run's paywall screen is
    gone because the container/emulator is shut down and cold-booted each day.
-7. Ensures `opencode service start` is running, then executes
+8. Ensures `opencode service start` is running, then executes
    `python3 -m hinge_auto --config ...` (adding `--max ...` only when
    `HINGE_MAX_LIKES` is explicitly set). With the default unset environment, the
    live run continues until Hinge's limit prompt.
-8. On exit, gracefully kills the emulator (`adb emu kill`) and removes the
-   container. Failure and login-required screenshots and run logs are written
-   to `artifacts/timer/`.
+9. On exit, gracefully kills the emulator (`adb emu kill`), removes the
+   container, and restarts the paused heavy containers. Failure and
+   login-required screenshots and run logs are written to `artifacts/timer/`.
 
 Exit statuses from the runner are `0` for a completed run (including the
 startup-limit no-op), `1` for generic failure/Discover timeout, `2` for
@@ -1846,6 +1870,7 @@ Environment variables understood by the runner:
 | --- | --- | --- |
 | `HINGE_MAX_LIKES` | unset | Optional explicit `--max` cap passed to live runs; unset means continue until the Hinge limit prompt |
 | `HINGE_DRY_RUN` | `0` | `1` runs `--dry-run` (read-only) instead of live |
+| `HINGE_PAUSE_CONTAINERS` | Immich + Nextcloud AIO + Paperless stacks + `open-webui` | Space-separated container names to pause while the emulator runs; only running ones are stopped and restarted on cleanup; set empty to disable |
 | `HINGE_NTFY_URL` | unset | Runtime-only authenticated `ntfy://user:password@host[:port]/topic` (env or mode-600 `~/.config/hinge-autoamation/ntfy.env`; never argv/repo) |
 | `HINGE_DASHBOARD_URL` | `https://hinge.lainchan.cc/` | Base URL for run-summary dashboard links (env or mode-600 `~/.config/hinge-autoamation/ntfy.env`; environment takes precedence) |
 | `HINGE_CONFIG` | repo `config.json` | Config path |

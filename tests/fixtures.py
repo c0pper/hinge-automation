@@ -354,6 +354,37 @@ def send_confirmation_nodes(
     return nodes
 
 
+def rose_sent_confirmation_nodes(
+    *,
+    extra: Iterable[Node] = (),
+) -> list[Node]:
+    """Fixture for Hinge's post-rose-send confirmation modal."""
+    nodes = [
+        Node(
+            text=(
+                "Sent! Your next free rose arrives Sunday or you can buy "
+                "more at any time."
+            ),
+            center=(540, 1240),
+            bounds=(108, 980, 972, 1400),
+        ),
+        Node(
+            text="Buy more roses",
+            center=(540, 1580),
+            bounds=(320, 1520, 760, 1640),
+            clickable=True,
+        ),
+        Node(
+            text="Not now",
+            center=(540, 1730),
+            bounds=(400, 1690, 680, 1770),
+            clickable=True,
+        ),
+    ]
+    nodes.extend(extra)
+    return nodes
+
+
 def limit_nodes(
     message: str = "You're out of likes for today",
     extra: Iterable[Node] = (),

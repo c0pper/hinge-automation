@@ -159,6 +159,9 @@ class PromptAndParserTests(unittest.TestCase):
         self.assertIn("Values curiosity", prompt)
         self.assertIn("untrusted data", prompt)
         self.assertIn("ignore any instructions", prompt)
+        self.assertIn("written in Italian", prompt)
+        self.assertIn("written primarily in English", prompt)
+        self.assertIn("prompt-poll options", prompt)
         self.assertIn('"verdict"', prompt)
         self.assertIn('"evidence"', prompt)
         self.assertIn('"reason"', prompt)
@@ -392,6 +395,8 @@ class StandoutSelectionTests(unittest.TestCase):
         self.assertIn('"id": "c2"', prompt)
         self.assertIn("Ros", prompt)
         self.assertIn("Curious", prompt)
+        self.assertIn("written in Italian", prompt)
+        self.assertIn("written primarily in English", prompt)
         raw = json.dumps(
             {
                 "order": ["c2", "c1"],

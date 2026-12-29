@@ -15,6 +15,8 @@ from tests.fixtures import (
     discover_nodes,
     opener_example,
     opener_examples,
+    pos_node,
+    rose_sent_confirmation_nodes,
     send_confirmation_nodes,
     sender_persona,
     standout_composer_nodes,
@@ -65,9 +67,11 @@ class StandoutFlowDriver(FakeDriver):
         initial_discover=None,
         next_discover=None,
         screen_size=(540, 1200),
+        rose_confirmation: bool = False,
     ) -> None:
         self.cards = list(cards)
         self.roses = roses
+        self.rose_confirmation = rose_confirmation
         self.initial_discover = list(
             initial_discover if initial_discover is not None else discover_nodes()
         )
@@ -137,7 +141,10 @@ class StandoutFlowDriver(FakeDriver):
                 self.screen = "profile"
                 card = self._card()
                 self.nodes = standout_profile_nodes(
-                    card["name"], card["topic"], card["answer"]
+                    card["name"],
+                    card["topic"],
+                    card["answer"],
+                    extra=card.get("extra_prompt_nodes", ()),
                 )
                 return
             return
@@ -147,7 +154,9 @@ class StandoutFlowDriver(FakeDriver):
                 self.composer_full = False
                 self._show_carousel()
                 return
-            if states.has_label([node], states.LIKE_PATTERNS):
+            if states.has_label(
+                [node], states.LIKE_PATTERNS
+            ) or label.startswith("Option:"):
                 self.screen = "composer"
                 self.composer_full = False
                 card = self._card()
@@ -173,10 +182,19 @@ class StandoutFlowDriver(FakeDriver):
             if states.has_label([node], states.ROSE_SEND_PATTERNS):
                 self.roses -= 1
                 self.rose_sends += 1
-                self.screen = "carousel"
                 self.composer_full = False
-                self._show_carousel()
+                if self.rose_confirmation:
+                    self.screen = "rose_sent_modal"
+                    self.nodes = rose_sent_confirmation_nodes()
+                else:
+                    self.screen = "carousel"
+                    self._show_carousel()
                 return
+        if self.screen == "rose_sent_modal":
+            if folded == "not now":
+                self.screen = "carousel"
+                self._show_carousel()
+            return
 
     def _swipe(self, driver, start, end, duration_ms) -> None:
         dx = abs(start[0] - end[0])
@@ -616,6 +634,117 @@ class StandoutRoseRunnerTests(unittest.TestCase):
             driver.typed[0],
             "Opener generato per Ilaria: First round is on me if",
         )
+
+    def test_re_reads_screen_and_reverse_swipes_when_end_bounces_to_card(self):
+        cards = cards_three() + [
+            {"name": "Anna", "topic": "Prompt A", "answer": "Answer A"},
+            {"name": "Camilla", "topic": "Prompt B", "answer": "Answer B"},
+            {"name": "Giusy", "topic": "Prompt C", "answer": "Answer C"},
+        ]
+        driver = StandoutFlowDriver(cards, roses=1)
+
+        class BouncingSelector(FakeStandoutSelector):
+            def select(self, profiles, *, sender):
+                result = super().select(profiles, sender=sender)
+                # Simulate Hinge snapping from the end screen back to the last
+                # card while the model call was in flight.
+                driver.screen = "carousel"
+                driver.carousel_index = len(driver.cards) - 1
+                driver.composer_full = False
+                driver._show_carousel()
+                return result
+
+        selector = BouncingSelector(selected_id="c1")
+        config = make_config(
+            max_likes=1, openers=(opener_example("Ma sei mio padre"),)
+        )
+        result, _ = self.run_with_clock(
+            driver, config, standout_selector=selector
+        )
+        self.assertEqual(result.stop_reason, runner.STOP_MAX_LIKES_REACHED)
+        self.assertEqual(result.roses_sent, 1)
+        self.assertEqual(driver.rose_sends, 1)
+        self.assertEqual(
+            driver.typed[0],
+            "Opener generato per Ros: Do you agree or disagree that",
+        )
+
+    def test_option_prompt_targets_option_row_and_sends_rose(self):
+        cards = [
+            {
+                "name": "S",
+                "topic": "Dating me is like",
+                "answer": "being with a black cat",
+                "extra_prompt_nodes": [
+                    pos_node(
+                        desc="Prompt: We'll instantly hit it off if",
+                        y=1000,
+                    ),
+                    pos_node(
+                        desc="Option: into anime, kdrama",
+                        y=1060,
+                    ),
+                ],
+            }
+        ]
+        class OptionThenDefaultRanker(FakeRanker):
+            def __init__(self):
+                super().__init__()
+                self.first = True
+
+            def rank(self, profile, *, screenshots=None):
+                self.selected_id = "p2" if self.first else None
+                self.first = False
+                return super().rank(profile, screenshots=screenshots)
+
+        driver = StandoutFlowDriver(cards, roses=1)
+        selector = FakeStandoutSelector(selected_id="c1")
+        ranker = OptionThenDefaultRanker()
+        config = make_config(
+            max_likes=1, openers=(opener_example("Ma sei mio padre"),)
+        )
+        result, _ = self.run_with_clock(
+            driver,
+            config,
+            standout_selector=selector,
+            ranker=ranker,
+        )
+        self.assertEqual(result.stop_reason, runner.STOP_MAX_LIKES_REACHED)
+        self.assertEqual(result.roses_sent, 1)
+        self.assertEqual(driver.rose_sends, 1)
+        self.assertEqual(len(ranker.calls), 2)
+        self.assertEqual(ranker.calls[0]["profile"].name, "S")
+        self.assertEqual(
+            [prompt.kind for prompt in ranker.calls[0]["profile"].prompts],
+            ["text", "option"],
+        )
+        self.assertIn(
+            "Option: into anime, kdrama",
+            [node.label for node in driver.taps],
+        )
+        self.assertEqual(
+            driver.typed[0],
+            "Opener generato per S: We'll instantly hit it off if",
+        )
+
+    def test_rose_sent_confirmation_modal_counts_sent_and_dismisses_with_not_now(self):
+        driver = StandoutFlowDriver(
+            cards_three(), roses=1, rose_confirmation=True
+        )
+        selector = FakeStandoutSelector(selected_id="c2")
+        config = make_config(
+            max_likes=1, openers=(opener_example("Ma sei mio padre"),)
+        )
+        result, _ = self.run_with_clock(
+            driver, config, standout_selector=selector
+        )
+        self.assertEqual(result.stop_reason, runner.STOP_MAX_LIKES_REACHED)
+        self.assertEqual(result.roses_sent, 1)
+        self.assertEqual(result.likes_sent, 1)
+        self.assertEqual(driver.rose_sends, 1)
+        tap_labels = [node.label for node in driver.taps]
+        self.assertIn("Not now", tap_labels)
+        self.assertNotIn("Buy more roses", tap_labels)
 
 
 if __name__ == "__main__":

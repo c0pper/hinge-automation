@@ -9,6 +9,7 @@ from tests.fixtures import (
     discover_nodes,
     limit_nodes,
     scroll_snapshot,
+    rose_sent_confirmation_nodes,
     send_confirmation_nodes,
     standout_composer_nodes,
     standout_profile_nodes,
@@ -144,6 +145,43 @@ class ClassifyScreenTests(unittest.TestCase):
         )
         self.assertIsNone(states.find_card_like_control(nodes, prompt))
 
+    def test_option_prompt_targets_matching_option_row(self):
+        from hinge_auto.profile import Prompt
+
+        nodes = [
+            Node(
+                desc="Prompt: We'll instantly hit it off if",
+                center=(180, 700),
+                bounds=(58, 687, 300, 713),
+            ),
+            Node(
+                desc="Option: you like gym",
+                center=(270, 800),
+                bounds=(58, 755, 482, 842),
+            ),
+            Node(
+                desc="Option: into anime, kdrama",
+                center=(270, 900),
+                bounds=(58, 855, 482, 942),
+            ),
+            Node(
+                desc="Prompt: Dating me is like.",
+                center=(180, 1050),
+                bounds=(58, 1037, 300, 1063),
+            ),
+        ]
+        prompt = Prompt(
+            kind="option",
+            topic="We'll instantly hit it off if",
+            options=("you like gym", "into anime, kdrama"),
+        )
+        selected = states.find_card_like_control(nodes, prompt, option_index=1)
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected.desc, "Option: into anime, kdrama")
+        self.assertEqual(selected.center, (270, 900))
+        default = states.find_card_like_control(nodes, prompt)
+        self.assertEqual(default.desc, "Option: you like gym")
+
     def test_like_control_after_next_prompt_heading_is_not_tapped(self):
         from hinge_auto.profile import Prompt
         from tests.fixtures import text_prompt_nodes
@@ -229,6 +267,15 @@ class ClassifyScreenTests(unittest.TestCase):
         nodes.append(composer_nodes(send_label="Send a Rose with message")[2])
         self.assertEqual(states.classify_screen(nodes), states.UNKNOWN_SCREEN)
 
+    def test_rose_sent_confirmation_modal_is_recognized(self):
+        nodes = rose_sent_confirmation_nodes()
+        self.assertEqual(
+            states.classify_screen(nodes), states.ROSE_SENT_CONFIRMATION
+        )
+        dismiss = states.find_label(nodes, states.ROSE_SENT_DISMISS_PATTERNS)
+        self.assertIsNotNone(dismiss)
+        self.assertEqual(dismiss.label, "Not now")
+
     def test_captured_send_confirmation_sheet_is_recognized(self):
         self.assertEqual(
             states.classify_screen(send_confirmation_nodes()),
@@ -296,6 +343,15 @@ class StandoutsStateTests(unittest.TestCase):
         nodes = standouts_end_nodes(roses=1)
         self.assertEqual(states.classify_screen(nodes), states.STANDOUTS)
         self.assertTrue(states.has_standout_end_marker(nodes))
+
+    def test_offscreen_end_text_without_back_to_start_is_not_end_screen(self):
+        nodes = [
+            node
+            for node in standouts_end_nodes(roses=1)
+            if node.label != "Back to start"
+        ]
+        self.assertEqual(states.classify_screen(nodes), states.STANDOUTS)
+        self.assertFalse(states.has_standout_end_marker(nodes))
 
     def test_standout_profile_and_composer_states(self):
         self.assertEqual(
