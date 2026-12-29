@@ -1,7 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import LoginScreen from './Login.jsx'
 import ProfileVitals from './Vitals.jsx'
 import ProfileDetails from './ProfileDetails.jsx'
+import { Chart, ChartDataTable } from './Chart.jsx'
+import { buildRunScatter, sortEntries } from './charts/model.js'
+import {
+  compositionOption,
+  donutOption,
+  gaugeOption,
+  lollipopOption,
+  runScatterOption,
+} from './charts/options.js'
+import { readChartTokens } from './charts/tokens.js'
 import {
   normalizeRoseSummary,
   roseEmptyMessage,
@@ -209,57 +219,198 @@ function KpiCard({ label, value, hint, icon }) {
   )
 }
 
-function BreakdownCard({ title, icon, data, emptyText = 'No data yet.' }) {
-  const entries = Object.entries(data || {}).sort((a, b) => {
-    if (b[1] !== a[1]) return b[1] - a[1]
-    return a[0].localeCompare(b[0])
-  })
-  const max = entries.reduce((highest, [, count]) => Math.max(highest, count), 0)
+function BreakdownCard({
+  title,
+  icon,
+  data,
+  emptyText = 'No data yet.',
+  variant = 'lollipop',
+}) {
+  const entries = sortEntries(data).map((entry) => ({
+    label: formatLabel(entry.label),
+    value: entry.value,
+  }))
+  const tokens = readChartTokens()
+  const total = entries.reduce((sum, entry) => sum + entry.value, 0)
+  const option = useMemo(() => {
+    if (entries.length === 0) return null
+    if (variant === 'donut') {
+      return donutOption(entries, tokens, { centerLabel: total })
+    }
+    if (variant === 'composition') {
+      return compositionOption(entries, tokens)
+    }
+    return lollipopOption(entries, tokens)
+  }, [entries, tokens, total, variant])
+  const height =
+    variant === 'lollipop'
+      ? Math.max(126, entries.length * 34 + 30)
+      : variant === 'composition'
+        ? 150
+        : 220
+  const columns = [
+    { key: 'label', label: 'Category' },
+    { key: 'count', label: 'Count' },
+    { key: 'share', label: 'Share' },
+  ]
+  const rows = entries.map((entry) => ({
+    label: entry.label,
+    count: entry.value,
+    share: total ? formatPercent(entry.value / total) : '—',
+  }))
   return (
-    <article className="m3-card section-card">
+    <article className={`m3-card section-card chart-card breakdown-${variant}`}>
       <SectionHead icon={icon} title={title} />
       {entries.length === 0 ? (
         <p className="muted">{emptyText}</p>
       ) : (
-        <div className="breakdown-list">
-          {entries.map(([label, count]) => (
-            <div className="breakdown-item" key={label}>
-              <div className="breakdown-row">
-                <span className="breakdown-name">{formatLabel(label)}</span>
-                <span className="breakdown-count tabular-nums">{count}</span>
-              </div>
-              <div className="m3-progress-track">
-                <div
-                  className="m3-progress-bar"
-                  style={{ width: `${max ? (count / max) * 100 : 0}%` }}
-                />
-              </div>
-            </div>
-          ))}
-        </div>
+        <>
+          <Chart
+            option={option}
+            height={height}
+            ariaLabel={`${title}: ${rows
+              .map((row) => `${row.label} ${row.count}`)
+              .join(', ')}`}
+          />
+          <ChartDataTable
+            columns={columns}
+            rows={rows}
+            caption={`${title} exact values`}
+          />
+        </>
       )}
     </article>
   )
 }
 
+function RunComparisonCard({ runs }) {
+  const points = buildRunScatter(runs)
+  const tokens = readChartTokens()
+  const option = useMemo(
+    () => (points.length ? runScatterOption(points, tokens) : null),
+    [points, tokens],
+  )
+  const rows = points.map((point) => ({
+    runId: point.runId,
+    profiles: point.profiles,
+    minutes: `${(Math.round(point.durationMinutes * 10) / 10).toFixed(1)} min`,
+    likes: point.likes,
+    reason: point.stopReason,
+  }))
+  return (
+    <section
+      className="m3-card section-card chart-card run-comparison-card"
+      id={SECTION_IDS.runComparison}
+    >
+      <SectionHead icon="insights" title="Run comparison" />
+      {points.length === 0 ? (
+        <p className="muted">
+          No completed runs with duration and profile counts yet.
+        </p>
+      ) : (
+        <>
+          <p className="muted chart-note">
+            Bubble size is likes sent. Hover a run for exact values.
+          </p>
+          <Chart
+            option={option}
+            height={300}
+            ariaLabel={`Run comparison: ${rows
+              .map(
+                (row) =>
+                  `${row.runId}, ${row.profiles} profiles, ${row.minutes}, ${row.likes} likes, ${row.reason}`,
+              )
+              .join('; ')}`}
+          />
+          <ChartDataTable
+            columns={[
+              { key: 'runId', label: 'Run' },
+              { key: 'profiles', label: 'Profiles' },
+              { key: 'minutes', label: 'Duration' },
+              { key: 'likes', label: 'Likes' },
+              { key: 'reason', label: 'Stop reason' },
+            ]}
+            rows={rows}
+            caption="Run comparison exact values"
+          />
+        </>
+      )}
+    </section>
+  )
+}
+
 function ExtractionCard({ extraction }) {
+  const tokens = readChartTokens()
   const tiles = [
     ['Complete', extraction.complete],
     ['Incomplete', extraction.incomplete],
     ['Completion Rate', formatPercent(extraction.complete_rate)],
     ['Avg Scrolls', formatNumber(extraction.average_scrolls)],
   ]
+  const hasRate =
+    extraction.complete_rate != null &&
+    Number.isFinite(Number(extraction.complete_rate))
+  const option = useMemo(
+    () =>
+      hasRate
+        ? gaugeOption(
+            Number(extraction.complete_rate) * 100,
+            tokens,
+            { label: 'Extraction completion' },
+          )
+        : null,
+    [hasRate, extraction.complete_rate, tokens],
+  )
+  const rows = [
+    {
+      label: 'Complete',
+      value: extraction.complete,
+    },
+    {
+      label: 'Incomplete',
+      value: extraction.incomplete,
+    },
+    {
+      label: 'Completion rate',
+      value: formatPercent(extraction.complete_rate),
+    },
+    {
+      label: 'Average scrolls',
+      value: formatNumber(extraction.average_scrolls),
+    },
+  ]
   return (
-    <section className="m3-card section-card" id={SECTION_IDS.extraction}>
+    <section className="m3-card section-card chart-card" id={SECTION_IDS.extraction}>
       <SectionHead icon="layers" title="Extraction" />
-      <div className="extraction-tiles">
-        {tiles.map(([label, value]) => (
-          <div className="extraction-tile" key={label}>
-            <p className="tile-label">{label}</p>
-            <p className="font-display tile-value tabular-nums">{value}</p>
-          </div>
-        ))}
+      <div className="extraction-layout">
+        <div className="extraction-gauge">
+          {hasRate ? (
+            <Chart
+              option={option}
+              height={172}
+              ariaLabel={`Extraction completion ${formatPercent(extraction.complete_rate)}`}
+            />
+          ) : (
+            <p className="muted">No extraction completion rate yet.</p>
+          )}
+        </div>
+        <div className="extraction-tiles">
+          {tiles.map(([label, value]) => (
+            <div className="extraction-tile" key={label}>
+              <p className="tile-label">{label}</p>
+              <p className="font-display tile-value tabular-nums">{value}</p>
+            </div>
+          ))}
+        </div>
       </div>
+      <ChartDataTable
+        columns={[
+          { key: 'label', label: 'Metric' },
+          { key: 'value', label: 'Value' },
+        ]}
+        rows={rows}
+        caption="Extraction exact values"
+      />
     </section>
   )
 }
@@ -953,46 +1104,55 @@ function Overview({
           icon="stop_circle"
           data={breakdowns.stop_reasons}
           emptyText="No completed runs yet."
+          variant="lollipop"
         />
         <BreakdownCard
           title="Profile outcomes"
           icon="fact_check"
           data={breakdowns.profile_statuses}
           emptyText="No profile records yet."
+          variant="donut"
         />
         <BreakdownCard
           title="Rose outcomes"
           icon="favorite"
           data={breakdowns.rose_statuses}
           emptyText="No rose activity yet."
+          variant="composition"
         />
         <BreakdownCard
           title="Qualification verdicts"
           icon="location_on"
           data={breakdowns.qualification_verdicts}
           emptyText="No qualification results yet."
+          variant="donut"
         />
         <BreakdownCard
           title="Compatibility verdicts"
           icon="shield"
           data={compatibilityVerdicts}
           emptyText="No compatibility results yet."
+          variant="donut"
         />
         <BreakdownCard
           title="Compatibility sources"
           icon="verified"
           data={compatibilitySources}
           emptyText="No compatibility sources yet."
+          variant="composition"
         />
         <BreakdownCard
           title="Prompt kinds"
           icon="chat_bubble"
           data={breakdowns.prompt_kinds}
           emptyText="No prompt selections yet."
+          variant="lollipop"
         />
       </section>
 
       <ExtractionCard extraction={extraction} />
+
+      <RunComparisonCard runs={runs} />
 
       <ProfileVitals
         vitals={stats.vitals}
@@ -1028,8 +1188,20 @@ function readInitialTheme() {
   return 'light'
 }
 
+function applyThemeAttribute(theme) {
+  try {
+    document.documentElement.setAttribute('data-theme', theme)
+  } catch {
+    // Ignore document restrictions.
+  }
+}
+
 export default function App() {
-  const [theme, setTheme] = useState(readInitialTheme)
+  const [theme, setTheme] = useState(() => {
+    const initial = readInitialTheme()
+    applyThemeAttribute(initial)
+    return initial
+  })
   const [auth, setAuth] = useState({ status: 'loading', missing: [] })
 
   useEffect(() => {
@@ -1066,9 +1238,17 @@ export default function App() {
     }
   }, [])
 
-  const toggleTheme = useCallback(() => {
-    setTheme((current) => (current === 'dark' ? 'light' : 'dark'))
+  const updateTheme = useCallback((next) => {
+    setTheme((current) => {
+      const value = typeof next === 'function' ? next(current) : next
+      applyThemeAttribute(value)
+      return value
+    })
   }, [])
+
+  const toggleTheme = useCallback(() => {
+    updateTheme((current) => (current === 'dark' ? 'light' : 'dark'))
+  }, [updateTheme])
 
   const handleSignedOut = useCallback(async () => {
     try {
@@ -1113,7 +1293,7 @@ export default function App() {
   return (
     <Dashboard
       theme={theme}
-      onToggleTheme={setTheme}
+      onToggleTheme={updateTheme}
       onLogout={handleSignedOut}
     />
   )

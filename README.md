@@ -159,10 +159,22 @@ End-of-run ntfy summaries link to this form. Rebuild `web/dist` and redeploy
 the dashboard container or service after frontend changes so deep links are
 served by the new SPA bundle.
 
+Overview and Profile Vitals cards use locally bundled Apache ECharts
+visualizations instead of one shared horizontal bar style: donuts and stacked
+composition bars for outcome mixes, lollipop rankings for categories, vertical
+histograms for age and height, a value funnel, a co-occurrence heatmap,
+treemaps for jobs, drift trend charts, sender age-gap and gauge comparisons, a
+radial coverage chart, a run comparison bubble scatter, and a completion
+gauge. Each chart follows the light/dark theme, respects reduced-motion
+preferences, and offers an expandable exact-value table. Vital chart marks
+with profile filters keep the same click-through and keyboard links as the
+previous lists; scope switching still reuses the already loaded stats. No
+chart data is fetched from external services.
+
 The dashboard also has section navigation. On screens at least `1024px` wide,
 a sticky sidebar beside the content lists the Overview sections (KPIs, Metric
-Breakdowns, Extraction, Profile Vitals, nested Profile Vitals groups, and
-Runs); on run detail it lists the run header/meta, summary comparison,
+Breakdowns, Extraction, Run comparison, Profile Vitals, nested Profile Vitals
+groups, and Runs); on run detail it lists the run header/meta, summary comparison,
 Standout rose, and Profiles sections. Below `1024px`, a floating burger button stays fixed on
 screen while scrolling (bottom-right) and opens an off-canvas drawer with a
 backdrop; it closes on item selection, backdrop click, Escape, or the close

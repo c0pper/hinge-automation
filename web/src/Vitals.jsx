@@ -1,4 +1,31 @@
 import { useState } from 'react'
+import { Chart, ChartDataTable } from './Chart.jsx'
+import {
+  activeBuckets,
+  buildAgeGapBands,
+  buildCooccurrenceModel,
+  buildCompletenessEntries,
+  buildCoverageModel,
+  buildDriftSeries,
+  buildFunnelRows,
+  buildFunnelStages,
+  buildJobsEntries,
+  dimensionChartType,
+} from './charts/model.js'
+import {
+  bucketRateOption,
+  divergingAgeGapOption,
+  donutOption,
+  funnelOption,
+  gaugeOption,
+  heatmapOption,
+  histogramOption,
+  lollipopOption,
+  radialCoverageOption,
+  trendOption,
+  treemapOption,
+} from './charts/options.js'
+import { readChartTokens } from './charts/tokens.js'
 import {
   SECTION_IDS,
   buildVitalProfilesUrl,
@@ -87,6 +114,50 @@ function handleVitalLinkClick(event, options) {
   onOpenProfiles({ vital, value: String(value), scope })
 }
 
+function handleChartProfileSelect(url, onOpenProfiles) {
+  if (!url || !onOpenProfiles) return
+  const query = url.includes('?') ? url.slice(url.indexOf('?') + 1) : ''
+  const params = new URLSearchParams(query)
+  const vital = params.get('vital_filter')
+  const value = params.get('vital_value')
+  if (!vital || value == null) return
+  const scope =
+    params.get('status') === 'sent'
+      ? 'sent'
+      : params.get('verdict') === 'in_campania'
+        ? 'qualified'
+        : 'seen'
+  onOpenProfiles({ vital, value, scope })
+}
+
+function withProfileLink(entry, vital, value, scope, redact, onOpenProfiles) {
+  if (!onOpenProfiles || value == null || String(value) === '') return entry
+  return {
+    ...entry,
+    _profileUrl: buildVitalProfilesUrl({ vital, value, scope, redact }),
+  }
+}
+
+function VitalLink({ url, children }) {
+  if (!url) return children
+  return (
+    <a
+      className="vitals-chart-link"
+      href={url}
+      onClick={(event) => {
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+          return
+        }
+        event.preventDefault()
+        window.history.pushState(window.history.state, '', url)
+        window.dispatchEvent(new PopStateEvent('popstate'))
+      }}
+    >
+      {children}
+    </a>
+  )
+}
+
 function VitalGlyph({ size = 18 }) {
   return (
     <svg
@@ -127,103 +198,6 @@ function EmptyCard({ title, text, meta }) {
   )
 }
 
-function BucketBars({
-  buckets,
-  scope,
-  limit = MAX_CARD_BUCKETS,
-  preserveOrder = false,
-  vital = null,
-  redact = false,
-  onOpenProfiles = null,
-}) {
-  const activeBuckets = (buckets || [])
-    .map((bucket) => ({
-      ...bucket,
-      active: Number(bucket[scope] ?? bucket.seen ?? 0),
-    }))
-    .filter((bucket) => bucket.active > 0)
-  if (activeBuckets.length === 0) return null
-
-  const ordered = preserveOrder
-    ? activeBuckets
-    : [...activeBuckets].sort((a, b) => {
-        if (b.active !== a.active) return b.active - a.active
-        return String(a.value).localeCompare(String(b.value))
-      })
-  const shown = ordered.slice(0, limit)
-  const maxActive = Math.max(...ordered.map((bucket) => bucket.active), 1)
-
-  return (
-    <div className="vitals-bucket-list">
-      {shown.map((bucket, index) => {
-        const seen = Number(bucket.seen ?? bucket.active)
-        const qualified = Number(bucket.qualified ?? 0)
-        const sent = Number(bucket.sent ?? 0)
-        const isLowBucket = bucket.active < LOW_BUCKET_THRESHOLD
-        const canLink = Boolean(
-          vital && onOpenProfiles && bucket.value != null && String(bucket.value) !== '',
-        )
-        const Wrapper = canLink ? 'a' : 'div'
-        const wrapperProps = canLink
-          ? {
-              className: 'vitals-bucket vitals-bucket-link',
-              href: buildVitalProfilesUrl({
-                vital,
-                value: bucket.value,
-                scope,
-                redact,
-              }),
-              title: `View profiles where ${vital} is ${displayValue(bucket.value)}`,
-              onClick: (event) =>
-                handleVitalLinkClick(event, {
-                  vital,
-                  value: bucket.value,
-                  scope,
-                  onOpenProfiles,
-                }),
-            }
-          : { className: 'vitals-bucket' }
-        return (
-          <Wrapper key={`${bucket.value}-${index}`} {...wrapperProps}>
-            <div className="vitals-bucket-row">
-              <span className="vitals-bucket-name">
-                {displayValue(bucket.value)}
-              </span>
-              <span className="vitals-bucket-figures tabular-nums">
-                <strong>{bucket.active}</strong>
-                {isLowBucket && (
-                  <span
-                    className="low-n-pill"
-                    title="Low sample: fewer than 3 profiles in this bucket"
-                  >
-                    low N
-                  </span>
-                )}
-              </span>
-            </div>
-            <div className="m3-progress-track vitals-track">
-              <div
-                className="m3-progress-bar"
-                style={{ width: `${(bucket.active / maxActive) * 100}%` }}
-              />
-            </div>
-            <div className="vitals-bucket-sub tabular-nums">
-              <span>Seen {seen}</span>
-              <span>Qual {formatPercent(rate(qualified, seen))}</span>
-              <span>Sent {formatPercent(rate(sent, seen))}</span>
-            </div>
-          </Wrapper>
-        )
-      })}
-      {ordered.length > shown.length && (
-        <p className="muted vitals-more">
-          +{ordered.length - shown.length} more in API
-        </p>
-      )}
-    </div>
-  )
-}
-
 function DistributionCard({
   title,
   dimension,
@@ -236,7 +210,6 @@ function DistributionCard({
   if (!dimension) {
     return <EmptyCard title={title} text={emptyText} />
   }
-  const buckets = dimension.buckets || []
   const meta = dimension.total
     ? `${dimension.total} with vital${
         dimension.kind === 'multi' ? ' · multi-select' : ''
@@ -244,8 +217,8 @@ function DistributionCard({
     : dimension.kind === 'multi'
       ? 'multi-select'
       : undefined
-  const hasActive = buckets.some((bucket) => Number(bucket[scope] ?? 0) > 0)
-  if (!hasActive) {
+  const chartType = dimensionChartType(dimension, scope)
+  if (!chartType) {
     return (
       <EmptyCard
         title={title}
@@ -258,17 +231,74 @@ function DistributionCard({
       />
     )
   }
+  const tokens = readChartTokens()
+  const buckets = activeBuckets(dimension, scope, limit).map((bucket) =>
+    withProfileLink(
+      {
+        label: bucket.label,
+        value: bucket.active,
+        seen: bucket.seen,
+        qualified: bucket.qualified,
+        sent: bucket.sent,
+        qualRate: bucket.qualRate,
+        sentRate: bucket.sentRate,
+        lowSample: bucket.lowSample,
+      },
+      title,
+      bucket.value,
+      scope,
+      redact,
+      onOpenProfiles,
+    ),
+  )
+  const total = buckets.reduce((sum, bucket) => sum + bucket.value, 0)
+  const option =
+    chartType === 'donut'
+      ? donutOption(buckets, tokens, { centerLabel: total })
+      : lollipopOption(buckets, tokens)
+  const chartHeight =
+    chartType === 'donut'
+      ? 238
+      : Math.max(120, buckets.length * 36 + 28)
+  const rows = buckets.map((bucket) => ({
+    label: bucket.label,
+    active: bucket.value,
+    seen: bucket.seen,
+    qualified: bucket.qualified,
+    sent: bucket.sent,
+    lowSample: bucket.lowSample,
+    _profileUrl: bucket._profileUrl,
+  }))
   return (
     <article className="m3-card section-card vitals-card">
       <CardHeader title={title} meta={meta} />
-      <BucketBars
-        buckets={buckets}
-        scope={scope}
-        limit={limit}
-        preserveOrder={dimension.kind === 'numeric'}
-        vital={title}
-        redact={redact}
-        onOpenProfiles={onOpenProfiles}
+      <Chart
+        option={option}
+        height={chartHeight}
+        ariaLabel={`${title} distribution: ${rows
+          .map((row) => `${row.label} ${row.active}`)
+          .join(', ')}`}
+        onSelect={(url) => handleChartProfileSelect(url, onOpenProfiles)}
+      />
+      <ChartDataTable
+        caption={`${title} distribution exact values`}
+        columns={[
+          {
+            key: 'label',
+            label: 'Value',
+            render: (row) => (
+              <VitalLink url={row._profileUrl}>
+                {row.label}
+                {row.lowSample ? ' · low N' : ''}
+              </VitalLink>
+            ),
+          },
+          { key: 'active', label: 'Active' },
+          { key: 'seen', label: 'Seen' },
+          { key: 'qualified', label: 'Qualified' },
+          { key: 'sent', label: 'Sent' },
+        ]}
+        rows={rows}
       />
     </article>
   )
@@ -287,9 +317,26 @@ function HistogramCard({
   if (!dimension || !dimension.buckets || dimension.buckets.length === 0) {
     return <EmptyCard title={title} text={emptyText} />
   }
-  const buckets = dimension.buckets
-  const hasActive = buckets.some((bucket) => Number(bucket[scope] ?? 0) > 0)
-  if (!hasActive) {
+  const buckets = activeBuckets(dimension, scope, MAX_CARD_BUCKETS).map(
+    (bucket) =>
+      withProfileLink(
+        {
+          label: bucket.label,
+          value: bucket.active,
+          active: bucket.active,
+          seen: bucket.seen,
+          qualified: bucket.qualified,
+          sent: bucket.sent,
+          lowSample: bucket.lowSample,
+        },
+        title,
+        bucket.value,
+        scope,
+        redact,
+        onOpenProfiles,
+      ),
+  )
+  if (buckets.length === 0) {
     return (
       <EmptyCard
         title={title}
@@ -302,6 +349,8 @@ function HistogramCard({
       />
     )
   }
+  const tokens = readChartTokens()
+  const option = histogramOption(buckets, tokens)
   const summaryTiles = [
     ['Median', summary?.median == null ? '—' : `${formatAge(summary.median)}${unit}`],
     ['Mean', summary?.mean == null ? '—' : `${formatNumber(summary.mean)}${unit}`],
@@ -313,6 +362,15 @@ function HistogramCard({
     ],
     ['Unknown', summary?.unknown ?? 0],
   ]
+  const rows = buckets.map((bucket) => ({
+    label: bucket.label,
+    active: bucket.active,
+    seen: bucket.seen,
+    qualified: bucket.qualified,
+    sent: bucket.sent,
+    lowSample: bucket.lowSample,
+    _profileUrl: bucket._profileUrl,
+  }))
   return (
     <article className="m3-card section-card vitals-card">
       <CardHeader
@@ -327,20 +385,44 @@ function HistogramCard({
           </div>
         ))}
       </div>
-      <BucketBars
-        buckets={buckets}
-        scope={scope}
-        limit={MAX_CARD_BUCKETS}
-        preserveOrder
-        vital={title}
-        redact={redact}
-        onOpenProfiles={onOpenProfiles}
+      <Chart
+        option={option}
+        height={224}
+        ariaLabel={`${title} histogram: ${rows
+          .map((row) => `${row.label} ${row.active}${unit}`)
+          .join(', ')}`}
+        onSelect={(url) => handleChartProfileSelect(url, onOpenProfiles)}
+      />
+      <ChartDataTable
+        caption={`${title} histogram exact values`}
+        columns={[
+          {
+            key: 'label',
+            label: 'Bucket',
+            render: (row) => (
+              <VitalLink url={row._profileUrl}>
+                {row.label}
+                {row.lowSample ? ' · low N' : ''}
+              </VitalLink>
+            ),
+          },
+          { key: 'active', label: 'Active' },
+          { key: 'seen', label: 'Seen' },
+          { key: 'qualified', label: 'Qualified' },
+          { key: 'sent', label: 'Sent' },
+        ]}
+        rows={rows}
       />
     </article>
   )
 }
 
-function FunnelCard({ distributions, redact = false, onOpenProfiles = null }) {
+function FunnelCard({
+  distributions,
+  outcomeCounts,
+  redact = false,
+  onOpenProfiles = null,
+}) {
   const labels = Object.keys(distributions || {}).sort((a, b) =>
     a.localeCompare(b),
   )
@@ -359,10 +441,21 @@ function FunnelCard({ distributions, redact = false, onOpenProfiles = null }) {
       ? 'Age'
       : labels[0]
   const dimension = distributions[selectedLabel]
-  const buckets = [...(dimension.buckets || [])].sort((a, b) => {
-    if (dimension.kind === 'numeric') return 0
-    return b.seen - a.seen || String(a.value).localeCompare(String(b.value))
-  })
+  const stages = buildFunnelStages(outcomeCounts)
+  const hasOutcomes = Number(outcomeCounts?.seen || 0) > 0
+  const rows = buildFunnelRows(dimension, 'seen', 10).map((row) =>
+    withProfileLink(
+      row,
+      selectedLabel,
+      row.value,
+      'seen',
+      redact,
+      onOpenProfiles,
+    ),
+  )
+  const tokens = readChartTokens()
+  const funnel = hasOutcomes ? funnelOption(stages, tokens) : null
+  const bucketChart = rows.length ? bucketRateOption(rows, tokens) : null
 
   return (
     <article className="m3-card section-card vitals-card vitals-card-wide">
@@ -370,7 +463,8 @@ function FunnelCard({ distributions, redact = false, onOpenProfiles = null }) {
         <div>
           <h3 className="font-display vitals-card-title">Funnel by vital</h3>
           <p className="muted vitals-card-note">
-            Qualified = in-Campania verdict · Sent = like sent
+            Qualified = in-Campania verdict · Sent = like sent · bucket counts
+            stay in seen-profile units
           </p>
         </div>
         <label className="vitals-select-label">
@@ -389,91 +483,89 @@ function FunnelCard({ distributions, redact = false, onOpenProfiles = null }) {
           </select>
         </label>
       </div>
-      {buckets.length === 0 ? (
-        <p className="muted">No buckets for this vital yet.</p>
-      ) : (
-        <div className="vitals-funnel-list">
-          {buckets.map((bucket, index) => {
-            const seen = Number(bucket.seen ?? 0)
-            const qualified = Number(bucket.qualified ?? 0)
-            const sent = Number(bucket.sent ?? 0)
-            const qualRate = rate(qualified, seen) ?? 0
-            const sentRate = rate(sent, seen) ?? 0
-            const canLink = Boolean(
-              selectedLabel &&
-                onOpenProfiles &&
-                bucket.value != null &&
-                String(bucket.value) !== '',
-            )
-            const Wrapper = canLink ? 'a' : 'div'
-            const wrapperProps = canLink
-              ? {
-                  className: 'vitals-funnel-row vitals-funnel-row-link',
-                  href: buildVitalProfilesUrl({
-                    vital: selectedLabel,
-                    value: bucket.value,
-                    scope: 'seen',
-                    redact,
-                  }),
-                  title: `View profiles where ${selectedLabel} is ${displayValue(bucket.value)}`,
-                  onClick: (event) =>
-                    handleVitalLinkClick(event, {
-                      vital: selectedLabel,
-                      value: bucket.value,
-                      scope: 'seen',
-                      onOpenProfiles,
-                    }),
+      <div className="vitals-funnel-layout">
+        <section className="vitals-subsection">
+          <h4 className="section-subtitle">Overall outcome funnel</h4>
+          {funnel ? (
+            <>
+              <Chart
+                option={funnel}
+                height={238}
+                ariaLabel={`Overall funnel: ${stages
+                  .map((stage) => `${stage.label} ${stage.value}`)
+                  .join(', ')}`}
+              />
+              <ChartDataTable
+                caption="Overall outcome funnel exact values"
+                columns={[
+                  { key: 'label', label: 'Stage' },
+                  { key: 'value', label: 'Profiles' },
+                  { key: 'rate', label: 'Of seen' },
+                ]}
+                rows={stages.map((stage) => ({
+                  ...stage,
+                  rate: stage.rate == null ? '—' : formatPercent(stage.rate),
+                }))}
+              />
+            </>
+          ) : (
+            <p className="muted">No outcome counts recorded yet.</p>
+          )}
+        </section>
+        <section className="vitals-subsection vitals-funnel-buckets">
+          <h4 className="section-subtitle">
+            {selectedLabel} buckets
+          </h4>
+          {bucketChart ? (
+            <>
+              <Chart
+                option={bucketChart}
+                height={Math.max(200, rows.length * 34 + 72)}
+                ariaLabel={`${selectedLabel} funnel buckets: ${rows
+                  .map(
+                    (row) =>
+                      `${row.label}, ${row.seen} seen, ${row.qualified} qualified, ${row.sent} sent`,
+                  )
+                  .join('; ')}`}
+                onSelect={(url) =>
+                  handleChartProfileSelect(url, onOpenProfiles)
                 }
-              : { className: 'vitals-funnel-row' }
-            return (
-              <Wrapper
-                key={`${bucket.value}-${index}`}
-                {...wrapperProps}
-              >
-                <div className="vitals-funnel-top">
-                  <span className="breakdown-name">
-                    {displayValue(bucket.value)}
-                  </span>
-                  <span className="vitals-funnel-counts tabular-nums">
-                    {seen} seen
-                    {seen > 0 && seen < LOW_BUCKET_THRESHOLD && (
-                      <span
-                        className="low-n-pill"
-                        title="Low sample: fewer than 3 profiles"
-                      >
-                        low N
-                      </span>
-                    )}
-                  </span>
-                </div>
-                <div className="vitals-funnel-rates tabular-nums">
-                  <span>
-                    Qualified <strong>{qualified}</strong> (
-                    {formatPercent(qualRate)})
-                  </span>
-                  <span>
-                    Sent <strong>{sent}</strong> ({formatPercent(sentRate)})
-                  </span>
-                </div>
-                <div className="vitals-rate-bars" aria-hidden="true">
-                  <div className="m3-progress-track vitals-rate-track">
-                    <div
-                      className="m3-progress-bar vitals-bar-qualified"
-                      style={{ width: `${qualRate * 100}%` }}
-                    />
-                  </div>
-                  <div className="m3-progress-track vitals-rate-track">
-                    <div
-                      className="m3-progress-bar vitals-bar-sent"
-                      style={{ width: `${sentRate * 100}%` }}
-                    />
-                  </div>
-                </div>
-              </Wrapper>
-            )
-          })}
-        </div>
-      )}
+              />
+              <ChartDataTable
+                caption={`${selectedLabel} funnel bucket exact values`}
+                columns={[
+                  {
+                    key: 'label',
+                    label: 'Bucket',
+                    render: (row) => (
+                      <VitalLink url={row._profileUrl}>
+                        {row.label}
+                        {row.lowSample ? ' · low N' : ''}
+                      </VitalLink>
+                    ),
+                  },
+                  { key: 'seen', label: 'Seen' },
+                  {
+                    key: 'qualified',
+                    label: 'Qualified (%)',
+                    render: (row) =>
+                      `${row.qualified} (${formatPercent(row.qualRate)})`,
+                  },
+                  {
+                    key: 'sent',
+                    label: 'Sent (%)',
+                    render: (row) =>
+                      `${row.sent} (${formatPercent(row.sentRate)})`,
+                  },
+                ]}
+                rows={rows}
+              />
+            </>
+          ) : (
+            <p className="muted">No buckets for this vital yet.</p>
+          )}
+        </section>
+      </div>
     </article>
   )
 }
@@ -482,6 +574,7 @@ function CooccurrenceCard({ pairs }) {
   const activePairs = (pairs || []).filter(
     (pair) => pair.cells && pair.cells.length > 0,
   )
+  const [selectedKey, setSelectedKey] = useState('')
   if (activePairs.length === 0) {
     return (
       <EmptyCard
@@ -490,86 +583,72 @@ function CooccurrenceCard({ pairs }) {
       />
     )
   }
+  const pairKey = (pair) => `${pair.first_vital}-${pair.second_vital}`
+  const selectedPair =
+    activePairs.find((pair) => pairKey(pair) === selectedKey) ||
+    activePairs[0]
+  const model = buildCooccurrenceModel(selectedPair)
+  const tokens = readChartTokens()
+  const option = model ? heatmapOption(model, tokens) : null
+  const rows = model
+    ? model.points.map((point) => ({
+        first: point.first,
+        second: point.second,
+        count: point.count,
+        qualified: point.qualified,
+        sent: point.sent,
+      }))
+    : []
   return (
     <article className="m3-card section-card vitals-card vitals-card-wide">
-      <CardHeader title="Co-occurrence" meta={`${activePairs.length} pairs`} />
-      {activePairs.map((pair) => {
-        const cells = pair.cells || []
-        const firstTotals = new Map()
-        const secondTotals = new Map()
-        for (const cell of cells) {
-          firstTotals.set(
-            cell.first,
-            (firstTotals.get(cell.first) || 0) + cell.count,
-          )
-          secondTotals.set(
-            cell.second,
-            (secondTotals.get(cell.second) || 0) + cell.count,
-          )
-        }
-        const firstValues = [...firstTotals.keys()].sort(
-          (a, b) =>
-            firstTotals.get(b) - firstTotals.get(a) ||
-            String(a).localeCompare(String(b)),
-        )
-        const secondValues = [...secondTotals.keys()].sort(
-          (a, b) =>
-            secondTotals.get(b) - secondTotals.get(a) ||
-            String(a).localeCompare(String(b)),
-        )
-        const cellMap = new Map(
-          cells.map((cell) => [`${cell.first}\u0000${cell.second}`, cell]),
-        )
-        return (
-          <div
-            className="vitals-matrix-block"
-            key={`${pair.first_vital}-${pair.second_vital}`}
-          >
-            <h4 className="section-subtitle">
-              {pair.first_vital} × {pair.second_vital}
-            </h4>
-            <div className="table-scroll">
-              <table className="vitals-matrix">
-                <thead>
-                  <tr>
-                    <th scope="col">{pair.first_vital}</th>
-                    {secondValues.map((value) => (
-                      <th scope="col" key={value}>
-                        {displayValue(value)}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {firstValues.map((first) => (
-                    <tr key={first}>
-                      <th scope="row">{displayValue(first)}</th>
-                      {secondValues.map((second) => {
-                        const cell = cellMap.get(`${first}\u0000${second}`)
-                        return (
-                          <td
-                            key={second}
-                            className={
-                              cell ? 'tabular-nums' : 'tabular-nums muted'
-                            }
-                            title={
-                              cell
-                                ? `Seen ${cell.count} · Qualified ${cell.qualified} · Sent ${cell.sent}`
-                                : undefined
-                            }
-                          >
-                            {cell ? cell.count : '·'}
-                          </td>
-                        )
-                      })}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )
-      })}
+      <div className="vitals-card-head vitals-card-head-wrap">
+        <CardHeader
+          title="Co-occurrence"
+          meta={`${activePairs.length} pairs`}
+        />
+        {activePairs.length > 1 && (
+          <label className="vitals-select-label">
+            <span className="sr-only">Select co-occurrence pair</span>
+            <select
+              className="vitals-select"
+              value={pairKey(selectedPair)}
+              onChange={(event) => setSelectedKey(event.target.value)}
+              aria-label="Select co-occurrence pair"
+            >
+              {activePairs.map((pair) => (
+                <option key={pairKey(pair)} value={pairKey(pair)}>
+                  {pair.first_vital} × {pair.second_vital}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+      </div>
+      {model ? (
+        <>
+          <h4 className="section-subtitle">
+            {selectedPair.first_vital} × {selectedPair.second_vital}
+          </h4>
+          <Chart
+            option={option}
+            height={Math.max(210, model.yValues.length * 40 + 100)}
+            ariaLabel={`${selectedPair.first_vital} by ${selectedPair.second_vital} co-occurrence heatmap`}
+          />
+          <ChartDataTable
+            caption={`${selectedPair.first_vital} by ${selectedPair.second_vital} co-occurrence exact values`}
+            columns={[
+              { key: 'first', label: selectedPair.first_vital },
+              { key: 'second', label: selectedPair.second_vital },
+              { key: 'count', label: 'Seen' },
+              { key: 'qualified', label: 'Qualified' },
+              { key: 'sent', label: 'Sent' },
+            ]}
+            rows={rows}
+          />
+        </>
+      ) : (
+        <p className="muted">No co-occurrence cells for this pair.</p>
+      )}
     </article>
   )
 }
@@ -584,9 +663,50 @@ function DriftCard({ drift }) {
       />
     )
   }
+  const series = buildDriftSeries(entries)
+  const tokens = readChartTokens()
+  const hasAge = series.some((entry) => entry.medianAge != null)
+  const hasCoverage = series.some((entry) => entry.coverageRate != null)
   return (
     <article className="m3-card section-card vitals-card vitals-card-wide">
       <CardHeader title="Per-run drift" meta={`${entries.length} runs`} />
+      {(hasAge || hasCoverage) && (
+        <div className="vitals-two-col">
+          {hasAge && (
+            <section className="vitals-subsection">
+              <h4 className="section-subtitle">Median age</h4>
+              <Chart
+                option={trendOption(series, 'medianAge', tokens, { unit: ' yr' })}
+                height={190}
+                ariaLabel={`Median age by run: ${series
+                  .map((entry) => `${entry.runId} ${entry.medianAge ?? 'no data'}`)
+                  .join(', ')}`}
+              />
+            </section>
+          )}
+          {hasCoverage && (
+            <section className="vitals-subsection">
+              <h4 className="section-subtitle">Vital coverage</h4>
+              <Chart
+                option={trendOption(series, 'coverageRate', tokens, {
+                  percent: true,
+                })}
+                height={190}
+                ariaLabel={`Coverage by run: ${series
+                  .map(
+                    (entry) =>
+                      `${entry.runId} ${
+                        entry.coverageRate == null
+                          ? 'no data'
+                          : formatPercent(entry.coverageRate)
+                      }`,
+                  )
+                  .join(', ')}`}
+              />
+            </section>
+          )}
+        </div>
+      )}
       <div className="table-scroll">
         <table className="compact-table vitals-drift-table">
           <thead>
@@ -633,21 +753,80 @@ function SenderCard({ sender, redact = false, onOpenProfiles = null }) {
   const ageGap = sender.age_gap
   const shared = sender.shared_languages
   const intent = sender.intent_overlap
+  const tokens = readChartTokens()
+  const bands = buildAgeGapBands(ageGap?.buckets)
+  const sharedEntries = activeBuckets(
+    { kind: 'single', buckets: shared?.matches || [] },
+    'seen',
+    6,
+  ).map((entry) =>
+    withProfileLink(
+      { ...entry, value: entry.active },
+      'Languages Spoken',
+      entry.value,
+      'seen',
+      redact,
+      onOpenProfiles,
+    ),
+  )
+  const intentEntries = activeBuckets(
+    { kind: 'single', buckets: intent?.matched_options || [] },
+    'seen',
+    6,
+  ).map((entry) =>
+    withProfileLink(
+      { ...entry, value: entry.active },
+      'Dating intentions',
+      entry.value,
+      'seen',
+      redact,
+      onOpenProfiles,
+    ),
+  )
+  const sharedRate = Number(shared?.rate || 0) * 100
+  const intentRate = Number(intent?.rate || 0) * 100
+  const sharedRows = [
+    {
+      label: 'Shared languages',
+      matched: shared?.matched_profiles ?? 0,
+      total: shared?.profiles_with_languages ?? 0,
+      rate: formatPercent(shared?.rate),
+    },
+  ]
+  const intentRows = [
+    {
+      label: 'Intent overlap',
+      matched: intent?.matched_profiles ?? 0,
+      total: intent?.profiles_with_intentions ?? 0,
+      rate: formatPercent(intent?.rate),
+    },
+  ]
   return (
     <article className="m3-card section-card vitals-card vitals-card-wide">
       <CardHeader title="Sender comparisons" meta="Configured sender" />
       <div className="vitals-sender-grid">
-        <section className="vitals-subsection">
+        <section className="vitals-subsection vitals-sender-age">
           <h4 className="section-subtitle">
             Age gap vs sender age {ageGap?.sender_age ?? '—'}
           </h4>
-          {ageGap?.buckets?.length ? (
-            <BucketBars
-              buckets={ageGap.buckets}
-              scope="seen"
-              limit={6}
-              preserveOrder
-            />
+          {bands.length ? (
+            <>
+              <Chart
+                option={divergingAgeGapOption(bands, tokens)}
+                height={222}
+                ariaLabel={`Age gap vs sender age ${ageGap?.sender_age ?? ''}: ${bands
+                  .map((band) => `${band.label} ${band.value}`)
+                  .join(', ')}`}
+              />
+              <ChartDataTable
+                caption="Sender age gap exact values"
+                columns={[
+                  { key: 'label', label: 'Band' },
+                  { key: 'value', label: 'Profiles' },
+                ]}
+                rows={bands}
+              />
+            </>
           ) : (
             <p className="muted">No profile ages recorded yet.</p>
           )}
@@ -671,15 +850,52 @@ function SenderCard({ sender, redact = false, onOpenProfiles = null }) {
               ))}
             </p>
           )}
-          {shared?.matches?.length ? (
-            <BucketBars
-              buckets={shared.matches}
-              scope="seen"
-              limit={6}
-              vital="Languages Spoken"
-              redact={redact}
-              onOpenProfiles={onOpenProfiles}
-            />
+          <Chart
+            option={gaugeOption(sharedRate, tokens, {
+              label: 'Shared languages',
+            })}
+            height={154}
+            ariaLabel={`Shared languages overlap ${formatPercent(shared?.rate)}`}
+          />
+          <ChartDataTable
+            caption="Shared language overlap exact values"
+            columns={[
+              { key: 'label', label: 'Metric' },
+              { key: 'matched', label: 'Matched' },
+              { key: 'total', label: 'With languages' },
+              { key: 'rate', label: 'Rate' },
+            ]}
+            rows={sharedRows}
+          />
+          {sharedEntries.length > 0 ? (
+            <>
+              <Chart
+                option={lollipopOption(sharedEntries, tokens)}
+                height={Math.max(112, sharedEntries.length * 34 + 24)}
+                ariaLabel={`Shared languages: ${sharedEntries
+                  .map((entry) => `${entry.label} ${entry.value}`)
+                  .join(', ')}`}
+                onSelect={(url) =>
+                  handleChartProfileSelect(url, onOpenProfiles)
+                }
+              />
+              <ChartDataTable
+                caption="Shared language match counts"
+                columns={[
+                  {
+                    key: 'label',
+                    label: 'Language',
+                    render: (row) => (
+                      <VitalLink url={row._profileUrl}>
+                        {row.label}
+                      </VitalLink>
+                    ),
+                  },
+                  { key: 'value', label: 'Profiles' },
+                ]}
+                rows={sharedEntries}
+              />
+            </>
           ) : (
             <p className="muted">No shared languages recorded yet.</p>
           )}
@@ -693,15 +909,50 @@ function SenderCard({ sender, redact = false, onOpenProfiles = null }) {
           <p className="muted vitals-card-note">
             Looking for: {displayValue(intent?.sender_looking_for)}
           </p>
-          {intent?.matched_options?.length ? (
-            <BucketBars
-              buckets={intent.matched_options}
-              scope="seen"
-              limit={6}
-              vital="Dating intentions"
-              redact={redact}
-              onOpenProfiles={onOpenProfiles}
-            />
+          <Chart
+            option={gaugeOption(intentRate, tokens, { label: 'Intent overlap' })}
+            height={154}
+            ariaLabel={`Intent overlap ${formatPercent(intent?.rate)}`}
+          />
+          <ChartDataTable
+            caption="Intent overlap exact values"
+            columns={[
+              { key: 'label', label: 'Metric' },
+              { key: 'matched', label: 'Matched' },
+              { key: 'total', label: 'With intentions' },
+              { key: 'rate', label: 'Rate' },
+            ]}
+            rows={intentRows}
+          />
+          {intentEntries.length > 0 ? (
+            <>
+              <Chart
+                option={lollipopOption(intentEntries, tokens)}
+                height={Math.max(112, intentEntries.length * 34 + 24)}
+                ariaLabel={`Matching intentions: ${intentEntries
+                  .map((entry) => `${entry.label} ${entry.value}`)
+                  .join(', ')}`}
+                onSelect={(url) =>
+                  handleChartProfileSelect(url, onOpenProfiles)
+                }
+              />
+              <ChartDataTable
+                caption="Intent overlap match counts"
+                columns={[
+                  {
+                    key: 'label',
+                    label: 'Intention',
+                    render: (row) => (
+                      <VitalLink url={row._profileUrl}>
+                        {row.label}
+                      </VitalLink>
+                    ),
+                  },
+                  { key: 'value', label: 'Profiles' },
+                ]}
+                rows={intentEntries}
+              />
+            </>
           ) : (
             <p className="muted">No matching dating intentions yet.</p>
           )}
@@ -717,6 +968,62 @@ function JobsCard({ jobs, scope, redact = false, onOpenProfiles = null }) {
   if (values.length === 0 && keywords.length === 0) {
     return <EmptyCard title="Top jobs" text="No job values recorded yet." />
   }
+  const tokens = readChartTokens()
+  const prepared = buildJobsEntries(jobs, scope, MAX_JOB_VALUES)
+  const valueEntries = prepared.values.map((entry) =>
+    withProfileLink(
+      { ...entry, value: entry.active },
+      'Job',
+      entry.value,
+      scope,
+      redact,
+      onOpenProfiles,
+    ),
+  )
+  const keywordEntries = buildJobsEntries(
+    jobs,
+    scope,
+    MAX_JOB_KEYWORDS,
+  ).keywords.map((entry) => ({ ...entry, value: entry.active }))
+  const renderPanel = (title, entries, filterable) => (
+    <section className="vitals-subsection">
+      <h4 className="section-subtitle">{title}</h4>
+      {entries.length ? (
+        <>
+          <Chart
+            option={treemapOption(entries, tokens)}
+            height={246}
+            ariaLabel={`${title}: ${entries
+              .map((entry) => `${entry.label} ${entry.value}`)
+              .join(', ')}`}
+            onSelect={(url) => handleChartProfileSelect(url, onOpenProfiles)}
+          />
+          <ChartDataTable
+            caption={`${title} exact values`}
+            columns={[
+              {
+                key: 'label',
+                label: 'Term',
+                render: (row) =>
+                  filterable ? (
+                    <VitalLink url={row._profileUrl}>{row.label}</VitalLink>
+                  ) : (
+                    row.label
+                  ),
+              },
+              { key: 'value', label: 'Active' },
+              { key: 'seen', label: 'Seen' },
+            ]}
+            rows={entries}
+          />
+        </>
+      ) : (
+        <p className="muted">
+          No {scope === 'seen' ? '' : `${scope} `}values recorded yet.
+        </p>
+      )}
+    </section>
+  )
   return (
     <article className="m3-card section-card vitals-card vitals-card-wide">
       <CardHeader
@@ -724,33 +1031,8 @@ function JobsCard({ jobs, scope, redact = false, onOpenProfiles = null }) {
         meta={`${values.length} values · ${keywords.length} keywords`}
       />
       <div className="vitals-two-col">
-        <section className="vitals-subsection">
-          <h4 className="section-subtitle">Values</h4>
-          {values.length ? (
-            <BucketBars
-              buckets={values}
-              scope={scope}
-              limit={MAX_JOB_VALUES}
-              vital="Job"
-              redact={redact}
-              onOpenProfiles={onOpenProfiles}
-            />
-          ) : (
-            <p className="muted">No job values recorded yet.</p>
-          )}
-        </section>
-        <section className="vitals-subsection">
-          <h4 className="section-subtitle">Keywords</h4>
-          {keywords.length ? (
-            <BucketBars
-              buckets={keywords}
-              scope={scope}
-              limit={MAX_JOB_KEYWORDS}
-            />
-          ) : (
-            <p className="muted">No job keywords recorded yet.</p>
-          )}
-        </section>
+        {renderPanel('Values', valueEntries, true)}
+        {renderPanel('Keywords', keywordEntries, false)}
       </div>
     </article>
   )
@@ -768,30 +1050,38 @@ function CoverageCard({ coverage }) {
       />
     )
   }
+  const charted = buildCoverageModel(coverage, 8)
+  const tokens = readChartTokens()
   return (
     <article className="m3-card section-card vitals-card">
       <CardHeader
         title="Vital coverage"
         meta={`${entries.length} canonical dimensions`}
       />
-      <div className="vitals-coverage-list">
-        {entries.map((entry) => (
-          <div className="vitals-coverage-row" key={entry.label}>
-            <div className="vitals-bucket-row">
-              <span className="vitals-bucket-name">{entry.label}</span>
-              <span className="vitals-bucket-figures tabular-nums">
-                {entry.count}/{entry.total} · {formatPercent(entry.rate)}
-              </span>
-            </div>
-            <div className="m3-progress-track vitals-track">
-              <div
-                className="m3-progress-bar vitals-bar-coverage"
-                style={{ width: `${(entry.rate || 0) * 100}%` }}
-              />
-            </div>
-          </div>
-        ))}
-      </div>
+      {charted.length ? (
+        <Chart
+          option={radialCoverageOption(charted, tokens)}
+          height={330}
+          ariaLabel={`Vital coverage: ${charted
+            .map((entry) => `${entry.label} ${formatPercent(entry.rate)}`)
+            .join(', ')}`}
+        />
+      ) : (
+        <p className="muted">No vital coverage recorded yet.</p>
+      )}
+      <ChartDataTable
+        caption="Vital coverage exact values"
+        columns={[
+          { key: 'label', label: 'Dimension' },
+          {
+            key: 'count',
+            label: 'Coverage',
+            render: (row) =>
+              `${row.count}/${row.total} · ${formatPercent(row.rate)}`,
+          },
+        ]}
+        rows={entries}
+      />
     </article>
   )
 }
@@ -804,10 +1094,12 @@ function QualityCard({ quality, profileCount }) {
   )
   const completeness = quality?.completeness || []
   const perRun = quality?.per_run || []
-  const maxCompleteness = Math.max(
-    ...completeness.map((entry) => entry.profiles),
-    1,
+  const completenessEntries = buildCompletenessEntries(completeness)
+  const completenessTotal = completenessEntries.reduce(
+    (sum, entry) => sum + entry.value,
+    0,
   )
+  const tokens = readChartTokens()
   return (
     <article className="m3-card section-card vitals-card">
       <CardHeader
@@ -848,30 +1140,29 @@ function QualityCard({ quality, profileCount }) {
         <h4 className="section-subtitle">
           Completeness ({profileCount} profiles)
         </h4>
-        {completeness.length === 0 ? (
+        {completenessEntries.length === 0 ? (
           <p className="muted">No profile records yet.</p>
         ) : (
-          <div className="vitals-completeness-list">
-            {completeness.map((entry) => (
-              <div
-                className="vitals-completeness-row"
-                key={entry.vitals_count}
-              >
-                <span className="vitals-bucket-figures tabular-nums">
-                  {entry.vitals_count} vitals · {entry.profiles} profile
-                  {entry.profiles === 1 ? '' : 's'}
-                </span>
-                <div className="m3-progress-track vitals-track">
-                  <div
-                    className="m3-progress-bar vitals-bar-coverage"
-                    style={{
-                      width: `${(entry.profiles / maxCompleteness) * 100}%`,
-                    }}
-                  />
-                </div>
-              </div>
-            ))}
-          </div>
+          <>
+            <Chart
+              option={donutOption(completenessEntries, tokens, {
+                centerLabel: completenessTotal,
+                centerSub: 'profiles',
+              })}
+              height={224}
+              ariaLabel={`Vital completeness: ${completenessEntries
+                .map((entry) => `${entry.label} ${entry.value}`)
+                .join(', ')}`}
+            />
+            <ChartDataTable
+              caption="Vital completeness distribution"
+              columns={[
+                { key: 'label', label: 'Vitals recorded' },
+                { key: 'value', label: 'Profiles' },
+              ]}
+              rows={completenessEntries}
+            />
+          </>
         )}
       </div>
       <details className="m3-details vitals-quality-details">
@@ -1109,6 +1400,7 @@ export default function ProfileVitals({
           <VitalsGroup id={SECTION_IDS.vitalsFunnel} title="Funnel by vital">
             <FunnelCard
               distributions={distributions}
+              outcomeCounts={data.outcome_counts}
               redact={redact}
               onOpenProfiles={onOpenProfiles}
             />

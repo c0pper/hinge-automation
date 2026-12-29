@@ -323,6 +323,7 @@ p {
 #overview-kpis,
 #overview-breakdowns,
 #overview-extraction,
+#overview-run-comparison,
 #overview-vitals,
 #overview-runs,
 #vitals-age-height-gender,
@@ -687,6 +688,106 @@ p {
   display: grid;
   grid-template-columns: 1fr;
   gap: 1rem;
+}
+
+.chart-card {
+  min-width: 0;
+}
+
+.chart-canvas {
+  width: 100%;
+  min-width: 0;
+}
+
+.chart-canvas svg {
+  display: block;
+  max-width: 100%;
+}
+
+.chart-note {
+  margin: -0.45rem 0 0.35rem;
+  font-size: 0.78rem;
+}
+
+.chart-data-details {
+  margin-top: 0.55rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.chart-data-details summary {
+  cursor: pointer;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.chart-data-details summary:hover,
+.chart-data-details summary:focus-visible {
+  color: var(--md-sys-color-primary);
+}
+
+.chart-data-details .table-scroll {
+  margin-top: 0.55rem;
+}
+
+.chart-data-table {
+  min-width: 320px;
+}
+
+.chart-data-table td,
+.chart-data-table th {
+  font-size: 0.75rem;
+}
+
+.vitals-chart-link {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: color-mix(
+    in srgb,
+    var(--md-sys-color-primary) 55%,
+    transparent
+  );
+  text-underline-offset: 2px;
+}
+
+.vitals-chart-link:hover {
+  color: var(--md-sys-color-primary);
+}
+
+.vitals-chart-link:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.extraction-layout {
+  display: grid;
+  grid-template-columns: minmax(170px, 0.75fr) minmax(0, 2fr);
+  gap: 1rem;
+  align-items: center;
+}
+
+.extraction-gauge {
+  min-width: 0;
+}
+
+.vitals-funnel-layout {
+  display: grid;
+  grid-template-columns: minmax(240px, 0.8fr) minmax(0, 1.6fr);
+  gap: 1.25rem;
+  align-items: start;
+}
+
+.vitals-funnel-buckets {
+  min-width: 0;
+}
+
+@media (max-width: 760px) {
+  .extraction-layout,
+  .vitals-funnel-layout {
+    grid-template-columns: 1fr;
+  }
 }
 
 .section-card {
@@ -2004,6 +2105,10 @@ td {
   flex-direction: column;
   gap: 0.55rem;
   min-width: 0;
+}
+
+.vitals-sender-age {
+  grid-column: 1 / -1;
 }
 
 .vitals-chip-row {

@@ -2,6 +2,7 @@ export const SECTION_IDS = Object.freeze({
   kpis: 'overview-kpis',
   breakdowns: 'overview-breakdowns',
   extraction: 'overview-extraction',
+  runComparison: 'overview-run-comparison',
   vitals: 'overview-vitals',
   vitalsAgeHeightGender: 'vitals-age-height-gender',
   vitalsIdentityIntent: 'vitals-identity-intent',
@@ -45,6 +46,7 @@ export function buildOverviewNavItems(vitals) {
     { id: SECTION_IDS.kpis, label: 'KPIs' },
     { id: SECTION_IDS.breakdowns, label: 'Metric Breakdowns' },
     { id: SECTION_IDS.extraction, label: 'Extraction' },
+    { id: SECTION_IDS.runComparison, label: 'Run comparison' },
     {
       id: SECTION_IDS.vitals,
       label: 'Profile Vitals',
