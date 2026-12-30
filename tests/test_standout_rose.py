@@ -23,6 +23,7 @@ from tests.fixtures import (
     standout_profile_nodes,
     standouts_carousel_nodes,
     standouts_end_nodes,
+    vitals_nodes,
 )
 
 
@@ -257,6 +258,32 @@ class StandoutRoseRunnerTests(unittest.TestCase):
             driver, config, sleep=clock.sleep, clock=clock, **kwargs
         )
         return result, clock
+
+    def test_age_hard_rule_excludes_standout_candidate_before_selection(self):
+        cards = cards_three()
+        cards[0]["extra_prompt_nodes"] = vitals_nodes(
+            [("Age", "36")], y=980
+        )
+        driver = StandoutFlowDriver(cards, roses=1)
+        selector = FakeStandoutSelector(selected_id="c1")
+        config = make_config(
+            max_likes=1, openers=(opener_example("Ma sei mio padre"),)
+        )
+        result, _ = self.run_with_clock(
+            driver,
+            config,
+            standout_selector=selector,
+            ranker=FakeRanker(),
+        )
+        self.assertEqual(len(selector.calls), 1)
+        self.assertEqual(len(selector.calls[0]["profiles"]), 2)
+        self.assertEqual(
+            [profile.name for profile in selector.calls[0]["profiles"]],
+            ["Ilaria", "Giulia"],
+        )
+        self.assertEqual(result.rose_candidates_scanned, 3)
+        self.assertEqual(result.rose_candidates_eligible, 2)
+        self.assertEqual(result.roses_sent, 1)
 
     def test_rose_is_prioritized_on_selected_standout_then_discover_runs(self):
         driver = StandoutFlowDriver(cards_three(), roses=1)

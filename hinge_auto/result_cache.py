@@ -535,7 +535,7 @@ class CachedCompatibilityEvaluator:
     def evaluate(
         self, profile: profile_mod.Profile, *, sender: Any
     ) -> compatibility_mod.CompatibilityResult:
-        hard = compatibility_mod.evaluate_hard_rule(profile)
+        hard = compatibility_mod.evaluate_hard_rule(profile, sender=sender)
         if hard is not None:
             return hard
         key = compatibility_key(

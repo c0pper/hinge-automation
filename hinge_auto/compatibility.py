@@ -6,8 +6,10 @@ import json
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
+from hinge_auto import openers as openers_mod
 from hinge_auto import profile as profile_mod
 from hinge_auto import ranker as ranker_mod
+from hinge_auto import vitals as vitals_mod
 
 ALLOWED_VERDICTS = frozenset({"compatible", "incompatible", "unclear"})
 VERDICT_COMPATIBLE = "compatible"
@@ -25,6 +27,7 @@ _HARD_RULE_VITALS = {
     "marijuana": "Marijuana",
 }
 _HARD_RULE_REJECT_VALUE = "yes"
+MAX_AGE_ABOVE_SENDER = 2
 
 
 class CompatibilityError(RuntimeError):
@@ -134,30 +137,65 @@ def _normalize_value(value: Any) -> str:
     return " ".join(str(value).split()).casefold()
 
 
+def _sender_age(sender: Any) -> int | None:
+    if sender is None:
+        return None
+    if isinstance(sender, Mapping):
+        return openers_mod.resolve_sender_age(sender)
+    age = getattr(sender, "age", None)
+    if isinstance(age, bool) or not isinstance(age, int) or age < 0:
+        return None
+    return age
+
+
 def evaluate_hard_rule(
     profile: profile_mod.Profile,
+    sender: Any = None,
 ) -> CompatibilityResult | None:
-    """Return a deterministic incompatible result for substance-use Yes values."""
-    evidence: list[str] = []
+    """Return deterministic incompatibility for substance use and age gap."""
+    substance_evidence: list[str] = []
+    age_evidence: list[str] = []
+    sender_age = _sender_age(sender)
+    max_age = (
+        sender_age + MAX_AGE_ABOVE_SENDER if sender_age is not None else None
+    )
     for vital in profile.vitals:
-        canonical = _HARD_RULE_VITALS.get(_normalize_label(vital.label))
-        if canonical is None:
+        label = _normalize_label(vital.label)
+        canonical = _HARD_RULE_VITALS.get(label)
+        if canonical is not None:
+            if _normalize_value(vital.value) != _HARD_RULE_REJECT_VALUE:
+                continue
+            entry = f"{canonical}: Yes"
+            if entry not in substance_evidence:
+                substance_evidence.append(entry)
             continue
-        if _normalize_value(vital.value) != _HARD_RULE_REJECT_VALUE:
-            continue
-        entry = f"{canonical}: Yes"
-        if entry not in evidence:
-            evidence.append(entry)
+        if label == "age" and max_age is not None:
+            age = vitals_mod.parse_age(vital.value)
+            if age is None or age <= max_age:
+                continue
+            entry = f"Age: {age} (max {max_age})"
+            if entry not in age_evidence:
+                age_evidence.append(entry)
+    evidence = substance_evidence + age_evidence
     if not evidence:
         return None
+    reasons: list[str] = []
+    if substance_evidence:
+        reasons.append(
+            "Substance-use hard rule rejected the profile: "
+            + ", ".join(substance_evidence)
+        )
+    if age_evidence:
+        reasons.append(
+            f"Age hard rule rejected the profile: age exceeds sender age "
+            f"{sender_age} by more than {MAX_AGE_ABOVE_SENDER} years "
+            f"(max age {max_age})"
+        )
     return CompatibilityResult(
         source=SOURCE_HARD_RULE,
         verdict=VERDICT_INCOMPATIBLE,
         evidence=tuple(evidence),
-        reason=(
-            "Substance-use hard rule rejected the profile: "
-            + ", ".join(evidence)
-        ),
+        reason="; ".join(reasons),
     )
 
 
@@ -526,7 +564,7 @@ class ProfileCompatibilityEvaluator:
     def evaluate(
         self, profile: profile_mod.Profile, *, sender: Any
     ) -> CompatibilityResult:
-        hard = evaluate_hard_rule(profile)
+        hard = evaluate_hard_rule(profile, sender=sender)
         if hard is not None:
             return hard
         prompt = build_compatibility_prompt(profile, sender, self.soft)

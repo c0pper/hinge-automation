@@ -95,7 +95,7 @@
   ],
   "sender": {
     "gender": "male",
-    "age": 33,
+    "birth_year": 1993,
     "city_or_neighbourhood": "Quartieri spagnoli",
     "languages": [
       "Italiano",

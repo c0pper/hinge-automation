@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import unittest
+from datetime import date
 from pathlib import Path
 
 from hinge_auto import runner
@@ -319,10 +320,12 @@ class ConfigOpenerTests(unittest.TestCase):
 class ConfigSenderTests(unittest.TestCase):
     def test_shipped_sender_persona_is_valid_and_preserved(self):
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(data["sender"].get("birth_year"), 1993)
+        self.assertNotIn("age", data["sender"])
         config = runner.config_from_dict(data)
         sender = config.sender
         self.assertEqual(sender.gender, "male")
-        self.assertEqual(sender.age, 33)
+        self.assertEqual(sender.age, date.today().year - 1993)
         self.assertEqual(sender.city_or_neighbourhood, "Quartieri spagnoli")
         self.assertEqual(
             sender.languages,
@@ -374,6 +377,36 @@ class ConfigSenderTests(unittest.TestCase):
             sample_sender(age=True),
             sample_sender(age=-1),
             sample_sender(age="33"),
+            sample_sender(birth_year=1993),
+            {
+                key: value
+                for key, value in sample_sender().items()
+                if key != "age"
+            },
+            {
+                **{
+                    key: value
+                    for key, value in sample_sender().items()
+                    if key != "age"
+                },
+                "birth_year": True,
+            },
+            {
+                **{
+                    key: value
+                    for key, value in sample_sender().items()
+                    if key != "age"
+                },
+                "birth_year": "1993",
+            },
+            {
+                **{
+                    key: value
+                    for key, value in sample_sender().items()
+                    if key != "age"
+                },
+                "birth_year": date.today().year + 1,
+            },
             sample_sender(city_or_neighbourhood=" "),
             sample_sender(languages=[]),
             sample_sender(languages="Italiano"),
@@ -410,6 +443,16 @@ class ConfigSenderTests(unittest.TestCase):
                     sender["hooks"] = bad
                 with self.assertRaises(runner.ConfigError):
                     runner.config_from_dict(base_config(sender=sender))
+
+    def test_birth_year_computes_sender_age(self):
+        sender = sample_sender()
+        sender.pop("age")
+        sender["birth_year"] = 1993
+        config = runner.config_from_dict(base_config(sender=sender))
+        self.assertEqual(config.sender.age, date.today().year - 1993)
+        self.assertEqual(
+            config.sender.to_payload()["age"], date.today().year - 1993
+        )
 
     def test_empty_never_mention_list_is_allowed(self):
         config = runner.config_from_dict(

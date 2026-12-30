@@ -86,7 +86,7 @@ In dry-run mode the system SHALL generate and print the opener for the selected 
 - **THEN** it prints `Stop reason: opener_generation_failed`, exits non-zero, and issues no action input
 
 ### Requirement: Sender persona configuration
-The system SHALL require a `sender` persona object in configuration with gender, age, city or neighbourhood, languages, job or study, looking_for, interests, bio, hooks, tone, emoji policy, detail-use policy, and no-go topics, and SHALL reject missing or malformed values at startup. The persona, including hooks, SHALL be passed to the opener writer as background voice context.
+The system SHALL require a `sender` persona object in configuration with gender, age or birth_year (exactly one, deriving age from the current calendar year when birth_year is configured), city or neighbourhood, languages, job or study, looking_for, interests, bio, hooks, tone, emoji policy, detail-use policy, and no-go topics, and SHALL reject missing or malformed values at startup. The persona, including hooks, SHALL be passed to the opener writer as background voice context with the resolved age.
 
 #### Scenario: Missing or malformed sender persona is rejected
 - **WHEN** the configuration omits the sender persona or provides invalid field types or values

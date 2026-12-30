@@ -10,7 +10,7 @@ sender context.
 ## Requirements
 
 ### Requirement: Compatibility gate ordering and hard substance-use rule
-After Campania location qualification and before prompt ranking, the system SHALL evaluate a deterministic compatibility rule: a profile whose `Drugs` or `Marijuana` vital is `Yes` SHALL skip without a compatibility model call, ranking, opener generation, or like. Values `No` and `Sometimes` SHALL pass, and a missing vital SHALL NOT hard-skip and SHALL proceed to model fit evaluation.
+After Campania location qualification and before prompt ranking, the system SHALL evaluate a deterministic compatibility rule: a profile whose `Drugs` or `Marijuana` vital is `Yes`, or whose parsed `Age` vital is more than 2 years above the configured sender age, SHALL skip without a compatibility model call, ranking, opener generation, or like. Values `No` and `Sometimes` SHALL pass, and a missing or invalid vital SHALL NOT hard-skip and SHALL proceed to model fit evaluation.
 
 #### Scenario: Drugs vital is Yes
 - **WHEN** a location-qualified profile has `Drugs` = `Yes`
@@ -20,12 +20,20 @@ After Campania location qualification and before prompt ranking, the system SHAL
 - **WHEN** a location-qualified profile has `Marijuana` = `Yes`
 - **THEN** the system skips the profile without calling any compatibility, ranking, or opener model and sends no like
 
+#### Scenario: Age is more than two years above the sender
+- **WHEN** the configured sender is age 33 and a location-qualified profile has `Age` = `36`
+- **THEN** the system hard-skips the profile without calling any compatibility, ranking, or opener model and sends no like
+
+#### Scenario: Age within two years above the sender passes
+- **WHEN** the configured sender is age 33 and a location-qualified profile has `Age` = `35`
+- **THEN** the profile is not hard-skipped and proceeds to model fit evaluation
+
 #### Scenario: No or Sometimes passes the hard rule
 - **WHEN** a location-qualified profile has `Drugs` = `No` and `Marijuana` = `Sometimes`
 - **THEN** the profile is not hard-skipped and proceeds to model fit evaluation
 
-#### Scenario: Missing substance-use vital defers to the model
-- **WHEN** a location-qualified profile has neither a `Drugs` nor a `Marijuana` vital
+#### Scenario: Missing or invalid vital defers to the model
+- **WHEN** a location-qualified profile lacks a `Drugs` or `Marijuana` vital, or lacks a valid `Age` vital
 - **THEN** the profile is not hard-skipped and proceeds to model fit evaluation
 
 ### Requirement: Model compatibility input
@@ -93,7 +101,7 @@ When the compatibility model is unavailable, times out, or returns a rejected re
 - **THEN** the run logs the `invalid response` failure category and continues to ranking and the like flow
 
 ### Requirement: Compatibility configuration
-The system SHALL require a `compatibility` configuration object with exactly `model` (non-empty OpenCode model identifier), `timeout_sec` (positive number), and `soft` (list of non-empty strings that may be empty). Missing, malformed, unknown, or invalid compatibility settings SHALL fail startup with a configuration error before any device interaction.
+The system SHALL require a `compatibility` configuration object with exactly `model` (non-empty OpenCode model identifier), `timeout_sec` (positive number), and `soft` (list of non-empty strings that may be empty). The system SHALL require a sender `age` (non-negative integer) or `birth_year` (integer from 1900 through the current year, exactly one of the two), deriving sender age for hard rules as current calendar year minus `birth_year` when supplied. Missing, malformed, unknown, or invalid compatibility or sender age settings SHALL fail startup with a configuration error before any device interaction.
 
 #### Scenario: Missing compatibility configuration is rejected
 - **WHEN** configuration omits the `compatibility` object

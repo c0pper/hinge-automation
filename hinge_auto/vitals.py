@@ -8,6 +8,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
+from hinge_auto import openers as openers_mod
 from hinge_auto.location import canonical_place_display
 from hinge_auto.vital_labels import (
     VITAL_CANONICAL_ALIASES,
@@ -186,8 +187,8 @@ def sender_context_from_config(config: Any) -> SenderContext | None:
     sender = config.get("sender")
     if not isinstance(sender, Mapping):
         return None
-    age = sender.get("age")
-    if isinstance(age, bool) or not isinstance(age, int) or age < 0:
+    age = openers_mod.resolve_sender_age(sender)
+    if age is None:
         return None
     raw_languages = sender.get("languages")
     if not isinstance(raw_languages, (list, tuple)):

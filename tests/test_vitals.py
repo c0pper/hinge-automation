@@ -473,6 +473,26 @@ class AggregationTests(unittest.TestCase):
                 looking_for="Long-term relationship",
             ),
         )
+        from datetime import date
+
+        birth_year_config = {
+            "sender": {
+                "birth_year": 1993,
+                "languages": ["English", "Italian"],
+                "looking_for": "Long-term relationship",
+            }
+        }
+        from_birth_year = vitals.sender_context_from_config(
+            birth_year_config
+        )
+        self.assertEqual(
+            from_birth_year,
+            vitals.SenderContext(
+                age=date.today().year - 1993,
+                languages=("English", "Italian"),
+                looking_for="Long-term relationship",
+            ),
+        )
         self.assertIsNone(vitals.sender_context_from_config({}))
         self.assertIsNone(
             vitals.sender_context_from_config({"sender": {"age": True}})

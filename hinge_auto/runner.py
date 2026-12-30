@@ -2259,7 +2259,9 @@ class Runner:
                             f"({self._elapsed(q_started):.2f}s)"
                         )
                         if qualification.qualified:
-                            hard = compatibility_mod.evaluate_hard_rule(profile)
+                            hard = compatibility_mod.evaluate_hard_rule(
+                                profile, sender=self.config.sender
+                            )
                             if hard is not None:
                                 self._log(
                                     f"Standouts #{card_index + 1} {label}: "

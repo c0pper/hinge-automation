@@ -948,13 +948,15 @@ class CachedCompatibilityEvaluatorTests(unittest.TestCase):
     def test_hard_rule_bypasses_cache_and_model(self):
         inner = FakeCompatibilityInner()
         wrapped = self._wrapped(inner)
-        profile = replace(
-            self.profile,
-            vitals=(profile_mod.Vital("Drugs", "Yes"),),
-        )
-        result = wrapped.evaluate(profile, sender=self.sender)
-        self.assertEqual(result.source, "hard_rule")
-        self.assertEqual(result.verdict, "incompatible")
+        for vitals in (
+            (profile_mod.Vital("Drugs", "Yes"),),
+            (profile_mod.Vital("Age", "36"),),
+        ):
+            with self.subTest(vitals=vitals):
+                profile = replace(self.profile, vitals=vitals)
+                result = wrapped.evaluate(profile, sender=self.sender)
+                self.assertEqual(result.source, "hard_rule")
+                self.assertEqual(result.verdict, "incompatible")
         self.assertEqual(inner.calls, [])
         self.assertEqual(_cache_keys(self.artifacts, "compatibility"), [])
 

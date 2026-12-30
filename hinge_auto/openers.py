@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Sequence
+from datetime import date
+from typing import Any, Mapping, Sequence
 
 from hinge_auto import profile as profile_mod
 
@@ -29,6 +30,9 @@ SENDER_PERSONA_KEYS = frozenset(
         "never_mention",
     }
 )
+SENDER_PERSONA_ALLOWED_KEYS = SENDER_PERSONA_KEYS | {"birth_year"}
+SENDER_PERSONA_REQUIRED_KEYS = SENDER_PERSONA_KEYS - {"age"}
+MIN_BIRTH_YEAR = 1900
 
 
 class InvalidOpenerResponse(ValueError):
@@ -148,27 +152,74 @@ def parse_opener_examples(value: Any) -> tuple[OpenerExample, ...]:
     return tuple(examples)
 
 
+def sender_age_from_birth_year(
+    birth_year: int, *, year: int | None = None
+) -> int:
+    """Derive an integer age from a birth year and the current calendar year."""
+    current_year = date.today().year if year is None else year
+    return current_year - birth_year
+
+
+def resolve_sender_age(sender: Mapping[str, Any]) -> int | None:
+    """Return the sender age from an age or birth_year mapping, if valid."""
+    if "birth_year" in sender:
+        birth_year = sender.get("birth_year")
+        if (
+            isinstance(birth_year, bool)
+            or not isinstance(birth_year, int)
+            or birth_year < MIN_BIRTH_YEAR
+            or birth_year > date.today().year
+        ):
+            return None
+        return sender_age_from_birth_year(birth_year)
+    age = sender.get("age")
+    if isinstance(age, bool) or not isinstance(age, int) or age < 0:
+        return None
+    return age
+
+
 def parse_sender_persona(value: Any) -> SenderPersona:
     """Strictly validate the configured sender persona object."""
     if not isinstance(value, dict):
         raise ValueError("config.sender must be an object")
     keys = set(value)
-    if keys != SENDER_PERSONA_KEYS:
-        missing = sorted(SENDER_PERSONA_KEYS - keys)
-        extra = sorted(keys - SENDER_PERSONA_KEYS)
+    if not SENDER_PERSONA_REQUIRED_KEYS <= keys <= SENDER_PERSONA_ALLOWED_KEYS:
+        missing = sorted(SENDER_PERSONA_REQUIRED_KEYS - keys)
+        extra = sorted(keys - SENDER_PERSONA_ALLOWED_KEYS)
         details = []
         if missing:
             details.append("missing " + ", ".join(missing))
         if extra:
             details.append("unknown " + ", ".join(extra))
         raise ValueError(
-            "config.sender must have exactly the required keys ("
-            + "; ".join(details)
-            + ")"
+            "config.sender must contain the required keys and only age or "
+            "birth_year (" + "; ".join(details) + ")"
         )
-    age = value.get("age")
-    if isinstance(age, bool) or not isinstance(age, int) or age < 0:
-        raise ValueError("config.sender.age must be a non-negative integer")
+    has_age = "age" in value
+    has_birth_year = "birth_year" in value
+    if has_age == has_birth_year:
+        raise ValueError(
+            "config.sender must contain exactly one of age or birth_year"
+        )
+    if has_birth_year:
+        birth_year = value.get("birth_year")
+        if (
+            isinstance(birth_year, bool)
+            or not isinstance(birth_year, int)
+            or birth_year < MIN_BIRTH_YEAR
+            or birth_year > date.today().year
+        ):
+            raise ValueError(
+                "config.sender.birth_year must be an integer between "
+                f"{MIN_BIRTH_YEAR} and the current year"
+            )
+        age = sender_age_from_birth_year(birth_year)
+    else:
+        age = value.get("age")
+        if isinstance(age, bool) or not isinstance(age, int) or age < 0:
+            raise ValueError(
+                "config.sender.age must be a non-negative integer"
+            )
 
     def text(key: str) -> str:
         return _non_empty_string(value.get(key), field=f"config.sender.{key}")

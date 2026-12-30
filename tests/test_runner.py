@@ -1489,6 +1489,47 @@ class CompatibilityGateRunnerTests(unittest.TestCase):
         self.assertEqual(run_record["skipped"], 1)
         self.assertEqual(run_record["likes_sent"], 0)
 
+    def test_age_hard_rule_skip_uses_no_model_or_ranking(self):
+        first = discover_nodes(
+            name="Alex",
+            topic="Weekend plans",
+            answer="I love hiking.",
+            extra=vitals_nodes([("Age", "36")], y=600),
+        )
+        driver = self.skip_driver(first)
+        ranker = FakeRanker()
+        compat = compatibility.ProfileCompatibilityEvaluator(
+            _NoCallClient(), model="test-model", timeout_sec=1.0
+        )
+        writer = FakeAuditWriter()
+        result, _ = self.run_with_clock(
+            driver,
+            make_config(),
+            ranker=ranker,
+            compatibility=compat,
+            audit_writer=writer,
+        )
+        self.assertEqual(result.stop_reason, runner.STOP_LIMIT_REACHED)
+        self.assertEqual(result.profiles_seen, 1)
+        self.assertEqual(result.qualified, 1)
+        self.assertEqual(result.skipped, 1)
+        self.assertEqual(result.likes_sent, 0)
+        self.assertEqual(ranker.calls, [])
+        self.assertEqual(ranker.opener_calls, [])
+        self.assertEqual(driver.taps[0].desc, "Skip Alex")
+        profile_record, _ = writer.records
+        self.assertEqual(profile_record["status"], "skipped")
+        self.assertEqual(
+            profile_record["compatibility"]["source"], "hard_rule"
+        )
+        self.assertEqual(
+            profile_record["compatibility"]["verdict"], "incompatible"
+        )
+        self.assertEqual(
+            profile_record["compatibility"]["evidence"],
+            ["Age: 36 (max 35)"],
+        )
+
     def test_model_incompatible_skips_without_ranking_or_opener(self):
         driver = self.skip_driver(discover_nodes())
         ranker = FakeRanker()

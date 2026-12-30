@@ -389,8 +389,9 @@ present, while coverage reports the share of all profiles.
 
 When `sender` context is configured in the dashboard's config file
 (`HINGE_CONFIG`, default `config.json`), the vitals response also includes
-age-gap, shared-language, and intent-overlap comparisons using only
-`sender.age`, `sender.languages`, and `sender.looking_for`; other sender fields
+age-gap, shared-language, and intent-overlap comparisons using only the
+sender age (`sender.age` or derived from `sender.birth_year`),
+`sender.languages`, and `sender.looking_for`; other sender fields
 are never exposed. A missing or invalid config is ignored and those cards show
 an unavailable state without failing `/api/stats`.
 
@@ -573,7 +574,7 @@ bound to `127.0.0.1`; do not publish it on a public interface.
 | `compatibility.timeout_sec` | Required positive timeout in seconds for the compatibility model call (example: `180.0`; shipped config uses `180.0` to allow for slower model reasoning under emulator load). |
 | `compatibility.soft` | Required list of non-empty soft compatibility criteria strings sent to the compatibility model; the list may be empty. Missing or non-string/empty entries fail startup. |
 | `openers` | Non-empty list of structured proven opener examples used only as style inspiration for the model-generated opener: each object has `kind` (`text` or `photo`), a non-empty `opener`, and for `text` a non-empty `prompt` plus optional `answer`. Extra/missing fields or unsupported kinds fail startup. Examples are all included in the writer prompt and are never sent directly as comments; no placeholder or template substitution is performed. |
-| `sender` | Required object with the sender's persona and voice context: `gender`, `age`, `city_or_neighbourhood`, `languages`, `job_or_study`, `looking_for`, `interests`, `bio`, `hooks`, `tone`, `emoji`, `use_my_details`, and `never_mention`. Missing or unknown keys and invalid types fail startup. |
+| `sender` | Required object with the sender's persona and voice context: `gender`, either `age` or `birth_year`, `city_or_neighbourhood`, `languages`, `job_or_study`, `looking_for`, `interests`, `bio`, `hooks`, `tone`, `emoji`, `use_my_details`, and `never_mention`. Missing/unknown keys, both or neither age fields, and invalid types fail startup. When `birth_year` is configured, sender age is computed as the current calendar year minus the birth year. |
 | `max_likes` | Optional non-negative integer run cap; `null` or omitted means no cap, so the run continues until Hinge's free-like/subscription limit. `--max N` overrides it for a single run; `0` stops before processing any profile. |
 | `prioritize_standout_rose` | Optional boolean (default `false`; the shipped `config.json` sets it to `true`). When `true`, before the Discover loop the live run opens Standouts, checks the remaining rose count, scans all Standout profiles, asks the compatibility model to pick the most compatible qualified one, replies to its selected prompt with a rose, and then continues the normal Discover run. When no rose is available or selection fails, the rose is not spent and the run continues with Discover. |
 | `enable_dnd` | Optional boolean (default `true`). When `true`, temporarily enables total-silence Do Not Disturb after preflight and restores the previous interruption filter when the mode exits; `false` issues no Do Not Disturb commands. |
@@ -624,7 +625,7 @@ means persona-only compatibility judging.
 `sender` is required and validated with exact keys (no missing or extra keys):
 
 - `gender`: non-empty string; used for first-person Italian agreement.
-- `age`: non-negative integer.
+- `age`: non-negative integer, or `birth_year`: integer calendar year (1900 through the current year). Provide exactly one of `age` or `birth_year`; `birth_year` derives age as current calendar year minus birth year.
 - `city_or_neighbourhood`, `job_or_study`, `looking_for`, `bio`, `emoji`, `use_my_details`: non-empty strings.
 - `languages`, `interests`, `hooks`, `tone`: non-empty lists of non-empty strings.
 - `never_mention`: list of non-empty strings (may be empty).
@@ -688,10 +689,12 @@ through a hybrid compatibility gate configured by the required `compatibility`
 object:
 
 - **Hard rule (no model call):** a profile whose `Drugs` or `Marijuana` vital
-  is exactly `Yes` (case/whitespace-insensitive) is skipped immediately with
-  source `hard_rule` and verdict `incompatible`, without calling any
-  compatibility, ranking, or opener model. `No`, `Sometimes`, missing vitals,
-  or other values are not hard-skips and proceed to the model.
+  is exactly `Yes` (case/whitespace-insensitive), or whose parsed `Age` vital
+  is more than 2 years above the configured sender age (for example sender age
+  33 allows up to 35 and skips 36), is skipped immediately with source
+  `hard_rule` and verdict `incompatible`, without calling any compatibility,
+  ranking, or opener model. `No`, `Sometimes`, missing or invalid substances or
+  age, and ages within the limit are not hard-skips and proceed to the model.
 - **Model fit verdict:** the configured `compatibility.model` receives one
   text-only OpenCode request containing the profile name, all extracted
   vitals (sensitive vitals are included and may be considered), non-video

@@ -102,6 +102,79 @@ class HardRuleTests(unittest.TestCase):
                 self.assertIsNone(compatibility.evaluate_hard_rule(profile))
         self.assertIsNone(compatibility.evaluate_hard_rule(_profile()))
 
+    def test_age_up_to_two_years_above_sender_passes(self):
+        sender = sender_persona(age=33)
+        for age in ("18", "33", "34", "35"):
+            with self.subTest(age=age):
+                profile = _profile(
+                    vitals=(profile_mod.Vital("Age", age),)
+                )
+                self.assertIsNone(
+                    compatibility.evaluate_hard_rule(profile, sender=sender)
+                )
+
+    def test_age_more_than_two_years_above_sender_is_hard_skip(self):
+        sender = sender_persona(age=33)
+        profile = _profile(vitals=(profile_mod.Vital("Age", "36"),))
+        result = compatibility.evaluate_hard_rule(profile, sender=sender)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.source, "hard_rule")
+        self.assertEqual(result.verdict, "incompatible")
+        self.assertEqual(result.evidence, ("Age: 36 (max 35)",))
+        self.assertIn("Age hard rule", result.reason)
+        self.assertIn("max age 35", result.reason)
+
+    def test_missing_or_invalid_age_does_not_hard_skip(self):
+        sender = sender_persona(age=33)
+        for vitals in (
+            (),
+            (profile_mod.Vital("Age", ""),),
+            (profile_mod.Vital("Age", "unknown"),),
+        ):
+            with self.subTest(vitals=vitals):
+                profile = _profile(vitals=vitals)
+                self.assertIsNone(
+                    compatibility.evaluate_hard_rule(profile, sender=sender)
+                )
+
+    def test_age_rule_accepts_mapping_with_birth_year(self):
+        from datetime import date
+
+        sender_age = date.today().year - 1993
+        max_age = sender_age + compatibility.MAX_AGE_ABOVE_SENDER
+        too_old = _profile(
+            vitals=(profile_mod.Vital("Age", str(max_age + 1)),)
+        )
+        allowed = _profile(
+            vitals=(profile_mod.Vital("Age", str(max_age)),)
+        )
+        self.assertIsNotNone(
+            compatibility.evaluate_hard_rule(
+                too_old, sender={"birth_year": 1993}
+            )
+        )
+        self.assertIsNone(
+            compatibility.evaluate_hard_rule(
+                allowed, sender={"birth_year": 1993}
+            )
+        )
+
+    def test_substance_and_age_hard_rule_evidence_are_combined(self):
+        profile = _profile(
+            vitals=(
+                profile_mod.Vital("Age", "36"),
+                profile_mod.Vital("Drugs", "Yes"),
+            )
+        )
+        result = compatibility.evaluate_hard_rule(
+            profile, sender=sender_persona(age=33)
+        )
+        self.assertEqual(
+            result.evidence, ("Drugs: Yes", "Age: 36 (max 35)")
+        )
+        self.assertIn("Substance-use hard rule", result.reason)
+        self.assertIn("Age hard rule", result.reason)
+
 
 class PromptAndParserTests(unittest.TestCase):
     def setUp(self):
@@ -280,12 +353,17 @@ class EvaluatorTests(unittest.TestCase):
         evaluator = compatibility.ProfileCompatibilityEvaluator(
             client, model="test-model", timeout_sec=5.0
         )
-        profile = _profile(
-            vitals=(profile_mod.Vital("Drugs", "Yes"),)
-        )
-        result = evaluator.evaluate(profile, sender=sender_persona())
-        self.assertEqual(result.source, "hard_rule")
-        self.assertEqual(result.verdict, "incompatible")
+        for vitals in (
+            (profile_mod.Vital("Drugs", "Yes"),),
+            (profile_mod.Vital("Age", "36"),),
+        ):
+            with self.subTest(vitals=vitals):
+                profile = _profile(vitals=vitals)
+                result = evaluator.evaluate(
+                    profile, sender=sender_persona(age=33)
+                )
+                self.assertEqual(result.source, "hard_rule")
+                self.assertEqual(result.verdict, "incompatible")
         self.assertEqual(client.calls, [])
 
     def test_valid_model_verdict_and_client_arguments(self):
