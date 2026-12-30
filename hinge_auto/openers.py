@@ -268,7 +268,6 @@ def build_opener_prompt(
     }
     style_payload = {
         "sender": sender.to_payload(),
-        "preferred_sender_hooks": list(sender.hooks),
         "inspiration_examples": [
             example.to_payload() for example in inspiration
         ],
@@ -301,21 +300,18 @@ def build_opener_prompt(
         "For first-person agreement about yourself, use the sender persona's "
         "gender.\n"
         "Use the sender persona as optional background and voice context. "
-        "Prefer using one sender hook from preferred_sender_hooks whenever any "
-        "hook can connect naturally to the selected prompt or the banter. "
-        "Hooks are raw notes, not lines to paste: keep the underlying fact or "
-        "stance faithful, but express it in fresh, natural first-message "
-        "phrasing. Never copy a hook verbatim or make a near-verbatim copy by "
-        "changing only punctuation or a word. Do not replace a fitting hook "
-        "with a generic interest, job, or bio detail. If no hook fits "
-        "naturally, omit sender details rather than forcing one; never force "
-        "other sender interests, job, city, or bio into the opener, and never "
-        "claim shared history or common ground that is not present in the "
-        "profile data. Never alter or invent sender specifics: use only "
-        "sender facts present in the sender configuration, without adding "
-        "dishes, skills, objects, or claims not present there. The hook must "
-        "be part of the same observation or playful claim triggered by the "
-        "selected prompt, not a separate sentence pasted onto the end.\n"
+        "Hooks are optional: use at most one sender hook from sender.hooks "
+        "only when it fits the selected prompt and banter so naturally that "
+        "the opener would feel worse without it. Most openers should not need "
+        "a hook; default to omitting sender details unless a hook clearly "
+        "improves the opener. Do not center the opener on the sender or turn "
+        "it into a fact about yourself. Never copy, quote, or near-copy a "
+        "hook; if you use one, rewrite it in fresh natural phrasing and "
+        "integrate it into the selected-prompt reaction rather than appending "
+        "it. Never force sender interests, job, city, or bio into the opener, "
+        "and never claim shared history or common ground that is not present "
+        "in the profile data. Never alter or invent sender specifics; use "
+        "only sender facts present in the sender configuration.\n"
         "Never quote, repeat, echo, or paraphrase the recipient's prompt, "
         "answer, or options back. Reference profile details through an "
         "observation or playful assumption instead.\n"

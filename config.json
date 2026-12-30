@@ -134,15 +134,14 @@
     ],
     "bio": "I'm a curious person who enjoys figuring out how things work, whether that's experimenting with new technologies, tinkering with my homelab, or finding ways to make everyday life a little more interesting.\n\nI work in Artificial Intelligence, developing language technologies. I enjoy what I do, especially the creative side of turning ideas into working prototypes.\n\nOutside work, I'm into cooking and expanding my culinary repertoire, balcony gardening, hand embroidery, gaming, comics, and cyberpunk anime. I enjoy learning Japanese, exploring new places, long walks, camping, and spending time in nature. Lately, I've also been getting into fitness and outdoor activities.\n\nI appreciate good conversations, intellectual curiosity, a bit of nerdiness, and people who are passionate about their interests. I'm equally happy exploring somewhere new or staying in for a homemade dinner and a good film.\n\nAlways curious, occasionally overambitious with hobbies, and usually working on some new project.",
     "hooks": [
-      "Ho studiato traduzione e ora lavoro nell'AI. In pratica passo le giornate a spiegare alle macchine cose che avevo giurato di spiegare agli umani.",
-      "Al lavoro costruisco sistemi che capiscono il linguaggio, a casa ricamo a mano. Non ho ancora deciso quale delle due cose mi renda più nerd.",
       "Il mio problema con i progetti personali è che ne inizio sempre uno nuovo prima di finire quello che mi incuriosiva ieri.",
       "A Guitar Hero in modalità esperto ci gioco così tanto che quando guardo fuori dallo schermo vedo tutto ondulato.",
       "Le serate giochi con gli amici sono la mia idea di uscita riuscita. Se posso scegliere, scelgo quasi sempre quelle.",
       "Studio giapponese a fasi alterne. Ci sono periodi in cui ci sto dentro, poi sparisco e faccio finta che riprenderò domani.",
-      "Il mio Netflix personale si chiama Jellyfin.",
+      "Ho il mio servizio di streaming tipo Netflix che gira a casa.",
       "Ho quasi perso la coincidenza tra due voli per il poco tempo tra l'arrivo e la partenza.",
-      "Per lavoro sono arrivato fino al confine ucraino."
+      "Per lavoro sono arrivato fino al confine ucraino.",
+      "Una volta ho fatto il bagno in Islanda a meno dieci gradi."
     ],
     "tone": [
       "Casual",
@@ -163,7 +162,7 @@
       "Dislikes cheesy lines and exaggerated enthusiasm"
     ],
     "emoji": "never",
-    "use_my_details": "Use at most one sender hook when it naturally connects to the selected prompt and the banter; other interests or biography are optional background only; never force them or invent shared history.",
+    "use_my_details": "Hooks are optional; use at most one only when it genuinely fits the selected prompt and banter. Most openers should omit sender details; never force them or invent shared history.",
     "never_mention": [
       "appearance or body comments",
       "religion",

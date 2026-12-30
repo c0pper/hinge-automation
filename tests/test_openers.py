@@ -66,16 +66,10 @@ class OpenerPromptTests(unittest.TestCase):
             style["sender"]["hooks"],
             [
                 "Ho quasi perso la coincidenza tra due voli per il poco tempo tra l'arrivo e la partenza.",
-                "Il mio Netflix personale si chiama Jellyfin.",
+                "Ho il mio servizio di streaming tipo Netflix che gira a casa.",
             ],
         )
-        self.assertEqual(
-            style["preferred_sender_hooks"],
-            [
-                "Ho quasi perso la coincidenza tra due voli per il poco tempo tra l'arrivo e la partenza.",
-                "Il mio Netflix personale si chiama Jellyfin.",
-            ],
-        )
+        self.assertNotIn("preferred_sender_hooks", style)
         self.assertEqual(style["sender"]["emoji"], "never")
         self.assertEqual(
             style["inspiration_examples"],
@@ -238,15 +232,15 @@ class OpenerPromptTests(unittest.TestCase):
         self.assertIn("selected prompt's specific answer", text)
         self.assertIn("do not use only the prompt topic", text)
         self.assertIn("respond to that actual ask", text)
-        self.assertIn("preferred_sender_hooks", text)
-        self.assertIn("prefer using one sender hook", text)
-        self.assertIn("hooks are raw notes, not lines to paste", text)
-        self.assertIn("never copy a hook verbatim", text)
-        self.assertIn("near-verbatim copy", text)
-        self.assertIn("do not replace a fitting hook", text)
+        self.assertIn("sender.hooks", text)
+        self.assertIn("hooks are optional", text)
+        self.assertIn("use at most one sender hook", text)
+        self.assertIn("only when it fits", text)
+        self.assertIn("most openers should not need a hook", text)
+        self.assertIn("default to omitting sender details", text)
+        self.assertIn("never copy, quote, or near-copy a hook", text)
+        self.assertIn("integrate it into the selected-prompt reaction", text)
         self.assertIn("never alter or invent sender specifics", text)
-        self.assertIn("part of the same observation or playful claim", text)
-        self.assertIn("not a separate sentence pasted onto the end", text)
         self.assertIn("one short sentence", text)
         self.assertIn("at most two brief sentences", text)
         self.assertIn("150 characters", text)

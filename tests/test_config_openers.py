@@ -331,9 +331,10 @@ class ConfigSenderTests(unittest.TestCase):
         self.assertIn("Software engineer", sender.job_or_study)
         self.assertEqual(sender.looking_for, "conoscere nuove persone")
         self.assertTrue(sender.bio.strip())
-        self.assertEqual(len(sender.hooks), 9)
+        self.assertEqual(len(sender.hooks), 8)
         self.assertIn(
-            "Il mio Netflix personale si chiama Jellyfin.", sender.hooks
+            "Ho il mio servizio di streaming tipo Netflix che gira a casa.",
+            sender.hooks,
         )
         self.assertEqual(sender.emoji, "never")
         self.assertTrue(sender.use_my_details.strip())

@@ -57,7 +57,7 @@ def sender_persona_payload(**overrides) -> dict:
         "bio": "Curious and direct.",
         "hooks": [
             "Ho quasi perso la coincidenza tra due voli per il poco tempo tra l'arrivo e la partenza.",
-            "Il mio Netflix personale si chiama Jellyfin.",
+            "Ho il mio servizio di streaming tipo Netflix che gira a casa.",
         ],
         "tone": ["Casual", "Dry humor"],
         "emoji": "never",

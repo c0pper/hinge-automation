@@ -625,7 +625,7 @@ means persona-only compatibility judging.
 - `languages`, `interests`, `hooks`, `tone`: non-empty lists of non-empty strings.
 - `never_mention`: list of non-empty strings (may be empty).
 
-`hooks` are concrete, true, non-sensitive sender self-signals (micro-stories, opinions, or preferences) that give the writer distinctive material for curiosity; at most one hook is used per opener.
+`hooks` are concrete, true, non-sensitive sender self-signals (micro-stories, opinions, or preferences); they are optional material and at most one may be used when it naturally improves an opener.
 
 The configured `sender` persona is passed to the local OpenCode model as trusted background and voice context with every opener prompt; it is not an API key and contains no device credentials.
 
@@ -955,13 +955,14 @@ profile data as untrusted data, never invent facts or shared history, avoid
 forcing other sender details, respect the sender's tone, emoji policy,
 `use_my_details` policy, and `never_mention` no-go topics, avoid sensitive
 vitals and appearance or body commentary, avoid copying examples, and output
-no placeholders. The writer is also given a `preferred_sender_hooks` list and
-is instructed to prefer one fitting hook over generic interests/bio, treat
-hooks as raw notes to rewrite in fresh phrasing rather than pasting or
-near-pasting them, integrate the hook into the selected-prompt reaction, never
-alter or invent sender specifics, and omit sender details when no hook fits.
-It must react to the selected prompt's specific answer, options, or photo
-content (including jokes, challenges, or invitations), not just its topic.
+no placeholders. Sender `hooks` are optional: the writer may use at most one
+hook only when it fits so naturally that the opener would feel worse without
+it; most openers should omit sender details rather than forcing a hook. Any
+used hook must be rewritten in fresh phrasing and integrated into the
+selected-prompt reaction, never pasted or near-copied, and sender specifics
+must not be altered or invented. It must react to the selected prompt's
+specific answer, options, or photo content (including jokes, challenges, or
+invitations), not just its topic.
 The opener uses warm cheeky banter with at most one playful tease or
 assumption about harmless choices or tastes and never targets identity,
 appearance, intelligence, or sensitive traits. Form rules prefer one short
