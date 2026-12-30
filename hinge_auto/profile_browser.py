@@ -25,6 +25,8 @@ from hinge_auto.vitals import (
     CANONICAL_VITALS,
     MULTI_SELECT_VITALS,
     age_band,
+    canonical_vital_value,
+    canonicalize_vitals_record,
     height_band,
     parse_age,
     parse_height_cm,
@@ -198,7 +200,7 @@ def _canonical_vitals(profile: Mapping[str, Any]) -> dict[str, str]:
             continue
         canonical = canonical_vital_label(label)
         if canonical and canonical not in result:
-            result[canonical] = value
+            result[canonical] = canonical_vital_value(canonical, value)
     return result
 
 
@@ -220,7 +222,11 @@ def _build_rows(
         if profiles:
             run_options[run_id] = start_time if isinstance(start_time, str) else None
         for profile in profiles:
-            directive = profile if isinstance(profile, dict) else {}
+            directive = (
+                canonicalize_vitals_record(profile)
+                if isinstance(profile, dict)
+                else {}
+            )
             sequence = int(directive.get("sequence") or 0)
             row = ProfileRow(
                 run_id=run_id,
@@ -566,6 +572,9 @@ class ProfileBrowser:
                 option.casefold() == target.casefold()
                 for option in split_multi_values(raw)
             )
+        if vital in ("Location", "Hometown"):
+            raw = canonical_vital_value(vital, raw)
+            target = canonical_vital_value(vital, target)
         return raw.casefold() == target.casefold()
 
     @staticmethod

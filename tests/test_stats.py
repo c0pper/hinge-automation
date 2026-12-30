@@ -297,6 +297,45 @@ class StatsScanTests(unittest.TestCase):
             ],
         )
 
+    def test_location_and_hometown_read_canonicalization_preserves_raw_db(self):
+        write_log(
+            self.artifacts,
+            "20261224-150000-000000",
+            [
+                profile_record(
+                    1,
+                    "Canonical Display",
+                    vitals=[
+                        {"label": "Location", "value": "Naples"},
+                        {"label": "Hometown", "value": "Royal Naples"},
+                    ],
+                )
+            ],
+        )
+        conn = db_mod.open_database(
+            db_mod.resolve_db_path(self.artifacts), create=False, readonly=True
+        )
+        assert conn is not None
+        try:
+            raw = json.loads(
+                conn.execute(
+                    "SELECT vitals_json FROM profiles WHERE sequence = 1"
+                ).fetchone()[0]
+            )
+        finally:
+            conn.close()
+        self.assertEqual(
+            [vital["value"] for vital in raw], ["Naples", "Royal Naples"]
+        )
+        run = stats.StatsScanner(self.artifacts).scan(now=NOW)[0]
+        self.assertEqual(
+            run["profiles"][0]["vitals"],
+            [
+                {"label": "Location", "value": "Napoli"},
+                {"label": "Hometown", "value": "Napoli"},
+            ],
+        )
+
     def test_in_progress_run_uses_now_for_elapsed_duration(self):
         write_log(
             self.artifacts,

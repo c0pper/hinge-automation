@@ -553,6 +553,95 @@ class ProfileBrowserTests(unittest.TestCase):
             [(RUN_A, 3)],
         )
 
+    def test_location_and_hometown_read_canonicalization_and_filtering(self):
+        alias_artifacts = Path(self.tmp.name) / "alias-artifacts"
+        alias_artifacts.mkdir()
+        stamp = "20261224-140000-000000"
+        run_id = f"run-{stamp}"
+        write_log(
+            alias_artifacts,
+            stamp,
+            [
+                profile_record(
+                    1,
+                    "Alias One",
+                    vitals=_vitals(
+                        Location="Naples",
+                        Hometown="napoli",
+                    ),
+                ),
+                profile_record(
+                    2,
+                    "Alias Two",
+                    vitals=_vitals(
+                        Location="Royal Naples",
+                        Hometown="Naples italy",
+                    ),
+                ),
+                profile_record(
+                    3,
+                    "Alias Three",
+                    vitals=_vitals(
+                        Location="Napoli",
+                        Hometown="Napoli, Italy",
+                    ),
+                ),
+                profile_record(
+                    4,
+                    "Other Place",
+                    vitals=_vitals(
+                        Location="Rome",
+                        Hometown="Berlin",
+                    ),
+                ),
+            ],
+        )
+        browser = ProfileBrowser(StatsScanner(alias_artifacts))
+        listing = browser.list_profiles(
+            vital_filter="Location",
+            vital_value="Napoli",
+            now=NOW,
+        )
+        self.assertEqual(listing["total"], 3)
+        for item in listing["profiles"]:
+            values = {
+                vital["label"]: vital["value"] for vital in item["vitals"]
+            }
+            self.assertEqual(values["Location"], "Napoli")
+            self.assertEqual(values["Hometown"], "Napoli")
+        alias_listing = browser.list_profiles(
+            vital_filter="Location",
+            vital_value="Naples",
+            now=NOW,
+        )
+        self.assertEqual(alias_listing["total"], 3)
+        hometown_listing = browser.list_profiles(
+            vital_filter="Hometown",
+            vital_value="Royal Naples",
+            now=NOW,
+        )
+        self.assertEqual(hometown_listing["total"], 3)
+        hometown_listing = browser.list_profiles(
+            vital_filter="Hometown",
+            vital_value="Napoli",
+            now=NOW,
+        )
+        self.assertEqual(hometown_listing["total"], 3)
+        self.assertEqual(
+            browser.list_profiles(
+                sort="vital", vital="Location", direction="asc", now=NOW
+            )["profiles"][-1]["profile_name"],
+            "Other Place",
+        )
+        detail = browser.get_profile(run_id, 1, now=NOW)
+        self.assertEqual(
+            detail["profile"]["vitals"],
+            [
+                {"label": "Location", "value": "Napoli"},
+                {"label": "Hometown", "value": "Napoli"},
+            ],
+        )
+
     def test_vital_value_filters_match_stats_buckets(self):
         def identities(**kwargs):
             return sorted(self._identities(**kwargs))

@@ -83,6 +83,31 @@ class CampaniaGazetteerDataTests(unittest.TestCase):
                     gazetteer.resolve_locality(value).kind, expected
                 )
 
+    def test_canonical_place_display_normalizes_aliases(self):
+        cases = (
+            ("Naples", "Napoli"),
+            ("Naples, Italy", "Napoli"),
+            ("Royal Naples", "Napoli"),
+            ("Royal Naples, Naples", "Napoli"),
+            ("Royal Naples, Napoli", "Napoli"),
+            ("napoli", "Napoli"),
+            ("Napoli, Italy", "Napoli"),
+            ("Naples italy", "Napoli"),
+            ("Napoli NA", "Napoli"),
+            ("Vomero", "Vomero"),
+            ("Vomero, Napoli", "Vomero"),
+            ("Pompeii", "Pompei"),
+            ("Milan, Italy", "Milan, Italy"),
+            ("Rome", "Rome"),
+            ("Naples, Florida", "Naples, Florida"),
+            ("", ""),
+        )
+        for value, expected in cases:
+            with self.subTest(value=value):
+                self.assertEqual(
+                    location.canonical_place_display(value), expected
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

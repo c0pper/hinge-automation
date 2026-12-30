@@ -372,7 +372,11 @@ intentions, lifestyle, religion, ethnicity, languages, pets, zodiac, and top
 job values/keywords. Heights recorded in imperial form (`5 feet 4 inches`,
 `5'4"`, `64 inches`, or `1.68 m`) are parsed and converted to whole centimeters
 at read time, so historical audit records automatically move out of the
-`unknown` height bucket without modifying the logs. Buckets track `seen`, `qualified`, and `sent` counts, so
+`unknown` height bucket without modifying the logs. `Location` and `Hometown`
+values are canonicalized at read time using the Campania gazetteer aliases
+(for example `Naples` and `Royal Naples` consolidate under `Napoli`) for
+dashboard buckets, profile filtering/sorting, and profile displays while the
+raw audit records remain unchanged. Buckets track `seen`, `qualified`, and `sent` counts, so
 the All / Qualified / Sent scope selector updates distributions and funnel
 rates locally without an extra request. Vital distribution buckets, histogram bands, job values, sender-overlap
 options, and funnel rows are clickable links into the matching filtered

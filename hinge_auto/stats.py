@@ -15,7 +15,11 @@ from typing import Any, Mapping
 from hinge_auto import db as db_mod
 from hinge_auto import storage
 from hinge_auto.vital_labels import canonical_vital_label
-from hinge_auto.vitals import build_vitals_stats, parse_height_cm
+from hinge_auto.vitals import (
+    build_vitals_stats,
+    canonicalize_vitals_record,
+    parse_height_cm,
+)
 
 _RUN_STEM_RE = re.compile(r"^run-(?P<ts>\d{8}-\d{6}-\d{6})$")
 _STOP_NAME_RE = re.compile(
@@ -666,7 +670,10 @@ class StatsScanner:
         for row in run_rows:
             run_id = row["run_id"]
             profiles = sorted(
-                profiles_by_run.get(run_id, []),
+                (
+                    canonicalize_vitals_record(profile)
+                    for profile in profiles_by_run.get(run_id, [])
+                ),
                 key=lambda profile: profile.get("sequence", 0),
             )
             start_time = row["start_time"]
@@ -707,7 +714,9 @@ class StatsScanner:
             )
             rose_records = roses_by_run.get(run_id, [])
             rose = (
-                _normalize_rose_record(rose_records[0])
+                canonicalize_vitals_record(
+                    _normalize_rose_record(rose_records[0])
+                )
                 if rose_records
                 else None
             )

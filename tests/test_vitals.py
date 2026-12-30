@@ -67,6 +67,51 @@ class ParsingTests(unittest.TestCase):
         zodiac = stats["distributions"]["Zodiac Sign"]
         self.assertEqual(_bucket(zodiac, "Aries")["seen"], 2)
 
+    def test_location_and_hometown_aliases_merge_at_read_time(self) -> None:
+        profiles = [
+            _profile(
+                1,
+                vitals_list=_vitals(
+                    ("Location", "Naples"),
+                    ("Hometown", "napoli"),
+                ),
+            ),
+            _profile(
+                2,
+                vitals_list=_vitals(
+                    ("Lives in", "Royal Naples"),
+                    ("From", "Napoli, Italy"),
+                ),
+            ),
+            _profile(
+                3,
+                vitals_list=_vitals(
+                    ("Location", "Napoli"),
+                    ("Hometown", "Naples italy"),
+                ),
+            ),
+            _profile(
+                4,
+                vitals_list=_vitals(
+                    ("Location", "Rome"),
+                    ("Hometown", "Berlin"),
+                ),
+            ),
+        ]
+        stats = vitals.build_vitals_stats(profiles)
+        location = stats["distributions"]["Location"]
+        hometown = stats["distributions"]["Hometown"]
+        self.assertEqual(_bucket(location, "Napoli")["seen"], 3)
+        self.assertIsNone(_bucket(location, "Naples"))
+        self.assertIsNone(_bucket(location, "Royal Naples"))
+        self.assertEqual(_bucket(location, "Rome")["seen"], 1)
+        self.assertEqual(_bucket(hometown, "Napoli")["seen"], 3)
+        self.assertIsNone(_bucket(hometown, "napoli"))
+        self.assertEqual(_bucket(hometown, "Berlin")["seen"], 1)
+        # Analytics must not mutate the raw profile records.
+        self.assertEqual(profiles[0]["vitals"][0]["value"], "Naples")
+        self.assertEqual(profiles[0]["vitals"][1]["value"], "napoli")
+
     def test_canonical_vital_label_rejects_unknown(self) -> None:
         self.assertIsNone(canonical_vital_label("Favorite pizza"))
         self.assertEqual(

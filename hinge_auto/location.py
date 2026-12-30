@@ -402,6 +402,125 @@ def _build_gazetteer(
     )
 
 
+@lru_cache(maxsize=1)
+def _canonical_place_lookup() -> dict[str, str]:
+    """Map normalized place names/aliases to their canonical display name."""
+    data = _bundled_data()
+    display: dict[str, str] = {}
+
+    def add_display(name: Any) -> None:
+        if not isinstance(name, str) or not name.strip():
+            return
+        normalized = normalize(name)
+        if normalized:
+            display.setdefault(normalized, name.strip())
+
+    comuni = data.get("comuni")
+    if isinstance(comuni, dict):
+        for names in comuni.values():
+            if isinstance(names, list):
+                for name in names:
+                    add_display(name)
+    for key in ("frazioni", "neighbourhoods", "provinces"):
+        names = data.get(key)
+        if isinstance(names, list):
+            for name in names:
+                add_display(name)
+
+    aliases: dict[str, str] = {}
+    for key in ("place_aliases", "province_aliases"):
+        mapping = data.get(key)
+        if not isinstance(mapping, dict):
+            continue
+        for alias, target in mapping.items():
+            if not isinstance(alias, str) or not isinstance(target, str):
+                continue
+            alias_norm = normalize(alias)
+            target_norm = normalize(target)
+            if alias_norm and target_norm:
+                aliases[alias_norm] = display.get(
+                    target_norm, target.strip()
+                )
+    return {**display, **aliases}
+
+
+def _locality_candidate(value: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    segments = [
+        segment.strip()
+        for segment in re.split(r"[,()\[\]/|]+", raw)
+        if segment.strip()
+    ]
+    if not segments:
+        return ""
+    gazetteer = build_gazetteer()
+    suffix_norms = (
+        set(gazetteer._province_norms)
+        | set(gazetteer._region_alias_norms)
+        | set(gazetteer._country_suffix_norms)
+        | {
+            "italy",
+            "italia",
+            "italian republic",
+            "repubblica italiana",
+            "campania",
+        }
+    )
+    while len(segments) > 1 and normalize(segments[-1]) in suffix_norms:
+        segments.pop()
+    return " ".join(
+        normalized
+        for normalized in (normalize(segment) for segment in segments)
+        if normalized
+    )
+
+
+def _trim_locality_suffix_tokens(
+    candidate: str, suffix_norms: set[str]
+) -> str:
+    tokens = candidate.split()
+    while len(tokens) > 1 and tokens[-1] in suffix_norms:
+        tokens.pop()
+    return " ".join(tokens)
+
+
+def canonical_place_display(value: Any) -> str:
+    """Return a canonical display name for a Location/Hometown value.
+
+    Known Campania place aliases are consolidated (for example ``Naples``,
+    ``Royal Naples``, and ``Naples, Italy`` become ``Napoli``). Unknown values
+    are returned unchanged; no database record is modified.
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    candidate = _locality_candidate(raw)
+    if not candidate:
+        return raw
+    lookup = _canonical_place_lookup()
+    if candidate in lookup:
+        return lookup[candidate]
+    gazetteer = build_gazetteer()
+    suffix_norms = (
+        set(gazetteer._province_norms)
+        | set(gazetteer._region_alias_norms)
+        | set(gazetteer._country_suffix_norms)
+        | {
+            "italy",
+            "italia",
+            "italian republic",
+            "repubblica italiana",
+            "campania",
+        }
+    )
+    trimmed = _trim_locality_suffix_tokens(candidate, suffix_norms)
+    if trimmed and trimmed in lookup:
+        return lookup[trimmed]
+    return raw
+
+
 @dataclass(frozen=True)
 class Cue:
     """One deterministic cue extracted from profile data."""

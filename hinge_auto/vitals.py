@@ -8,6 +8,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
+from hinge_auto.location import canonical_place_display
 from hinge_auto.vital_labels import (
     VITAL_CANONICAL_ALIASES,
     VITAL_DISPLAY,
@@ -210,6 +211,48 @@ def _collapse(value: Any) -> str:
     if value is None:
         return ""
     return " ".join(str(value).split())
+
+
+_LOCATION_VITALS = frozenset({"Location", "Hometown"})
+
+
+def canonical_vital_value(label: Any, value: Any) -> str:
+    """Canonicalize display values for read-time analytics."""
+    collapsed = _collapse(value)
+    canonical = (
+        canonical_vital_label(label) if isinstance(label, str) else None
+    )
+    if canonical in _LOCATION_VITALS:
+        return canonical_place_display(collapsed)
+    return collapsed
+
+
+def canonicalize_vitals_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy with read-time canonical Location/Hometown values."""
+    result = dict(record)
+    raw_vitals = record.get("vitals")
+    if not isinstance(raw_vitals, list):
+        return result
+    vitals: list[Any] = []
+    changed = False
+    for raw in raw_vitals:
+        if isinstance(raw, Mapping):
+            label = raw.get("label")
+            value = raw.get("value")
+            if isinstance(label, str) and isinstance(value, str):
+                canonical = canonical_vital_value(label, value)
+                if canonical != value:
+                    updated = dict(raw)
+                    updated["value"] = canonical
+                    vitals.append(updated)
+                    changed = True
+                    continue
+            vitals.append(dict(raw))
+        else:
+            vitals.append(raw)
+    if changed:
+        result["vitals"] = vitals
+    return result
 
 
 def _value_key(value: str) -> str:
@@ -569,6 +612,7 @@ def _norm_profile(idx: int, profile: Mapping[str, Any]) -> _NormProfile:
         value = _collapse(raw.get("value"))
         if not value:
             continue
+        value = canonical_vital_value(canonical, value)
         if canonical in ("Age", "Height"):
             if canonical in numeric_seen:
                 continue
